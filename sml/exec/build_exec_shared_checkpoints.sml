@@ -97,9 +97,63 @@ fun checked_preload_family_for portable heap_key =
   if portable then CheckpointStorage.probe_family_prefix ^ "portable-deps-" ^ heap_key
   else checked_preload_family heap_key
 
-fun source_preload_family heap_key source =
+fun source_preload_family heap_key source (action : Base.theory_action) =
   CheckpointStorage.probe_family_prefix ^ "source-deps-" ^
-  HolbuildHash.string_sha256 (HolbuildKVCodec.render [heap_key, source])
+  HolbuildHash.string_sha256 (KV.render [heap_key, #package action, #relative_path action, source])
+
+fun source_script digest (action : Base.theory_action) =
+  {digest = digest, directory = #script_dir action, name = Path.file (#source_file action)}
+
+(* Bind the source to the installed heap inode. Links made during restore
+   preserve this stamp, and replacing the store entry invalidates it. *)
+fun preload_stamp path =
+  Option.map (fn (dev, ino, modified) =>
+    HolbuildAnalysisProtocol.join
+      [SysWord.toString (Posix.FileSys.devToWord dev), SysWord.toString (Posix.FileSys.inoToWord ino),
+       LargeInt.toString (Time.toNanoseconds modified)])
+    (HolbuildBuildExecLocalBuild.file_stamp path)
+
+fun preload_source stored restored =
+  (case HolbuildKVCodec.lines (HolbuildFileUtil.read_regular_text (stored ^ ".source")) of
+      [stamp, sha, source] =>
+        if preload_stamp restored = SOME stamp orelse
+           (preload_stamp stored = SOME stamp andalso HolbuildHash.file_sha256 restored = sha)
+        then SOME (HolbuildCallSource.decode source) else NONE
+    | _ => NONE)
+  handle IO.Io _ => NONE | OS.SysErr _ => NONE | HolbuildCallSource.Unavailable => NONE
+
+fun stamp_source_preload stored source sha verified =
+  case preload_stamp verified of
+      SOME stamp => HolbuildFileUtil.write_text_atomic (stored ^ ".source")
+        (KV.render [stamp, sha, HolbuildCallSource.encode source])
+    | NONE => raise HolbuildCallSource.Unavailable
+
+fun with_source_preload check remote {store, heap, stored} script installed place use =
+  if not (CheckpointStorage.file_exists stored) then NONE
+  else CheckpointStorage.with_store_family_lease store heap (fn () =>
+    case preload_source stored stored of
+        SOME source =>
+          if not (HolbuildCallSource.matches_script script source) then NONE
+          else
+            let
+              val running = ref false
+              fun restore () =
+                (running := true;
+                 case place () of
+                     NONE => NONE
+                   | SOME placed =>
+                       case preload_source stored installed of
+                           SOME actual =>
+                             if HolbuildCallSource.encode actual = HolbuildCallSource.encode source
+                             then SOME (use source placed)
+                             else (Base.remove_checkpoint installed; NONE)
+                         | NONE => (Base.remove_checkpoint installed; NONE))
+            in
+              HolbuildCallSource.with_files check store (WorkerInputs.restore_call_source remote) [source] restore
+              handle HolbuildCallSource.Unavailable =>
+                if !running then raise HolbuildCallSource.Unavailable else NONE
+            end
+      | NONE => NONE)
 
 fun shared_checkpoint_key heap_key kind checkpoint_key =
   HolbuildHash.string_sha256
@@ -808,11 +862,22 @@ struct
 
   fun with_retained_paths (slot as {store, ...} : slot) f =
     let
-      fun retain ({family, points, ...} : record) paths =
+      fun retain ({family, points, contexts, preload_family, ...} : record) paths =
         let
           fun role point =
             TheoryActions.probe_deps_path (TheoryActions.probe_generation_path store family (#reference point))
-        in f (map role points @ paths) end
+          val preload = Option.mapPartial (fn heap =>
+            let val stored = TheoryActions.store_path store heap "deps_loaded.save"
+            in Option.map (fn source => (source, stored ^ ".source")) (preload_source stored stored) end)
+            preload_family
+          val sources = List.concat (map state_sources contexts) @ (case preload of SOME (source, _) => [source] | NONE => [])
+          val files = map (HolbuildCallSource.path store) sources
+          val paths = map role points @ paths @ files @ (case preload of SOME (_, sidecar) => [sidecar] | NONE => [])
+          val families = Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare,
+                            map HolbuildCallSource.family sources))
+          fun leased [] = f paths
+            | leased (family :: rest) = CheckpointStorage.with_store_family_lease store family (fn () => leased rest)
+        in leased families end
     in
       Option.map (fn record => CheckpointStorage.with_store_family_lease store (#family record)
                                 (fn () => with_record_paths store record (retain record))) (read slot)
@@ -846,8 +911,15 @@ struct
           (case #kind context of Context timeouts => ProofSetup.proof_timeouts_satisfy requested_timeouts timeouts
                                | _ => false)) contexts
       val hashes = HolbuildHash.prefix_sha256s source (map #boundary candidates)
+      val matches_source =
+        if List.exists (not o null o state_sources) candidates then
+          HolbuildCallSource.matches_script
+            {digest = HolbuildHash.string_sha256 source, directory = #script_dir action,
+             name = Path.file (#source_file action)}
+        else fn _ => false
       fun matches (context : state, hash) =
-        #prefix context = prefix_key action hash andalso context_files_available store family context
+        #prefix context = prefix_key action hash andalso List.all matches_source (state_sources context) andalso
+        context_files_available store family context
     in
       map #1 (List.filter matches (ListPair.zipEq (candidates, hashes)))
     end
@@ -1098,12 +1170,10 @@ struct
                           NONE => run NONE
                         | SOME state =>
                             let
-                              fun fetch hash dst =
-                                WorkerInputs.fetch_spec_blob_from NONE {hash = hash, dst = dst}
-                                handle WorkerInputs.ActionFailed _ => raise HolbuildCallSource.Unavailable
                               val running = ref false
                             in
-                              HolbuildCallSource.with_files (fn () => ()) store fetch (state_sources state) (fn () =>
+                              HolbuildCallSource.with_files (fn () => ()) store (WorkerInputs.restore_call_source NONE)
+                                (state_sources state) (fn () =>
                                 (running := true; run (resume_context state)))
                               handle HolbuildCallSource.Unavailable =>
                                 if !running then raise HolbuildCallSource.Unavailable else run NONE
@@ -1431,40 +1501,6 @@ fun retain_checked_deps_heap verified location {deps_loaded, source, deps_key, b
                          (fn tmp => (verified tmp; Base.rename_replace {old = tmp, new = stored}))))
        | NONE => matches ())
   end
-
-(* Bind the source to the installed heap inode. Links made during restore
-   preserve this stamp, and replacing the store entry invalidates it. *)
-fun preload_stamp path =
-  Option.map (fn (dev, ino, modified) =>
-    HolbuildAnalysisProtocol.join
-      [SysWord.toString (Posix.FileSys.devToWord dev), SysWord.toString (Posix.FileSys.inoToWord ino),
-       LargeInt.toString (Time.toNanoseconds modified)])
-    (HolbuildBuildExecLocalBuild.file_stamp path)
-
-fun preload_source stored restored =
-  case HolbuildKVCodec.lines (HolbuildFileUtil.read_regular_text (stored ^ ".source")) of
-      [stamp, sha, source] =>
-        if preload_stamp restored = SOME stamp orelse
-           (preload_stamp stored = SOME stamp andalso HolbuildHash.file_sha256 restored = sha)
-        then SOME (HolbuildCallSource.decode source) else NONE
-    | _ => NONE
-  handle IO.Io _ => NONE | OS.SysErr _ => NONE | HolbuildCallSource.Unavailable => NONE
-
-fun retain_source_preload {store, heap, stored} source sha verified =
-  CheckpointStorage.with_store_family_lease store heap (fn () =>
-    let
-      val tmp = TheoryActions.store_temp stored
-      fun place () =
-        (Base.link_or_copy_file verified tmp;
-         let val stamp = valOf (preload_stamp tmp)
-         in
-          Base.rename_replace {old = tmp, new = stored};
-          HolbuildFileUtil.write_text_atomic (stored ^ ".source")
-            (HolbuildKVCodec.render [stamp, sha, HolbuildCallSource.encode source])
-         end)
-    in
-      (place () before Base.remove_file tmp) handle e => (Base.remove_file tmp; raise e)
-    end)
 
 (* The parent snapshots and checks the child's heap before trusting it.
    Lease the marker and verified bytes through publication and sibling restore, including across mounts. *)

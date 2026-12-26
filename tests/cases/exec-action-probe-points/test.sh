@@ -380,9 +380,9 @@ block_of output-recall > "$tmpdir/output-recall.handles"
 
 # The dependency heap and a later declaration context both capture source paths.
 cp "$project/holproject.toml" "$tmpdir/source-recall.toml"
-sed 's/^members = \["src"\]/members = ["src", "src\/nested"]/' \
+sed 's/^members = \["src"\]/members = ["src", "src\/nested", "src\/peer"]/' \
   "$tmpdir/source-recall.toml" > "$project/holproject.toml"
-mkdir "$project/src/nested"
+mkdir "$project/src/nested" "$project/src/peer"
 cat > "$project/src/nested/SourceRecallLib.sig" <<'SML'
 signature SourceRecallLib = sig val source : string end
 SML
@@ -413,6 +413,8 @@ Proof
 QED
 
 val prepared_source = OS.FileSys.fullPath "SourceRecallScript.sml"
+(* The theory printer also puts this entry in an SML open list. *)
+val _ = Theory.add_ML_dependency ("(*" ^ OS.Path.concat (OS.FileSys.getDir (), "disposable") ^ "*)")
 
 Theorem slow_source:
   T
@@ -431,10 +433,67 @@ exec_action_client action-spec --upload --probes-may-follow --checkpoint-seconds
   > "$tmpdir/source-recall.batch"
 spec_source_recall=$(action_field "$tmpdir/source-recall.batch" marked:SourceRecallTheory 4)
 HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 HOLBUILD_PROBE_LEASE=39319212-c523-40db-9f16-50654790d8ac \
-  worker source-recall "$spec_source_recall" --checkout kept
+  worker source-recall "$spec_source_recall" --checkout kept --share-deps-heap
 expect_exec_action source-recall 0 "status=built"
 printf '%s\n' "$spec_source_recall" > "$tmpdir/source-recall.spec"
 block_of source-recall > "$tmpdir/source-recall.handles"
+source_store=$tmpdir/worker-source-recall/checkpoint-store
+source_index=$(printf '%s\n' "$tmpdir/worker-source-recall/$checked_indexes"/checked-*/current)
+source_family=$(sed -n 's/^family=//p' "$source_index")
+source_preload=$(sed -n 's/^preload_family=//p' "$source_index")
+source_kept_bytes=$(
+  find "$source_store/$source_family" "$source_store/$source_preload" "$source_store"/probe-source-*/.holbuild \
+    -type f ! -name '*.toolchain' -printf '%D %i %s\n' |
+    awk '!seen[$1,$2]++ { bytes += $3 } END { print bytes }'
+)
+[[ $(exec_action_phase_ms source-recall keptfilebytes) == "$source_kept_bytes" ]]
+cp "$project/src/nested/SourceRecallScript.sml" "$tmpdir/source-recall.original"
+printf '\n(* revised script suffix *)\n' >> "$project/src/nested/SourceRecallScript.sml"
+exec_action_client action-spec --upload --probes-may-follow --checkpoint-seconds 3600 SourceRecallTheory \
+  > "$tmpdir/source-revision.batch"
+action_field "$tmpdir/source-revision.batch" marked:SourceRecallTheory 4 > "$tmpdir/source-revision.spec"
+mv "$tmpdir/source-recall.original" "$project/src/nested/SourceRecallScript.sml"
+
+cat > "$project/src/peer/SourcePeerScript.sml" <<'SML'
+Theory SourcePeer
+Ancestors A
+Libs SourceRecallLib
+
+val peer_source = OS.Path.concat (OS.Path.dir SourceRecallLib.source, "SourcePeerScript.sml")
+val _ = let val input = TextIO.openIn peer_source in TextIO.closeIn input end
+
+Theorem peer_source_hole:
+  T
+Proof
+  cheat
+QED
+SML
+exec_action_client action-spec --upload --probes-may-follow --check-only SourcePeerTheory \
+  > "$tmpdir/source-peer.batch"
+action_field "$tmpdir/source-peer.batch" marked:SourcePeerTheory 4 > "$tmpdir/source-peer.spec"
+link_hol_toolchain_cache "$tmpdir/worker-source-stage-fallback"
+
+cat > "$project/src/nested/SourceConsumerScript.sml" <<'SML'
+Theory SourceConsumer
+Ancestors SourceRecall
+
+Theorem consumer:
+  T
+Proof
+  ACCEPT_TAC SourceRecallTheory.late_source
+QED
+SML
+exec_action_client action-spec --upload SourceConsumerTheory > "$tmpdir/source-consumer.batch"
+spec_source_consumer=$(action_field "$tmpdir/source-consumer.batch" marked:SourceConsumerTheory 4)
+worker source-consumer "$spec_source_consumer"
+expect_exec_action source-consumer 0 "status=built"
+source_key=$(action_field "$tmpdir/source-recall.batch" marked:SourceRecallTheory 2)
+source_manifest=$tmpdir/remote/ac/$(exec_action_cache_key "$source_key")
+source_load=$tmpdir/worker-source-consumer/action/.holbuild/obj/src/nested/SourceRecallTheory.uo
+require_grep '^load-metadata-v1$' "$source_manifest"
+require_no_grep 'disposable' "$source_manifest"
+require_grep 'SourceRecallTheory\.sml$' "$source_load"
+require_no_grep 'disposable' "$source_load"
 mv "$tmpdir/source-recall.toml" "$project/holproject.toml"
 
 # A different revision of the same script must not reuse the old location.
@@ -466,13 +525,16 @@ struct
   val source_paths = ref ([] : string list)
   fun read_source ({arguments, emit, ...} : HolbuildCall.input) =
     let
-      val _ = evaluate (if arguments = "prepared"
-        then "val _ = FleetTest.source_paths := [SourceRecallLib.source, prepared_source];"
-        else "val _ = FleetTest.source_paths := [SourceRecallLib.source];")
+      val _ = evaluate (case arguments of
+           "peer" => "val _ = FleetTest.source_paths := [peer_source];"
+         | "deps" => "val _ = FleetTest.source_paths := [SourceRecallLib.source];"
+         | _ => "val _ = FleetTest.source_paths := [SourceRecallLib.source, prepared_source];")
       fun read path =
         let val input = TextIO.openIn path
         in TextIO.inputAll input before TextIO.closeIn input end
-      val _ = if List.all (String.isSubstring "Theory SourceRecall" o read) (!source_paths)
+      val expected = case arguments of "peer" => "Theory SourcePeer"
+                       | "revised" => "revised script suffix" | _ => "Theory SourceRecall"
+      val _ = if List.all (String.isSubstring expected o read) (!source_paths)
               then () else raise Fail "wrong script source"
       val input = "files/input.save"
       val _ = if read input = "call input" then () else raise Fail "wrong private input"

@@ -55,6 +55,10 @@ per line.
   A saved before-declaration handle retains the verified script source at
   the paths its state captured. Reopening needs the same physical source
   layout. The solver still runs in a private directory with its call inputs.
+  Contexts and dependency heaps that capture these paths are reusable only
+  for the same script revision. When a required source cannot be restored,
+  a location call can replay from an earlier state or from source. A call
+  by handle reports the saved state unavailable.
   Saving or publishing the state can fail independently of the solver result.
 - `entry` names the qualified SML function. `arguments` is the SHA-256 of
   its arguments blob. Each `module` and `data` line contains `SHA256 NAME`.

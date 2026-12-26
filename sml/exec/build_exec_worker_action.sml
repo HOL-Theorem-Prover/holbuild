@@ -1,7 +1,8 @@
 structure HolbuildBuildExecWorkerAction =
 struct
 local
-  structure Base = HolbuildBuildExecBase
+  structure Source = HolbuildCallSource
+structure Base = HolbuildBuildExecBase
 structure Stats = HolbuildCacheRequestStats
   structure Checkpoints = HolbuildBuildExecCheckpointStorage
   structure Cache = HolbuildBuildExecTheoryCache
@@ -302,17 +303,21 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
        reservation the probe would wait for. *)
     val base_loaded = ref ([] : string list)
     val source_store = Checkpoints.share_store cache
-    type source_stage = {source : HolbuildCallSource.t, retained : bool ref}
+    type source_stage = {source : Source.t, retained : bool ref}
+    val restored_sources = ref ([] : Source.t list)
     val source_stages = ref ([] : source_stage list)
     fun release_source_stages () =
       let
         val kept = !source_stages
         val _ = source_stages := []
         fun release ({source, retained} : source_stage) =
-          (((if !retained then HolbuildCallSource.trim else HolbuildCallSource.discard) source_store source
-            handle IO.Io _ => () | OS.SysErr _ => () | HolbuildCallSource.Unavailable => ());
-           Checkpoints.release_store_family source_store (HolbuildCallSource.family source))
-      in List.app release kept end
+          ((Source.stage_io (fn () =>
+              if !retained then Source.retain source_store source else Source.discard source_store source)
+            handle Source.StageUnavailable _ => ());
+           Checkpoints.release_store_family source_store (Source.family source))
+        val _ = List.app release kept
+        val _ = List.app (Checkpoints.release_store_family source_store o Source.family) (!restored_sources)
+      in restored_sources := [] end
 
     val writable_dirs = map (fn dir => OS.Path.concat(root, ".holbuild/" ^ dir)) ["stage", "logs", "tool-cache", "ahead"]
     (* Everything in the root but the trees the hydrate keeps and its marker:
@@ -1805,31 +1810,28 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
           if pipelined then LocalBuild.speculative_policy policy
           else if not (#probe_points spec) andalso (not share_heaps orelse deps_heap_only) then LocalBuild.unshared_checkpoints_policy share_heaps policy
           else policy
-        val source_stage =
-          if #probe_points spec andalso isSome cutoff andalso not (isSome ahead orelse isSome edit orelse pipelined)
-             andalso Inputs.replay_portable_inputs spec andalso Actions.checkpoint_source_reusable policy action
-          then
-            let
-              val file = #sha256 (#source spec)
-              val family = Actions.probe_family (#deps_key action) file
-              fun allocate () =
-                let
-                  val stage = {source = HolbuildCallSource.create source_store (ProofSetup.runtime_identity ()) (#deps_key action)
-                                  file (#script_dir action) (OS.Path.file (#source_file action)),
-                               retained = ref false}
-                in source_stages := stage :: !source_stages; SOME stage end
-              val _ = Checkpoints.lease_store_family source_store family
-            in
-              allocate () handle e =>
-                (Checkpoints.release_store_family source_store family;
-                 case e of Thread.Interrupt => raise e
-                         | _ => (Base.warn ("could not stage a reusable call source: " ^ General.exnMessage e); NONE))
-            end
-          else NONE
-        val stage_root = case source_stage of
-            SOME {source, ...} => HolbuildCallSource.stage_root source_store source
-          | NONE => Checkpoints.stage_root_at root (#input_key action)
-        val stage = Actions.action_stage_at stage_root action
+        val source_stage = ref (NONE : source_stage option)
+        val ordinary_stage = Checkpoints.stage_root_at root (#input_key action)
+        fun stage_root () =
+          case !source_stage of
+              SOME {source, ...} => Source.stage_root source_store source
+            | NONE => ordinary_stage
+        fun stage () = Actions.action_stage_at (stage_root ()) action
+        fun start_source_stage digest =
+          (Source.stage_io (fn () =>
+             let
+               val source = Source.create source_store digest (#script_dir action) (OS.Path.file (#source_file action))
+               val stage = {source = source, retained = ref false}
+               val _ = ignore (Source.stage_root source_store source)
+               val _ = Checkpoints.lease_store_family source_store (Source.family source)
+             in source_stages := stage :: !source_stages; source_stage := SOME stage end)
+           handle Source.StageUnavailable msg => Base.warn ("could not stage a reusable call source: " ^ msg))
+        fun drop_source_stage msg =
+          (Base.warn ("could not stage a reusable call source: " ^ msg);
+           Option.app (fn {source, ...} =>
+             (Source.stage_io (fn () => Source.discard source_store source)
+              handle Source.StageUnavailable _ => ())) (!source_stage);
+           source_stage := NONE)
         val log_dir = Checkpoints.current_log_dir root (#package spec) (#logical spec)
         val oom_before = Diagnostics.cgroup_oom_kills ()
         fun validated_child_failure scan status log_path msg =
@@ -1837,8 +1839,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
             val (failure, text) =
               if isSome scan
               then (Inputs.ProofFailure, msg)
-              else Diagnostics.classify_run_failure_with_status status stage log_path oom_before msg
-            val failure_log = if isSome scan then Actions.first_scan_failure_log stage else log_path
+              else Diagnostics.classify_run_failure_with_status status (stage ()) log_path oom_before msg
+            val failure_log = if isSome scan then Actions.first_scan_failure_log (stage ()) else log_path
           in
             if failure = Inputs.ProofFailure andalso Diagnostics.lost_restored_file (!resident) root msg failure_log then
               (Base.remove_file resident_file;
@@ -1867,7 +1869,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
              raise Inputs.ActionFailed (Inputs.AheadAbandoned, "built on an outline: " ^
                                  (case e of Inputs.ActionFailed (_, msg) => msg | _ => General.exnMessage e)))
         fun child_failure scan msg =
-          (peak := Diagnostics.peak_rss_mb stage;
+          (peak := Diagnostics.peak_rss_mb (stage ());
            if not (!HolbuildActionSandbox.child_completed) orelse !Base.probe_storage_failed then
              raise Inputs.action_failed Inputs.InternalFailure msg
            else
@@ -1907,15 +1909,33 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
               case shared of SOME ctx => #heap_key ctx | NONE => Shared.shared_heap_key tc root action
             val base_context = Cache.toolchain_base_context tc
             val deps_loaded = Checkpoints.deps_loaded_path (Actions.action_checkpoint_base checkpoint_root action) (#deps_key action)
-            val local_heap =
+            val unscoped_heap =
               if retains_checked andalso (portable_inputs orelse marked_check_only) andalso ProofSetup.saves_progress policy then
                 SOME (LocalBuild.host_heap_location (Checkpoints.share_store cache)
                         (Shared.checked_preload_family_for portable_inputs (checked_heap_key ())))
               else NONE
-            val placed =
-              if marked_check_only then Option.mapPartial (fn location =>
-                LocalBuild.restore_local_heap (fn () => ()) location base_context checkpoint_root action) local_heap
+            val digest = #sha256 (#source spec)
+            fun source_heap () =
+              LocalBuild.host_heap_location source_store (Shared.source_preload_family (checked_heap_key ()) digest action)
+            val can_use_source = retains_checked andalso portable_inputs andalso not (isSome edit) andalso
+                                 Actions.checkpoint_source_reusable policy action
+            fun place location =
+              LocalBuild.restore_local_heap (fn () => ()) location base_context checkpoint_root action
+            val scoped =
+              if marked_check_only andalso can_use_source then
+                let val location = source_heap ()
+                in
+                  Shared.with_source_preload check_cancelled (SOME remote) location (Shared.source_script digest action)
+                    deps_loaded (fn () => place location) (fn source => fn placed =>
+                      (Checkpoints.lease_store_family source_store (Source.family source);
+                       restored_sources := source :: !restored_sources;
+                       {source = source, placed = placed}))
+                end
               else NONE
+            val placed =
+              case scoped of
+                  SOME {placed, ...} => SOME placed
+                | NONE => if marked_check_only then Option.mapPartial place unscoped_heap else NONE
             val _ = Actions.capture_deps_heap :=
               (if retains_checked orelse (isSome shared andalso not marked_check_only)
                then Actions.CaptureHeapAndModules else Actions.NoCapture)
@@ -1956,6 +1976,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 | _ => Shared.nothing_restored
             (* Ordinary shared heaps can retain paths from a staged-input build. *)
             val portable_replay_state = portable_inputs andalso null (#files restored)
+            val _ =
+              if can_use_source andalso not pipelined andalso portable_replay_state andalso
+                 ProofSetup.saves_progress policy andalso not (null (#spans (#declarations checkpoints))) andalso
+                 (isSome scoped orelse not (LocalBuild.has_local_checkpoint checkpoint_root action))
+              then start_source_stage digest else ()
+            fun source_scoped () = isSome scoped orelse isSome (!source_stage)
             val _ = deps_heap_start :=
               (if validate_preloaded (#files restored) orelse Option.isSome placed then SOME "local"
                else if #staged restored then SOME "staged"
@@ -2007,6 +2033,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 (if marked_check_only then Shared.PublishStandalone else mode)
             fun publish_shared failed mode =
               ((if not (!HolbuildActionSandbox.child_completed) then publish_line "unvalidated"
+                else if source_scoped () then publish_line "source-scoped"
                 else if not (ProofSetup.checkpoint_saves_enabled policy) then publish_line "no-checkpoint-saves" else
                 case shared of
                     SOME ctx =>
@@ -2019,11 +2046,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
               handle e => (Actions.drop_heap_snapshot (); raise e)
             fun claim_heap_upload () =
               if !HolbuildActionSandbox.child_completed andalso ProofSetup.checkpoint_saves_enabled policy andalso
-                 ProofSetup.checkpoint_target_enabled policy andalso not marked_check_only
+                 ProofSetup.checkpoint_target_enabled policy andalso not marked_check_only andalso not (source_scoped ())
               then Option.app (fn ctx => Shared.claim_heap_upload remote ctx restored) shared
               else ()
             fun stage_shared attempt =
-              if not (!HolbuildActionSandbox.child_completed andalso ProofSetup.checkpoint_saves_enabled policy) then NONE
+              if source_scoped () orelse not (!HolbuildActionSandbox.child_completed andalso ProofSetup.checkpoint_saves_enabled policy) then NONE
               else
                 case shared of
                     NONE => NONE
@@ -2079,7 +2106,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 val ready_at = Time.now ()
                 val child_start = #started (observed_child ())
                 val failure as (kind, msg) =
-                  Diagnostics.classify_run_failure_with_status (true, NONE) stage log oom_before detail
+                  Diagnostics.classify_run_failure_with_status (true, NONE) (stage ()) log oom_before detail
                 (* Classify this as if the already failed proof had just
                    exited. A missing input still takes the ordinary retry. *)
                 val final = (kind = Inputs.ProofFailure orelse kind = Inputs.TacticTimeoutFailure) andalso
@@ -2159,40 +2186,50 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 fun release () =
                   (Option.app (Checkpoints.release_store_family store) previous;
                    Checkpoints.release_store_family store family)
-                fun retain_heap verified source placed sha =
-                  if Shared.retain_checked_deps_heap verified local_heap
+                fun retain_heap location verified source placed sha =
+                  if Shared.retain_checked_deps_heap verified location
                        {deps_loaded = deps_loaded, source = source, deps_key = #deps_key action, sha = sha, placed = placed,
                         base_state = OS.FileSys.fullPath (HolbuildToolchain.base_state tc), module_store = Base.module_store tc}
-                  then SOME (Option.map #heap local_heap)
+                  then SOME (Option.map #heap location)
                   else NONE
                 (* Only follow the link the shared restore placed before the child ran. *)
                 fun restored_source NONE = deps_loaded
                   | restored_source (SOME path) = if deps_link () = SOME path then path else deps_loaded
-                val proven_source =
-                  if fresh_preload andalso not (null (#spans (#declarations checkpoints))) then source_stage else NONE
-                fun retain_source_heap sha verified =
-                  Option.app (fn {source, retained} =>
-                    let
-                      val name = Shared.source_preload_family (checked_heap_key ()) source_hash
-                      val location = LocalBuild.host_heap_location store name
-                    in
-                      (Shared.retain_source_preload location source sha verified; retained := true)
-                      handle Thread.Interrupt => raise Thread.Interrupt
-                           | e => Base.warn ("could not retain the call's source heap: " ^ General.exnMessage e)
-                    end) proven_source
+                val active_stage = !source_stage
+                val retained_source =
+                  if fresh_preload then Option.map #source active_stage else Option.map #source scoped
+                fun retain_scoped source sha =
+                  let
+                    val location = source_heap ()
+                    val saved = retain_heap (SOME location) (Shared.stamp_source_preload (#stored location) source sha)
+                                  deps_loaded (if fresh_preload then NONE else Option.map #placed scoped) sha
+                    val _ = if fresh_preload andalso isSome saved then
+                              Option.app (fn {retained, ...} => retained := true) active_stage else ()
+                  in saved end
                 fun retain_preload () =
                   if portable_inputs andalso not portable_replay_state then
                     SOME (Option.mapPartial (fn {heap, stored, ...} =>
-                      if Checkpoints.file_exists stored then SOME heap else NONE) local_heap)
+                      if Checkpoints.file_exists stored then SOME heap else NONE) unscoped_heap)
                   else
-                    case !Actions.captured_deps_heap of
-                        SOME sha => retain_heap (retain_source_heap sha) deps_loaded NONE sha
-                      | NONE =>
+                    case (!Actions.captured_deps_heap, restored_deps, retained_source) of
+                        (SOME sha, _, SOME source) => retain_scoped source sha
+                      | (NONE, SOME {sha, ...}, SOME source) =>
+                          if !Actions.preloaded_deps_heap then NONE else retain_scoped source sha
+                      | (SOME sha, _, NONE) => retain_heap unscoped_heap ignore deps_loaded NONE sha
+                      | (NONE, SOME {sha, link}, NONE) =>
                           if !Actions.preloaded_deps_heap then NONE
-                          else
-                            case restored_deps of
-                                SOME {sha, link} => retain_heap ignore (restored_source link) placed sha
-                              | NONE => if Checkpoints.path_exists deps_loaded then NONE else SOME NONE
+                          else retain_heap unscoped_heap ignore (restored_source link) placed sha
+                      | _ => if Checkpoints.path_exists deps_loaded then NONE else SOME NONE
+                fun context_use () =
+                  case (active_stage, retained_source) of
+                      (SOME {source, ...}, SOME loaded) => Shared.Checked.Portable (Source.add source [loaded])
+                    | _ => if source_scoped () then Shared.Checked.CheckedOnly
+                           else if portable_inputs andalso not marked_check_only andalso not (isSome edit) then
+                             Shared.Checked.LocationOnly (#input_key action)
+                           else Shared.Checked.CheckedOnly
+                val context_paths =
+                  if source_scoped () andalso not (isSome active_stage andalso isSome retained_source) then []
+                  else context_paths
                 fun offer_build_preparation slot =
                   Option.app (fn result =>
                     if isSome edit orelse not (portable_inputs andalso ProofSetup.context_checkpoints_enabled policy andalso
@@ -2222,15 +2259,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                                   {generation = checked_generation, carry_previous = true, attempt = attempt_id,
                                    inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE, edit_scan_failures = NONE}
                                                     (!marked_spec) spec (valOf (#deps checkpoints))),
-                                   context_use =
-                                     (case proven_source of
-                                         SOME {source, retained} =>
-                                           (if null context_paths then () else retained := true;
-                                            Shared.Checked.Portable [source])
-                                       | NONE =>
-                                           if portable_inputs andalso not marked_check_only andalso not (isSome edit) then
-                                             Shared.Checked.LocationOnly (#input_key action)
-                                           else Shared.Checked.CheckedOnly),
+                                   context_use = context_use (),
                                    action = action, base_state = HolbuildToolchain.base_state tc,
                                    source = original_source, source_hash = source_hash, context_paths = context_paths,
                                    resumed = resumed, resume_before = resume_before, prefix_complete = prefix_complete,
@@ -2238,7 +2267,14 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                                    theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = evidence,
                                    points = points, deps_output_key = deps_output_key, heap_key = checked_heap_key (),
                                    timeouts = ProofSetup.proof_timeouts policy, preload_family = preload_family}
-                                   then offer_build_preparation slot else ();
+                                   then
+                                     (case context_use () of
+                                          Shared.Checked.Portable _ =>
+                                            if null context_paths then ()
+                                            else Option.app (fn {retained, ...} => retained := true) active_stage
+                                        | _ => ();
+                                      offer_build_preparation slot)
+                                   else ();
                                    Option.app (fn ({request, emit, ...} : Edit.observer) =>
                                      if not (#prepare request andalso ProofSetup.context_checkpoints_enabled policy andalso
                                              Actions.checkpoint_source_reusable policy action) orelse
@@ -2422,7 +2458,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 end
               else NONE
             fun execute resume =
-              LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child
+              let
+                val started = ref false
+                fun observe observation = (started := true; observe_child observation)
+                fun run () =
+                  LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe
                 (if #probe_points spec then SOME observe_checked else NONE)
                 (case edit of NONE => scan_observer | SOME {emit, ...} =>
                   SOME {edit = true, report_parents = true, time_steps = false, report = SOME report_edit, validate = NONE,
@@ -2433,8 +2473,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                      if OS.Process.getEnv "HOLBUILD_EDIT_POINT_READY" = SOME "1"
                      then SOME (report_point emit) else NONE})
                 early_failure (if pipelined then SOME {log_dir = log_dir, time_steps = false} else NONE) true policy tc
-                root stage_root (getOpt (checkout, root)) checkpoint_root base_context resume action
+                root (stage_root ()) (getOpt (checkout, root)) checkpoint_root base_context resume action
                 {original_source = original_source, script_source = source_text, completion_checkout = checkout} checkpoints
+              in
+                run () handle e as Source.StageUnavailable msg =>
+                  if !started then raise e else (drop_source_stage msg; run ())
+              end
             fun edit_run (request : Edit.request) =
               let
                 fun replay () = execute (SOME Actions.ReplayEdit)
@@ -2471,7 +2515,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                case edit_request of SOME request => edit_run request | NONE => execute NONE)
             val metadata =
               phase "hol" (fn () =>
-                if pipelined then LocalBuild.with_outline_watch stage (fn () => publish_outline action policy stage) run_hol
+                if pipelined then LocalBuild.with_outline_watch (stage ()) (fn () => publish_outline action policy (stage ())) run_hol
                 else run_hol ())
               handle e =>
                 (finish_deps_heap_phases ();
@@ -2514,9 +2558,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
           handle Base.Error msg => child_failure NONE msg
                | Base.BuildFailure {message, artifacts, ...} => child_failure (#scan artifacts) message)
           handle e => build_failure e
-        val _ = peak := Diagnostics.peak_rss_mb stage
+        val _ = peak := Diagnostics.peak_rss_mb (stage ())
         val cutoff =
-          (if not pipelined orelse Checkpoints.file_exists (Base.stage_finalized_marker stage) then ()
+          (if not pipelined orelse Checkpoints.file_exists (Base.stage_finalized_marker (stage ())) then ()
            else raise Inputs.ActionFailed (Inputs.ProofFailure, "the pipelined build ended before its deferred proofs were finalized");
            case ahead of SOME {finals, ...} => finals cutoff | NONE => cutoff)
           handle e => build_failure e
@@ -2524,7 +2568,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
           if not pipelined then ()
           else
             Actions.install_theory_stage check_cancelled true policy
-              {stage = stage, logical = #logical action, source_file = #source_file action,
+              {stage = stage (), logical = #logical action, source_file = #source_file action,
                input_key = #input_key action, outputs = Actions.action_outputs root action, staged_extra_outputs = [],
                generated_metadata = generated_metadata, log_dir = log_dir}
       in

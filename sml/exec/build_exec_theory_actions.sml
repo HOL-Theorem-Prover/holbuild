@@ -225,7 +225,11 @@ fun module_id_hex id =
    generation is the file POINT.GENERATION.gen naming the states that chain from
    its first and the theory modules (id, digest, name) they load, from which a
    loader can restore a module the worker's store evicted; a point visited again in the same generation adds no state. *)
-val probe_family_for_runtime = HolbuildCallSource.family_for
+fun probe_family_for_runtime runtime deps digest =
+  Storage.probe_family_prefix ^
+  HolbuildHash.string_sha256
+    (HolbuildKVCodec.render ["holbuild-probe-points-v1", "deps=" ^ deps, "file=" ^ digest,
+                             "runtime=" ^ runtime])
 
 fun probe_family deps_key file_hash =
   probe_family_for_runtime (ProofSetup.runtime_identity ()) deps_key file_hash
@@ -1502,6 +1506,8 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     val logical = #logical action
     val source_file = #source_file action
     val stage = action_stage_at stage_root action
+    val source_stage = stage_root <> Storage.stage_root_at root input_key
+    fun stage_io f = if source_stage then HolbuildCallSource.stage_io f else f ()
     val verdict_ready = Option.map (fn _ => Path.concat (stage, "holbuild-verdict-ready")) (Option.mapPartial #report on_verdict)
     val editing = Option.map #edit on_verdict = SOME true
     val edit_parents =
@@ -1562,24 +1568,23 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     val record_script_error =
       not scan andalso HolbuildStatus.json_mode () andalso not (HolbuildActionSandbox.active ()) andalso
       null boundaries andalso null termination_diagnostics
-    val _ =
-      if isSome attached orelse isSome preloaded then
-        (* An ahead child is still waiting for the parent to release it. *)
-        if record_script_error then Base.write_theory_script_start scan edit_parents recording true script_start source_file
-        else ()
-      else prepare_theory_stage_with_verdict verdict_ready edit_parents scan record_script_error speculative
-             (ProofSetup.checks_only policy) recording tc stage_root action
-    (* A script can read its own source even when the child runs only a suffix. *)
-    val _ = Base.write_text staged_source original_source
-    val _ = if ProofSetup.checkpoint_enabled policy andalso ProofSetup.checkpoint_saves_enabled policy then Base.ensure_parent deps_loaded else ()
-    val _ =
-      if ProofSetup.theorem_saves_enabled policy then
-        ensure_theorem_checkpoint_parents theorem_checkpoints
-      else ()
-    val _ = Base.remove_file timeout_marker
-    val _ = Base.remove_file proof_failure_path
-    val _ = if scan then (Base.remove_tree scan_dir; Base.ensure_dir scan_dir) else ()
-    val _ = if recording then (Base.remove_file script_active; Base.remove_file script_finished) else ()
+    val _ = stage_io (fn () =>
+      (if isSome attached orelse isSome preloaded then
+         (* An ahead child is still waiting for the parent to release it. *)
+         if record_script_error then Base.write_theory_script_start scan edit_parents recording true script_start source_file
+         else ()
+       else prepare_theory_stage_with_verdict verdict_ready edit_parents scan record_script_error speculative
+              (ProofSetup.checks_only policy) recording tc stage_root action;
+       if source_stage then test_pause "HOLBUILD_TEST_CALL_SOURCE_STAGE_PAUSE" else ();
+       (* A script can read its own source even when the child runs only a suffix. *)
+       Base.write_text staged_source original_source;
+       if ProofSetup.checkpoint_enabled policy andalso ProofSetup.checkpoint_saves_enabled policy
+       then Base.ensure_parent deps_loaded else ();
+       if ProofSetup.theorem_saves_enabled policy then ensure_theorem_checkpoint_parents theorem_checkpoints else ();
+       Base.remove_file timeout_marker;
+       Base.remove_file proof_failure_path;
+       if scan then (Base.remove_tree scan_dir; Base.ensure_dir scan_dir) else ();
+       if recording then (Base.remove_file script_active; Base.remove_file script_finished) else ()))
     val probe_config = Path.concat(stage, Base.probe_config_file)
     val probe_store = Storage.share_store (Base.checkpoint_cache_root ())
     val scan_family = scan_family checkout {package = #package action, relative_path = #relative_path action}
@@ -1593,8 +1598,9 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     val family = probe_family deps_key source_hash
     val publish_chain = checkpoint_publisher probe_store family (HolbuildToolchain.base_state tc)
     val publish_scan_chain = if scan andalso marked
-      then (Base.ensure_dir scan_points_dir;
-            SOME (checkpoint_publisher probe_store scan_family (HolbuildToolchain.base_state tc)))
+      then stage_io (fn () =>
+        (Base.ensure_dir scan_points_dir;
+         SOME (checkpoint_publisher probe_store scan_family (HolbuildToolchain.base_state tc))))
       else NONE
     val probe_attempt =
       if marked then Base.probe_attempt_id ()
@@ -1606,7 +1612,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     fun state_depth path depth =
       case saved_parent path of SOME parent => state_depth parent (depth + 1) | NONE => depth
     val _ =
-      if recording then
+      if recording then stage_io (fn () =>
         (Base.remove_tree probe_points_dir;
          Base.ensure_parent (Path.concat(probe_points_dir, "point"));
          Base.ensure_parent probe_config;
@@ -1618,15 +1624,16 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                       Int.toString (state_depth (TheoryCache.hol_context_path base_context) 1) else "",
             replay_until = Option.mapPartial #replay_until on_verdict,
             boundaries = boundaries, termination_diagnostics = termination_diagnostics,
-            probe_attempt = probe_attempt, lease = getOpt (OS.Process.getEnv probe_lease_env, "")})
+            probe_attempt = probe_attempt, lease = getOpt (OS.Process.getEnv probe_lease_env, "")}))
       else ()
     val termination_repl = ProofSetup.termination_repl_output policy (SOME timeout_marker)
     fun clear_termination_repl () = Option.app Base.remove_checkpoint termination_repl
-    val _ = clear_termination_repl ()
-    val _ = List.app (Base.ensure_parent o #2) staged_extra_outputs
     val capture = !capture_deps_heap <> NoCapture andalso ProofSetup.saves_progress policy
-    val run_spec = write_theory_script capture (if speculative andalso ProofSetup.proof_steps_enabled policy then SOME (ProofSetup.has_suspension_pruning tc) else NONE) policy completion_checkout root checkpoint_root base_context action source_text
-                                    theorem_checkpoints declaration_checkpoints termination_diagnostics declarations script_start preload timeout_marker resume
+    val run_spec = stage_io (fn () =>
+      (clear_termination_repl ();
+       List.app (Base.ensure_parent o #2) staged_extra_outputs;
+       write_theory_script capture (if speculative andalso ProofSetup.proof_steps_enabled policy then SOME (ProofSetup.has_suspension_pruning tc) else NONE) policy completion_checkout root checkpoint_root base_context action source_text
+                                    theorem_checkpoints declaration_checkpoints termination_diagnostics declarations script_start preload timeout_marker resume))
     val ancestry as {restored = resumed_chain, ...} = resume_ancestry resume
     val point_load_failure = "could not load checked state"
     val direct_leaf = if direct_resume then Storage.direct_checkpoint_leaf (HolbuildToolchain.base_state tc) resumed_chain else NONE
@@ -1645,12 +1652,12 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                 then probe_run_inputs TheoryCache.no_script_inputs tc action else probe_inputs
               val validate = session_state_check point_load_failure resume_inputs plumbing
             in if load = "" andalso validate = "" then []
-               else (Base.write_text restore (load ^ validate); [restore])
+               else stage_io (fn () => (Base.write_text restore (load ^ validate); [restore]))
             end
     val fresh_preload = #files run_spec = [preload, script_start]
     val _ = if fresh_preload andalso null resumed_chain andalso
                TheoryCache.hol_context_path (#context run_spec) = HolbuildToolchain.base_state tc
-            then Base.prepare_checked_preload preload else ()
+            then stage_io (fn () => Base.prepare_checked_preload preload) else ()
     val preloaded =
       Option.mapPartial
         (fn preloaded =>

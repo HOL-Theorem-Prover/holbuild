@@ -16,6 +16,7 @@ from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from remote_exec.call_work import CallClaim, FinishOutcome, FrameKind, PreparationUpdate
+from remote_exec.formats import parse_result
 from remote_exec.worker.call_pins import CallPins
 from remote_exec.worker.calls import run_call
 from remote_exec.worker.client import Coordinator
@@ -513,7 +514,17 @@ def check_optional_publication(root: Path, worker: CallCoordinator, call: Callab
         status.unlink()
 
 
-def prepare_source_context(binary: str, url: str, root: Path, cache: Path) -> None:
+def source_stage_pause(pause: Path, cache: Path) -> Path:
+    deadline = time.monotonic() + 25
+    while not (pause / "reached").exists():
+        assert time.monotonic() < deadline, "the source stage was never reached"
+        time.sleep(0.02)
+    stage, = (path for path in (cache / "checkpoint-store").glob("probe-source-*/.holbuild/stage/action")
+              if not (path.parents[2] / "source-ready").exists())
+    return stage
+
+
+def prepare_source_context(binary: str, url: str, root: Path, cache: Path, *, abandon: bool = False) -> None:
     offer = json.loads((root / "source-recall.result.prepare").read_text())
     with TemporaryDirectory(dir=root, prefix="source-prepare-") as directory:
         work = Path(directory)
@@ -521,16 +532,98 @@ def prepare_source_context(binary: str, url: str, root: Path, cache: Path) -> No
         (work / "checkout").write_text("kept")
         (work / "spec").write_bytes((cache / "blobs" / offer["spec"]).read_bytes())
         (work / "memory").mkdir()
-        result = subprocess.run(
-            [binary, "--remote-cache", url, "--cooperate-dir", str(work / "memory"),
-             "--machine-max-mem", "128", "--child-charge", "64",
-             "exec-call", offer["spec"], offer["attempt"], "--prepare-edit", "64"],
-            env={**os.environ, "HOLBUILD_CACHE": str(cache)}, cwd=work,
-            capture_output=True, text=True, timeout=45,
-        )
-        assert result.returncode == 0, (result.stdout, result.stderr)
-        evidence = (work / "preparation-results").read_text().splitlines()
-        assert evidence[-1] == "finished" and any(row.startswith("retained ") for row in evidence), evidence
+        command = [binary, "--remote-cache", url, "--cooperate-dir", str(work / "memory"),
+                   "--machine-max-mem", "128", "--child-charge", "64",
+                   "exec-call", offer["spec"], offer["attempt"], "--prepare-edit", "64"]
+        if abandon:
+            check_abandoned_source(binary, work, cache, command)
+        else:
+            result = subprocess.run(command, env={**os.environ, "HOLBUILD_CACHE": str(cache)},
+                                    cwd=work, capture_output=True, text=True, timeout=45)
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            evidence = (work / "preparation-results").read_text().splitlines()
+            assert evidence[-1] == "finished" and any(row.startswith("retained ") for row in evidence), evidence
+
+
+def check_abandoned_source(binary: str, work: Path, cache: Path, command: list[str]) -> None:
+    checkpoint_store = cache / "checkpoint-store"
+
+    def sweep() -> None:
+        subprocess.run([binary, "gc", "--cache-only"], env={**os.environ, "HOLBUILD_CACHE": str(cache)},
+                       check=True, timeout=15)
+
+    retained = set(checkpoint_store.glob("probe-source-*/source-ready"))
+    assert retained, checkpoint_store
+    with subprocess.Popen(command, cwd=work, env={**os.environ, "HOLBUILD_CACHE": str(cache),
+                          "HOLBUILD_TEST_CALL_SOURCE_STAGE_PAUSE": str(work)}) as process:
+        try:
+            stage = source_stage_pause(work, cache)
+            sweep()
+            assert stage.is_dir(), "cache maintenance removed the active preparation"
+        finally:
+            process.kill()
+    assert stage.is_dir()
+    sweep()
+    assert not stage.parents[2].exists()
+    assert all(path.is_file() for path in retained)
+
+
+def while_source_is_staged(root: Path, cache: Path, run: Callable[[], None], touch: Callable[[Path], None]) -> None:
+    with TemporaryDirectory(dir=root, prefix="source-paused-") as directory:
+        pause = Path(directory)
+        with patch.dict(os.environ, HOLBUILD_TEST_CALL_SOURCE_STAGE_PAUSE=str(pause)):
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                running = executor.submit(run)
+                try:
+                    touch(source_stage_pause(pause, cache))
+                finally:
+                    (pause / "release").touch()
+                running.result(timeout=45)
+
+
+def run_source_action(binary: str, url: str, root: Path, cache: Path, name: str) -> Point:
+    spec = (root / f"{name}.spec").read_text().strip()
+    result_file = root / f"{name}.result"
+    result = subprocess.run(
+        [binary, "--remote-cache", url, "exec-action", spec, "--checkout", "kept",
+         "--share-deps-heap", "--cache-limit-gb", "1000", "--result", str(result_file)],
+        env={**os.environ, "HOLBUILD_CACHE": str(cache),
+             "HOLBUILD_PROBE_LEASE": str(uuid4()), "HOLBUILD_CHECKPOINT_EVERY_CONTEXT": "0"},
+        cwd=root / "cwd-source-recall", capture_output=True, text=True, timeout=45,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    receipt = parse_result(result_file.read_text())
+    assert receipt.status == "built" and receipt.log_sha256 is not None, receipt
+    log = (root / "remote" / "cas" / receipt.log_sha256).read_text()
+    handle = next(line for line in log.splitlines() if line.startswith("holbuild probe-point\t"))
+    return Point(spec, handle)
+
+
+def checked_source_rows(cache: Path, point: Point) -> list[str]:
+    store = cache / "checkpoint-store"
+    indexes = (path.read_text().splitlines() for path in (store / "checked-index.lease").glob("checked-*/current"))
+    rows, = (rows for rows in indexes if f"family={point.field('family')}" in rows)
+    return rows
+
+
+def source_preload_family(rows: list[str]) -> str:
+    preload, = (line.removeprefix("preload_family=") for line in rows
+                if line.startswith("preload_family="))
+    return preload
+
+
+def check_scoped_source_heap(cache: Path, point: Point) -> None:
+    store = cache / "checkpoint-store"
+    preload = source_preload_family(checked_source_rows(cache, point))
+    assert preload.startswith("probe-source-deps-"), preload
+    assert not list(store.glob("probe-portable-deps-*/deps_loaded.save"))
+    assert not list(store.glob("probe-deps-*/deps_loaded.save"))
+    heap, = store.glob("probe-source-deps-*/deps_loaded.save")
+    sidecar = heap.with_suffix(".save.source")
+    script, = store.glob("probe-source-*/.holbuild/stage/action/src/nested/SourceRecallScript.sml")
+    assert sha256(script.read_bytes()).hexdigest() == point.field("file")
+    assert sidecar.is_file()
+    assert point.generation(cache).is_file()
 
 
 def check_source_handle(
@@ -543,7 +636,7 @@ def check_source_handle(
     handle = worker.saved_point(point.spec)
     result = worker.candidate()
     paths = tuple(Path(path) for path in result.decode().splitlines())
-    assert len(set(paths)) == (2 if mode == "prepared" else 1), paths
+    assert len(set(paths)) == (2 if mode in ("prepared", "revised") else 1), paths
     store = cache / "checkpoint-store"
     for path in set(paths):
         assert path.parts[-3:] == ("src", "nested", "SourceRecallScript.sml"), path
@@ -560,6 +653,33 @@ def check_source_handle(
         assert worker.outcome == "done" and worker.candidate() == result, worker.frames
         assert not worker.replayed and all(kind != "replay-us" for kind, _ in worker.frames), worker.frames
         assert all(path.is_file() for path in paths), paths
+
+
+def check_source_fetch_unavailable(
+    root: Path, cache: Path, worker: CallCoordinator, point: Point, boundary: str,
+    call: Callable[[Point, str | None, str, str], None],
+) -> None:
+    handle = worker.saved_point(point.spec)
+    paths = {Path(path) for path in worker.candidate().decode().splitlines()}
+    source = point.field("file")
+    status = root / "cache-control" / f"cas-get-status-{source}"
+
+    def remove_sources(_: Path) -> None:
+        for path in paths:
+            path.unlink()
+        (cache / "blobs" / source).unlink(missing_ok=True)
+        status.write_text("503")
+
+    try:
+        with patch.dict(os.environ, HOLBUILD_TEST_CACHE_RETRY_DELAYS=""):
+            while_source_is_staged(root, cache, lambda: call(point, boundary, "FleetTest.read_source", "prepared"),
+                                   remove_sources)
+            assert worker.outcome == "done" and worker.replayed, worker.frames
+            assert paths.isdisjoint(Path(path) for path in worker.candidate().decode().splitlines())
+            call(handle, None, "FleetTest.read_source", "prepared")
+            assert worker.outcome == "unavailable" and not worker.frames and not worker.replayed, worker.frames
+    finally:
+        status.unlink(missing_ok=True)
 
 
 def check_reusable_source(
@@ -585,8 +705,16 @@ def check_reusable_source(
                 phases = timing.read_text()
                 assert "name=call-replay-context\t" not in phases and "name=call-replay-deps\t" not in phases, phases
 
+        stages = set((cache / "checkpoint-store").glob("probe-source-*/.holbuild"))
         source_call(pins, source_point, source_first, "FleetTest.optional_save", "find")
         assert worker.outcome == "done" and worker.candidate() == b"0:T" and not worker.saved, worker.frames
+        assert set((cache / "checkpoint-store").glob("probe-source-*/.holbuild")) == stages
+        while_source_is_staged(
+            root, cache, lambda: fresh_call(source_point, source_first, "FleetTest.read_source", "deps"),
+            lambda stage: (stage / "src/nested/SourceRecallScript.sml").mkdir(),
+        )
+        assert worker.outcome == "done" and not worker.saved, worker.frames
+        assert set((cache / "checkpoint-store").glob("probe-source-*/.holbuild")) == stages
         check_optional_publication(root, worker, lambda: fresh_call(source_point, source_first, "FleetTest.describe", "find"))
         check_source_handle(worker, source_point, cache, fresh_call, source_first, "deps")
 
@@ -600,10 +728,55 @@ def check_reusable_source(
 
             return run
 
+        check_scoped_source_heap(source_cache, source_point)
         check_source_handle(worker, source_point, source_cache, source_from("deps"), source_first, "deps")
+        prepare_source_context(binary, url, root, source_cache, abandon=True)
         prepare_source_context(binary, url, root, source_cache)
-        check_source_handle(worker, source_point, source_cache, source_from("context"), source_last, "prepared",
-                            fresh_store=True)
+        check_source_handle(worker, source_point, source_cache, source_from("context"), source_last, "prepared")
+
+        def cache_call(point: Point, place: str | None, entry: str, mode: str) -> None:
+            source_call(pins, point, place, entry, mode)
+
+        source_from("context")(source_point, source_last, "FleetTest.read_source", "prepared")
+        check_source_fetch_unavailable(root, source_cache, worker, source_point, source_last, cache_call)
+
+        peer = run_source_action(binary, url, root, source_cache, "source-peer")
+        recall_receipt = parse_result((root / "source-recall.result").read_text())
+        peer_receipt = parse_result((root / "source-peer.result").read_text())
+        assert peer_receipt.heap_key is not None and peer_receipt.heap_key == recall_receipt.heap_key
+        peer_preload = source_preload_family(checked_source_rows(source_cache, peer))
+        (source_cache / "checkpoint-store" / peer_preload / "deps_loaded.save").unlink()
+        boundary = f"before {peer.field('decl_start')}"
+        timing.unlink(missing_ok=True)
+        invoke(pins, peer, "peer", "placeholders=true\n" + location(peer, boundary), "FleetTest.read_source")
+        assert worker.outcome == "done" and not worker.saved, worker.frames
+        assert Path(os.fsdecode(worker.candidate())).name == "SourcePeerScript.sml"
+        phases = timing.read_text()
+        assert "name=call-replay-deps\tstatus=ok" not in phases, phases
+
+        fallback = root / "worker-source-stage-fallback"
+
+        def build_without_stage() -> None:
+            run_source_action(binary, url, root, fallback, "source-peer")
+
+        while_source_is_staged(root, fallback, build_without_stage,
+                               lambda stage: (stage / "src/peer/SourcePeerScript.sml").mkdir())
+        assert not list((fallback / "checkpoint-store").glob("probe-source-deps-*"))
+
+        original_contexts = [row for row in checked_source_rows(source_cache, source_point)
+                             if row.startswith("source-context ")]
+        assert original_contexts
+        revision = run_source_action(binary, url, root, source_cache, "source-revision")
+        assert not any(row.startswith("source-context ") for row in checked_source_rows(source_cache, revision))
+
+        def revised_call(point: Point, place: str | None, entry: str, mode: str) -> None:
+            source_call(pins, point, place, entry, mode)
+            if place is not None:
+                phases = timing.read_text()
+                assert "name=call-replay-context\t" not in phases, phases
+                assert "name=call-replay-deps\tstatus=ok" in phases, phases
+
+        check_source_handle(worker, revision, source_cache, revised_call, source_last, "revised", fresh_store=True)
 
 
 def check_publication_at_wall_limit(root: Path, worker: CallCoordinator, run: Callable[[], None]) -> None:

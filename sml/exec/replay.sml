@@ -129,6 +129,9 @@ fun opened_point statement =
     ", focus = " ^ Int.toString focus ^ ", application = \"\"} end))"
   end
 
+fun stage_io ({source_stage, ...} : staged) f =
+  if isSome source_stage then HolbuildCallSource.stage_io f else f ()
+
 fun write_config policy ({stage, store, action, source_hash, analysis, ...} : staged) points
       ({probe_inputs, plumbing, probe_attempt, lease} : identity) =
   Actions.write_probe_config policy false action
@@ -205,7 +208,7 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
              then () else raise Stale) locations
     val points = Path.concat (directory, "points")
     val _ = Base.ensure_dir points
-    val _ = write_config policy staged points identity
+    val _ = stage_io staged (fn () => write_config policy staged points identity)
     val setup = Path.concat (directory, "location.sml")
     val opened = opened_point (statement ())
     val arrival = "HolbuildCallEntry.replay_ready (HolbuildProbePoints.parents ())"
@@ -233,10 +236,14 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
       let
         val _ = check ()
         val _ = write_setup before_state
-        val preload = write_inputs staged
-        val _ = Base.write_text generated
-          (Setup.instrumented_source NONE policy NONE true (SOME timeout) (#source_name action)
-             source boundary theorem_checkpoints declaration_checkpoints termination_diagnostics declarations)
+        val preload = stage_io staged (fn () =>
+          let val preload = write_inputs staged
+          in
+            Base.write_text generated
+              (Setup.instrumented_source NONE policy NONE true (SOME timeout) (#source_name action)
+                 source boundary theorem_checkpoints declaration_checkpoints termination_diagnostics declarations);
+            preload
+          end)
         val restore =
           if null restored then "val _ = use " ^ TC.sml_string preload ^ ";\n"
           else ""
@@ -325,10 +332,10 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
     val timeout = Path.concat (stage, "holbuild-tactic-timeout.txt")
     val generated = Path.concat (stage, Base.generated_script_file)
     val start_script = Path.concat (stage, Base.script_start_file)
-    val preload = write_inputs staged
-    val _ = Base.ensure_dir points
+    val preload = stage_io staged (fn () =>
+      let val preload = write_inputs staged
+      in Base.ensure_dir points; write_config (Setup.without_probes policy) staged points identity; preload end)
     val _ = Base.ensure_dir checkpoints
-    val _ = write_config (Setup.without_probes policy) staged points identity
     fun run_one slot (d : Checked.declaration) {boundary = before_byte, restored, deps_heap, modules = _, sources} =
       let
         val {start, boundary, ...} = d
@@ -338,7 +345,7 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
         val _ = Base.remove_file evidence
         val _ = Base.remove_file timing
         val _ = Base.remove_file restored_ok
-        val _ = Base.write_text generated
+        val _ = stage_io staged (fn () => Base.write_text generated
               (Setup.instrumented_source NONE policy NONE false (SOME timeout) (#source_name action)
             (String.substring (source, 0, boundary)) before_byte
             (List.filter (fn cp => #boundary cp <= boundary) theorem_checkpoints) []
@@ -351,7 +358,7 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
            "path = " ^ TC.sml_string save ^ ", ok_text = \"holbuild-prepared-context-v1\\n\", " ^
            "depth = HolbuildRuntime.save_hierarchy_depth ()};\n" ^
            "HolbuildRuntime.write_lines " ^ TC.sml_string timing ^
-           " [LargeInt.toString (Time.toMicroseconds (Time.- (Time.now (), began)))] end;\n")
+           " [LargeInt.toString (Time.toMicroseconds (Time.- (Time.now (), began)))] end;\n"))
         val load_failure = "could not load checked state"
         fun run direct =
           let
@@ -363,9 +370,9 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
               else
                 let val restore = Path.concat (stage, "holbuild-resume-point.sml")
                 in
-                  Base.write_text restore
+                  stage_io staged (fn () => Base.write_text restore
                     ((if isSome direct then "" else Actions.load_hierarchy_code load_failure restored) ^ validate ^
-                    "val _ = TextIO.closeOut (TextIO.openOut " ^ TC.sml_string restored_ok ^ ");\n");
+                    "val _ = TextIO.closeOut (TextIO.openOut " ^ TC.sml_string restored_ok ^ ");\n"));
                   [restore]
                 end
             val argv = ["env"] @ environment @ [Base.statement_error_env ^ "=1"] @

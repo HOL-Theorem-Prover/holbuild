@@ -251,6 +251,7 @@ fun collect_checkpoint_store cache days =
     val store = Checkpoints.share_store cache
     val cutoff = Checkpoints.retention_cutoff days
     fun removable dir = Time.<(Checkpoints.modified_time dir, cutoff) andalso Checkpoints.store_heap_links dir <= 1
+    val _ = HolbuildCallSource.reclaim_abandoned store
     val _ = Checkpoints.reclaim_store_leases false store
   in
     List.foldl
@@ -557,7 +558,8 @@ fun cache_sweep strict label {cache, private_root, checkpoint_root, pinned_modul
   in
     {roots = roots, root_ids = root_ids, private_bytes = private_bytes,
      measure = fn () => timed "walk" (fn () =>
-       (Checkpoints.reclaim_store_leases strict (Checkpoints.share_store cache); measure_shared ())),
+       (HolbuildCallSource.reclaim_abandoned (Checkpoints.share_store cache);
+        Checkpoints.reclaim_store_leases strict (Checkpoints.share_store cache); measure_shared ())),
      remeasure = remeasure, evict = evict,
      lock_path = lock_path, locked = locked, wait_for_lock = wait_for_lock}
   end

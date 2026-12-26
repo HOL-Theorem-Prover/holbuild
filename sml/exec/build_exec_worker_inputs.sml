@@ -580,6 +580,11 @@ fun fetch_spec_blob_from remote (request as {dst, ...}) =
   (Base.ensure_parent dst;
    stage_spec_blob HolbuildCache.fetch_blob HolbuildCache.publish_blob remote request)
 
+fun restore_call_source remote hash dst =
+  fetch_spec_blob_from remote {hash = hash, dst = dst}
+  handle ActionFailed _ => raise HolbuildCallSource.Unavailable
+       | HolbuildRemoteCache.Unavailable _ => raise HolbuildCallSource.Unavailable
+
 fun copy_call_blob remote request =
   stage_spec_blob HolbuildCache.fetch_blob keep_verified_call_blob (SOME remote) request
 

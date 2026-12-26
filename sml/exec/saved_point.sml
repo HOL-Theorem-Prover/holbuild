@@ -55,6 +55,7 @@ fun read_state store ({family, reference, scan, file, deps, runtime, ...} : Holb
     val ({states, modules, parents, source_name_key, sources, ...}, record) =
       Actions.call_generation store family reference
       handle IO.Io _ => raise Unavailable "the saved generation is absent"
+    val _ = if List.all (fn source => HolbuildCallSource.digest source = file) sources then () else raise Stale
     val provenance =
       case (scan, record) of
           (NONE, NONE) => NONE
@@ -184,11 +185,9 @@ fun with_state_using check expected_store restore (point as {family, reference, 
             | NONE => ()
         val (state, modules, provenance, sources) = read_state cache point
         val remote = Option.map #1 restore
-        fun fetch hash dst =
-          HolbuildBuildExecWorkerInputs.fetch_spec_blob_from remote {hash = hash, dst = dst}
-          handle HolbuildBuildExecWorkerInputs.ActionFailed _ => raise HolbuildCallSource.Unavailable
       in
-        HolbuildCallSource.with_files check cache fetch sources (fn () =>
+        HolbuildCallSource.with_files check cache (HolbuildBuildExecWorkerInputs.restore_call_source remote)
+          sources (fn () =>
           with_modules_using check expected_store remote (#chain state) modules
             (fn stores => launch (state, provenance, stores)))
         handle HolbuildCallSource.Unavailable => raise Unavailable "the saved script source is unavailable"

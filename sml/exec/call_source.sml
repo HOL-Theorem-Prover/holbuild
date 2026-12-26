@@ -3,18 +3,21 @@
 structure HolbuildCallSource : sig
   type t
   exception Unavailable
-  val family_for : string -> string -> string -> string
+  exception StageUnavailable of string
+  val stage_io : (unit -> 'a) -> 'a
   val family : t -> string
   val digest : t -> string
+  val matches_script : {digest : string, directory : string, name : string} -> t -> bool
   val encode : t -> string
   val decode : string -> t
-  val create : string -> string -> string -> string -> string -> string -> t
+  val create : string -> string -> string -> string -> t
   val stage_root : string -> t -> string
   val directory : string -> t -> string
   val path : string -> t -> string
   val verify : (unit -> unit) -> string -> t -> unit
-  val trim : string -> t -> unit
+  val retain : string -> t -> unit
   val discard : string -> t -> unit
+  val reclaim_abandoned : string -> unit
   val add : t -> t list -> t list
   val with_files : (unit -> unit) -> string -> (string -> string -> unit) -> t list -> (unit -> 'a) -> 'a
 end =
@@ -27,21 +30,28 @@ structure FS = Posix.FileSys
 structure File = HolbuildFileUtil
 structure Protocol = HolbuildAnalysisProtocol
 
-type t = {runtime : string, deps : string, digest : string, id : string,
-          script_dir : string, name : string, location : string}
+type t = {digest : string, id : string, script_dir : string, name : string, location : string}
 exception Unavailable
+exception StageUnavailable of string
 
-fun family_for runtime deps digest =
-  Storage.probe_family_prefix ^
-  HolbuildHash.string_sha256
-    (HolbuildKVCodec.render ["holbuild-probe-points-v1", "deps=" ^ deps, "file=" ^ digest,
-                             "runtime=" ^ runtime])
+fun stage_io f =
+  f () handle e as IO.Io _ => raise StageUnavailable (General.exnMessage e)
+            | e as OS.SysErr _ => raise StageUnavailable (General.exnMessage e)
+            | Base.Error msg => raise StageUnavailable msg
+            | HolbuildFileLock.Error msg => raise StageUnavailable msg
+            | Unavailable => raise StageUnavailable "the source stage is unavailable"
 
-fun family ({runtime, deps, digest, ...} : t) = family_for runtime deps digest
+val family_prefix = Storage.probe_family_prefix ^ "source-"
+fun family ({id, ...} : t) = family_prefix ^ id
+fun finished dir = Path.concat (dir, "source-ready")
+
 fun digest (source : t) = #digest source
 
-fun encode ({runtime, deps, digest, id, script_dir, name, location} : t) =
-  Protocol.join [runtime, deps, digest, id, script_dir, name, location]
+fun matches_script {digest, directory, name} (source : t) =
+  #digest source = digest andalso #script_dir source = directory andalso #name source = name
+
+fun encode ({digest, id, script_dir, name, location} : t) =
+  Protocol.join [digest, id, script_dir, name, location]
 
 fun component name =
   name <> "" andalso name <> "." andalso name <> ".." andalso Path.file name = name andalso
@@ -54,19 +64,18 @@ fun arcs "" = []
 
 fun decode text =
   case Protocol.split text of
-      [runtime, deps, digest, id, script_dir, name, location] =>
-        if List.all HolbuildHash.valid_sha256 [deps, digest, id, location] andalso component name then
+      [digest, id, script_dir, name, location] =>
+        if List.all HolbuildHash.valid_sha256 [digest, id, location] andalso component name then
           (ignore (arcs script_dir);
-           {runtime = runtime, deps = deps, digest = digest, id = id, script_dir = script_dir, name = name,
-            location = location})
+           {digest = digest, id = id, script_dir = script_dir, name = name, location = location})
         else raise Unavailable
     | _ => raise Unavailable
 
-fun folders (source : t) = [family source, "sources", #id source]
-fun script_folders (source : t) = folders source @ arcs (#script_dir source)
+fun folders id = [family_prefix ^ id, ".holbuild", "stage", "action"]
+fun script_folders (source : t) = folders (#id source) @ arcs (#script_dir source)
 fun inside store dirs = foldl (fn (dir, parent) => Path.concat (parent, dir)) store dirs
 
-fun stage_root store source = inside (OS.FileSys.fullPath store) (folders source)
+fun stage_root store (source : t) = inside (OS.FileSys.fullPath store) (folders (#id source))
 
 fun directory store (source : t) =
   let val path = inside (OS.FileSys.fullPath store) (script_folders source)
@@ -85,25 +94,23 @@ fun checked_directory create path =
       else raise e
   end
 
-fun create store runtime deps digest script_dir name =
+fun create store digest script_dir name =
   let
-    val dir = OS.FileSys.fullPath store
+    val _ = Base.ensure_dir store
     val id = HolbuildHash.string_sha256 (HolbuildTempPath.suffix ())
-    val stage = inside dir ([family_for runtime deps digest, "sources", id] @ arcs script_dir)
-    val family = Path.concat (dir, family_for runtime deps digest)
-    val stages = Path.concat (family, "sources")
-    val _ = checked_directory true family
-    val _ = checked_directory true stages
-    val _ = FS.mkdir (Path.concat (stages, id), FS.S.irwxu)
-    val source = {runtime = runtime, deps = deps, digest = digest, id = id, script_dir = script_dir, name = name,
-                  location = HolbuildHash.string_sha256 stage}
-  in if component name then source else raise Unavailable end
+    val stage = inside (OS.FileSys.fullPath store) (folders id @ arcs script_dir)
+  in
+    if component name then
+      {digest = digest, id = id, script_dir = script_dir, name = name,
+       location = HolbuildHash.string_sha256 stage}
+    else raise Unavailable
+  end
 
 fun add (source : t) sources =
   if List.exists (fn other : t => #location source = #location other andalso #name source = #name other) sources
   then sources else source :: sources
 
-fun trim store (source : t) =
+fun retain store (source : t) =
   let
     fun keep dir next nested =
       if Storage.path_exists dir then
@@ -116,14 +123,24 @@ fun trim store (source : t) =
       | trim_to_source dir (next :: rest) = keep dir next (fn sub => trim_to_source sub rest)
   in
     ignore (directory store source);
-    trim_to_source (stage_root store source) (arcs (#script_dir source))
+    trim_to_source (stage_root store source) (arcs (#script_dir source));
+    File.write_text_atomic (finished (Path.concat (store, family source))) ""
   end
 
 fun discard store source =
+  HolbuildRemoveTree.remove_untrusted (Path.concat (store, family source))
+
+fun reclaim_abandoned store =
   let
-    val stage = stage_root store source
-    val _ = HolbuildRemoveTree.remove_untrusted stage
-  in OS.FileSys.rmDir (Path.dir stage) handle OS.SysErr _ => () end
+    fun unfinished dir =
+      let val name = Path.file dir
+          val id = String.extract (name, size family_prefix, NONE)
+      in HolbuildHash.valid_sha256 id andalso not (Storage.file_exists (finished dir)) end
+    fun reclaim dir =
+      if String.isPrefix family_prefix (Path.file dir) andalso unfinished dir then
+        ignore (Storage.try_evict_store_family_if (fn () => unfinished dir) dir)
+      else ()
+  in List.app reclaim (Storage.children store) end
 
 fun check_folders create store source =
   let
@@ -150,7 +167,10 @@ fun materialize check store fetch (source : t) =
         val tmp = HolbuildTempPath.near dst ".source"
         fun copy () =
           (fetch (digest source) tmp;
-           if matches check source tmp then File.rename_replace {old = tmp, new = dst} else raise Unavailable)
+           if matches check source tmp then
+             (File.rename_replace {old = tmp, new = dst};
+              File.write_text_atomic (finished (Path.concat (store, family source))) "")
+           else raise Unavailable)
       in (copy () before Base.remove_file tmp) handle e => (Base.remove_file tmp; raise e) end
   in
     if (matches check source dst handle IO.Io {cause, ...} =>
