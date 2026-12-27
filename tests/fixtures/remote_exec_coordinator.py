@@ -204,8 +204,8 @@ class Handler(BaseHTTPRequestHandler):
         self.log_request_line()
         if self.path == "/v1/batches":
             return self.answer(405, {"detail": "Method Not Allowed"})
-        parts = self.path.split("/")
-        batch = state / f"{parts[3]}.batch" if len(parts) == 5 and parts[4] == "events" else None
+        parts = self.path.partition("?")[0].split("/")
+        batch = state / f"{parts[3]}.batch" if len(parts) == 5 and parts[4] in {"events", "follow"} else None
         if batch is None or not batch.exists():
             return self.answer(404, {"detail": "no such batch"})
         if (state / "down").exists() or (state / "ended").exists() or batch.with_suffix(".events-unavailable").exists():

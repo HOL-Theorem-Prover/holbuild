@@ -12,18 +12,9 @@ val destination = ref (NONE : string option)
 val command_kind = ref (NONE : string option)
 val call_id = ref (NONE : string option)
 val call_cursor = ref (NONE : LargeInt.int option)
-val call_fleet = ref (NONE : {coordinator : string, curl_config : string option} option)
+val call_fleet = ref ([] : string list)
 
-fun record_call_fleet url =
-  let
-    fun absolute path =
-      if OS.Path.isAbsolute path then path else OS.FileSys.getDir () ^ "/" ^ path
-  in
-    Option.app (fn coordinator =>
-      call_fleet := SOME
-        {coordinator = coordinator, curl_config = Option.map absolute (HolbuildRemoteExec.curl_config_path ())})
-      (HolbuildRemoteExec.call_coordinator_url url)
-  end
+fun record_call_fleet url = call_fleet := HolbuildRemoteExec.call_fleet_fields url
 
 val plans = ref ([] : string list)
 val follows = ref ([] : string list)
@@ -54,11 +45,7 @@ fun timestamp name t = number name (Time.toMilliseconds t)
 fun call_fields () =
   J.json_optional_string_field "call_id" (!call_id) @
   J.json_optional_field number "call_cursor" (!call_cursor) @
-  (case !call_fleet of
-       NONE => []
-     | SOME {coordinator, curl_config} =>
-         J.json_string_field "call_coordinator" coordinator ::
-         J.json_optional_string_field "call_curl_config" curl_config)
+  !call_fleet
 fun pid () = LargeInt.toString (SysWord.toLargeInt (Posix.Process.pidToWord (Posix.ProcEnv.getpid ())))
 
 fun locked f =

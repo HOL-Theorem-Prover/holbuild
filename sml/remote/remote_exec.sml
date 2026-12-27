@@ -157,6 +157,18 @@ fun call_coordinator_url url =
     then NONE else SOME (endpoint (prefix ^ rest) "")
   end
 
+fun call_fleet_fields url =
+  case call_coordinator_url url of
+      NONE => []
+    | SOME coordinator =>
+        let
+          fun absolute path =
+            if OS.Path.isAbsolute path then path else OS.FileSys.getDir () ^ "/" ^ path
+        in
+          HolbuildStatus.json_string_field "call_coordinator" coordinator ::
+          HolbuildStatus.json_optional_string_field "call_curl_config" (Option.map absolute (curl_config_path ()))
+        end
+
 (* The string value of a field in one JSON object, as the coordinator writes
    it: NONE when the field is missing or not a string.  Only the escapes a
    theory name, state or failure message can carry are decoded. *)
@@ -578,14 +590,14 @@ fun follow report_events scan_sources accept_completion url batch_id (on_change 
                              else raise Fail "invalid failure scan source"
                 in HolbuildStatus.json_string_field "source_file" source ^ "," ^ rest end
               val (event, fields) =
-                if kind = "edit-point-ready" then ("point_ready", fields)
-                else if kind = "edit-failure" then ("proof_failure", source_fields ())
+                if kind = "edit-point-ready" then ("point_ready", fields :: call_fleet_fields url)
+                else if kind = "edit-failure" then ("proof_failure", [source_fields ()])
                 else raise Fail ("unknown build scan frame " ^ kind)
             in
               HolbuildStatus.emit_json event
-                [HolbuildStatus.json_string_field "batch_id" batch_id,
-                 HolbuildStatus.json_string_field "input_key" key,
-                 HolbuildStatus.json_string_field "attempt_token" attempt, fields]
+                (HolbuildStatus.json_string_field "batch_id" batch_id ::
+                 HolbuildStatus.json_string_field "input_key" key ::
+                 HolbuildStatus.json_string_field "attempt_token" attempt :: fields)
             end
       in
         if cursor <= !scan_cursor then false
