@@ -1090,28 +1090,26 @@ class Coordinator:
     ) -> Claim | CallClaim | None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait_s
-        with (
-            self._track_claim(tiers, worker, host.id, host.rank, kind),
-            self.calls.waiting(
-                host,
-                worker,
-                kind,
-                accept_edits=accept_edits,
-                accept_goal_differences=accept_goal_differences,
-            ) as waiter,
-        ):
+        with self.calls.waiting(
+            host,
+            worker,
+            kind,
+            accept_edits=accept_edits,
+            accept_goal_differences=accept_goal_differences,
+        ) as waiter:
             while not await disconnected():
-                waiter.begin_scan()
-                call = await self.calls.claim(
-                    host,
-                    tiers,
-                    worker,
-                    kind,
-                    disconnected,
-                    accept_edits=accept_edits,
-                    accept_goal_differences=accept_goal_differences,
-                )
-                waiter.finish_scan(None if call is None else call.call_id)
+                with self._track_claim(tiers, worker, host.id, host.rank, kind):
+                    waiter.begin_scan()
+                    call = await self.calls.claim(
+                        host,
+                        tiers,
+                        worker,
+                        kind,
+                        disconnected,
+                        accept_edits=accept_edits,
+                        accept_goal_differences=accept_goal_differences,
+                    )
+                    waiter.finish_scan(None if call is None else call.call_id)
                 if call is not None:
                     return call
                 if waiter.future.done() and loop.time() < deadline:
@@ -1150,14 +1148,8 @@ class Coordinator:
             loop.create_future(),
             call_waiter=call_waiter,
         )
-        # A mixed claim already tracks the slot across its build and call scans.
-        registration = (
-            self._track_claim(tiers, worker, host_id, host_rank, kind)
-            if call_waiter is None
-            else contextlib.nullcontext()
-        )
         try:
-            with registration:
+            with self._track_claim(tiers, worker, host_id, host_rank, kind):
                 try:
                     while True:
                         quarantine = (
