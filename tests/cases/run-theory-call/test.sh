@@ -26,6 +26,9 @@ val _ = case OS.Process.getEnv "HOLBUILD_TEST_REPLAY_SLEEP" of
     SOME _ => OS.Process.sleep (Time.fromSeconds 60)
   | NONE => ();
 
+structure ScriptTextIO = TextIO;
+structure TextIO = struct end;
+
 Theorem first: T /\ (T \/ F)
 Proof
   conj_tac
@@ -40,8 +43,8 @@ Proof
   >- cheat
 QED
 
-val _ = TextIO.closeIn (TextIO.openIn "TargetScript.sml");
-val _ = Option.app (TextIO.closeIn o TextIO.openIn) (OS.Process.getEnv "HOLBUILD_TEST_LATE_FILE");
+val _ = ScriptTextIO.closeIn (ScriptTextIO.openIn "TargetScript.sml");
+val _ = Option.app (ScriptTextIO.closeIn o ScriptTextIO.openIn) (OS.Process.getEnv "HOLBUILD_TEST_LATE_FILE");
 
 Theorem third: T
 Proof

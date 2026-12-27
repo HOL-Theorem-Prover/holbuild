@@ -1310,9 +1310,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                       val stage = Actions.action_stage root action
                       val _ = Actions.prepare_theory_stage false (#check_only spec) (ProofSetup.preparation_recheck ()) tc root action
                       val state = Base.temp_near (OS.Path.concat (checkpoint_root, "holbuild-preload"))
-                      val {file = path, loaded, release = gate} = Actions.write_gate state
-                      val files = path :: map (fn name => OS.Path.concat (stage, name))
-                                         ["holbuild-child-policy.sml", Base.script_start_file, "holbuild-export-theory.sml"]
+                      val {file = path, loaded, release = gate} = Actions.write_gate true state
+                      val files = path :: Base.child_policy_path stage true ::
+                                  map (fn name => OS.Path.concat (stage, name))
+                                    [Base.script_start_file, "holbuild-export-theory.sml"]
                       val choice = ref NONE
                       val ready = if answer_before_upload andalso not (#no_checkpoint_saves spec) then
                                     SOME (Base.temp_near (OS.Path.concat (stage, "holbuild-failure-ready"))) else NONE

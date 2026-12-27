@@ -296,9 +296,9 @@ fun load_hierarchy_code failure chain =
 (* A state saved in a session serves only runs with the same inputs and environment. *)
 fun session_state_check failure probe_inputs plumbing =
   if isSome (Base.session_checkpoints ()) then
-    "val _ = if HolbuildProbePoints.matches_generation_inputs " ^
-    HolbuildToolchain.sml_string probe_inputs ^ " " ^ HolbuildToolchain.sml_list plumbing ^
-    " then () else raise Fail (" ^ HolbuildToolchain.sml_string (failure ^ ": inputs or environment changed") ^ ");\n"
+    "val _ = HolbuildProbePoints.require_generation_inputs " ^
+    HolbuildToolchain.sml_string probe_inputs ^ " " ^ HolbuildToolchain.sml_list plumbing ^ " " ^
+    HolbuildToolchain.sml_string (failure ^ ": inputs or environment changed") ^ ";\n"
   else ""
 
 fun native_checkpoint_load_rejected leaf message =
@@ -1191,7 +1191,7 @@ fun stage_files stage source_file : stage_files =
   let fun path name = Path.concat (stage, name)
   in
     {stage = stage, staged_source = path (Path.file source_file),
-     child_policy = path "holbuild-child-policy.sml", preload = path "holbuild-preload.sml",
+     child_policy = Base.child_policy_path stage false, preload = path "holbuild-preload.sml",
      theory_exporter = path "holbuild-export-theory.sml", script_start = path Base.script_start_file,
      parents_report = path "holbuild-theory-parents.txt", mldeps_report = path "holbuild-theory-mldeps.txt",
      timeout_marker = path "holbuild-tactic-timeout.txt", script_active = path Base.script_active_file,
@@ -1224,7 +1224,7 @@ fun prepare_theory_stage_with_verdict verdict_ready edit_parents scan record_scr
        input staged at the same path. *)
     List.app stage_input (#inputs action);
     Base.write_child_policy_with
-      {module_cache = not speculative orelse Base.reads_module_store (), pipelined = speculative} tc child_policy;
+      {module_cache = not speculative orelse Base.reads_module_store ()} tc child_policy;
     Base.write_theory_script_start speculative scan edit_parents time_declarations record_script_error
       script_start (#source_file action);
     Base.write_theory_exporter
@@ -1493,7 +1493,7 @@ fun write_probe_config policy time_steps (action : Base.theory_action)
   end
 
 (* A file that makes HOL write LOADED and then wait for RELEASE. *)
-fun write_gate base =
+fun write_gate resumed base =
   let
     val file = base ^ ".sml"
     val release = base ^ ".release"
@@ -1501,7 +1501,8 @@ fun write_gate base =
     val quote = HolbuildToolchain.sml_string
   in
     Base.write_text file
-      ("val _ = let fun wait () = if OS.FileSys.access (" ^ quote release ^
+      (if resumed then "val _ = HolbuildRuntime.wait_for_release " ^ quote loaded ^ " " ^ quote release ^ ";\n"
+       else "val _ = let fun wait () = if OS.FileSys.access (" ^ quote release ^
        ", []) then () else (OS.Process.sleep (Time.fromMilliseconds 1); wait ()) in " ^
        "TextIO.closeOut (TextIO.openOut " ^ quote loaded ^ "); wait () end;\n");
     {file = file, loaded = loaded, release = release}
@@ -1592,7 +1593,7 @@ datatype child_start = Attached of (unit -> unit) | Preloaded of preloaded_child
 type gate = {file : string, pass : TheoryCache.child_observation ref -> unit}
 
 type child_plan =
-  {start : child_start, gate : gate option, fresh_preload : bool, run_context : TheoryCache.hol_context,
+  {start : child_start, gate : gate option, fresh_preload : bool, run_context : TheoryCache.hol_context, resumes : bool,
    restore_files : string list, early_failure : early_failure_report option,
    capture : bool, link_modules : string option}
 
@@ -1976,15 +1977,6 @@ fun prepare direct_resume
     (* Before HOL starts even if the key changes later, so that an input staged
        at this path no longer has its declared digest. *)
     val _ = configure input_key
-    fun confirmed_gate confirm =
-      let
-        val {file, loaded, release} = write_gate (Base.temp_near (Path.concat (stage, "holbuild-gate")))
-        fun pass observation =
-          (configure (confirm ());
-           exclude_wait observation (Storage.modified_time loaded);
-           Base.write_text release "")
-      in {file = file, pass = pass} end
-    val gate = Option.map confirmed_gate (Option.mapPartial #confirm on_verdict)
     val termination_repl = ProofSetup.termination_repl_output policy (SOME timeout_marker)
     val _ = Option.app Base.remove_checkpoint termination_repl
     val _ = List.app (Base.ensure_parent o #2) staged_extra_outputs
@@ -2011,6 +2003,16 @@ fun prepare direct_resume
                else (Base.write_text restore (load ^ validate); [restore])
             end
     val fresh_preload = #files run_spec = [preload, script_start]
+    val resumes = not fresh_preload orelse not (null resumed_chain)
+    fun confirmed_gate confirm =
+      let
+        val {file, loaded, release} = write_gate resumes (Base.temp_near (Path.concat (stage, "holbuild-gate")))
+        fun pass observation =
+          (configure (confirm ());
+           exclude_wait observation (Storage.modified_time loaded);
+           Base.write_text release "")
+      in {file = file, pass = pass} end
+    val gate = Option.map confirmed_gate (Option.mapPartial #confirm on_verdict)
     val _ = if fresh_preload andalso null resumed_chain andalso
                TheoryCache.hol_context_path (#context run_spec) = HolbuildToolchain.base_state tc
             then Base.prepare_checked_preload preload else ()
@@ -2146,7 +2148,7 @@ fun prepare direct_resume
     {stage = {stage_root = stage_root, files = files, log_dir = log_dir, staged_extra_outputs = staged_extra_outputs},
      checkpoint = {base = checkpoint_base, deps_loaded = deps_loaded, direct_leaf = direct_leaf,
                    script = run_spec, termination_repl = termination_repl},
-     child = {start = start, gate = gate, fresh_preload = fresh_preload, run_context = run_context,
+     child = {start = start, gate = gate, fresh_preload = fresh_preload, run_context = run_context, resumes = resumes,
               restore_files = restore_files, early_failure = on_ready, capture = capture andalso fresh_preload,
               link_modules = if !capture_deps_heap = CaptureHeapAndModules then SOME (Base.module_store tc) else NONE},
      reports = {verdict = verdict, scan = scan, run_log = run_log, failure_source = failure_source,
@@ -2277,9 +2279,9 @@ fun await_early_failure request (attempt as {policy, ...} : attempt) checkpoint
 
 fun run_child (request as {tc, ...} : theory_run) ({check_cancelled, inputs_stand, observe_child, ...} : run_hooks)
       (attempt as {policy, ...} : attempt)
-      ({stage = run_stage as {files = {stage, preload, child_policy, theory_exporter, ...}, log_dir, ...},
+      ({stage = run_stage as {files = {stage, preload, theory_exporter, ...}, log_dir, ...},
         checkpoint = checkpoint as {deps_loaded, script, ...},
-        child = {start, gate, fresh_preload, run_context, restore_files, early_failure, capture, link_modules},
+        child = {start, gate, fresh_preload, run_context, resumes, restore_files, early_failure, capture, link_modules},
         reports = reports as {verdict = {ready = verdict_ready, observer, ...}, scan, ...}, ...} : prepared_run) =
   let
     fun launch observation =
@@ -2292,7 +2294,8 @@ fun run_child (request as {tc, ...} : theory_run) ({check_cancelled, inputs_stan
                else if TheoryCache.hol_context_path (#context script) = deps_loaded then "deps"
                else "prefix"))
             TheoryCache.theory_child_oom_score stage stage run_context
-            (restore_files @ (case gate of SOME {file, ...} => [file] | NONE => []) @ [child_policy] @ #files script @ [theory_exporter])
+            (restore_files @ (case gate of SOME {file, ...} => [file] | NONE => []) @
+             [Base.child_policy_path stage resumes] @ #files script @ [theory_exporter])
             Base.script_build_log_file (SOME (Storage.current_build_log log_dir)) failure_message
         (* Without a token of its own, a stopped thread would go on waiting for machine memory.
            A cancel from before the token is only seen by asking. *)

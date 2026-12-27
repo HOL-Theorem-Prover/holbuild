@@ -141,16 +141,7 @@ fun stage_source check remote tc {spec = text, file, deps, parents} dir root res
         val analysis = Local.action_checkpoints tc policy checkpoints action source
         val stage = Actions.action_stage root action
         val light = isSome (Option.mapPartial #missing_dependency validation)
-        val _ =
-          if light then
-            let val old = !Base.report_missing_loads
-                fun restore () = Base.report_missing_loads := old
-            in
-              Base.report_missing_loads := true;
-              (Actions.prepare_theory_stage false true true tc root action handle e => (restore (); raise e))
-              before restore ()
-            end
-          else Actions.prepare_theory_stage false true true tc root action
+        val _ = Actions.prepare_theory_stage false true true tc root action
         fun scratch_file sha =
           let val path = scratch_path sha
           in Base.ensure_parent path; Inputs.fetch_spec_blob_from remote {hash = sha, dst = path}; scratch_ready path; path end

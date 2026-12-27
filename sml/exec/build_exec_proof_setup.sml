@@ -1465,13 +1465,13 @@ fun failed_prefix_resume_source prefix_source policy scan contexts timeout_marke
       in
         String.concat
           [HolbuildTheoryCheckpoints.source_line_pragma source (#theorem_start checkpoint),
-           "val _ = HolbuildTerminationDiagnosticsRuntime.begin_definition ", location_args, ";\n",
-           "val _ = HolbuildTerminationDiagnosticsRuntime.print_goal ", location_args,
-           " (HolbuildTerminationDiagnosticsRuntime.goal_text (HolbuildProofRuntime.project_history goalStack.initial_goal));\n",
+           "val _ = HolbuildProofRuntime.TerminationDiagnostics.begin_definition ", location_args, ";\n",
+           "val _ = HolbuildProofRuntime.TerminationDiagnostics.print_goal ", location_args,
+           " (HolbuildProofRuntime.TerminationDiagnostics.goal_text (HolbuildProofRuntime.project_history goalStack.initial_goal));\n",
            "val ", name, " = ", finish_failed_prefix_call, ";\n",
            "val ", induction, " = HolbuildTerminationCheckpointRuntime.induction ",
            HolbuildToolchain.sml_string induction, ";\n",
-           "\nval _ = HolbuildTerminationDiagnosticsRuntime.end_definition ",
+           "\nval _ = HolbuildProofRuntime.TerminationDiagnostics.end_definition ",
            location_args, ";\n"]
       end
     val plan_line =
@@ -1497,7 +1497,7 @@ fun failed_prefix_resume_source prefix_source policy scan contexts timeout_marke
           | NONE => ""
     val resumed_timing =
       if null (#spans declarations) then ("", "")
-      else ("val _ = HolbuildAbortDeclaration := HolbuildProbePoints.abort_declaration;\n" ^
+      else ("val _ = HolbuildRuntime.set_abort_declaration HolbuildProbePoints.abort_declaration;\n" ^
             "val _ = HolbuildProbePoints.begin_declaration " ^ Int.toString (#theorem_start checkpoint) ^
             " " ^ Int.toString (#boundary checkpoint) ^ ";\n",
             "val _ = HolbuildProbePoints.end_declaration ();\n")

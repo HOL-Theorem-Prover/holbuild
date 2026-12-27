@@ -90,12 +90,13 @@ Ancestors bool
 val _ = save_thm ("a" ^ LargeInt.toString (Time.toMicroseconds (Time.now ())), TRUTH);
 SML
 
-# write_t STEP [AFTER]: theory T, on A, whose second theorem's last step is
-# STEP, followed by AFTER.  C is a dependency T's preload doesn't load.
+# write_t STEP [AFTER [BEFORE]]: theory T, on A, whose second theorem's last
+# step is STEP. BEFORE and AFTER surround the theorems. T's preload skips C.
 write_t() {
   cat > "$project/src/TScript.sml" <<SML
 Theory T
 Ancestors A
+${3:-}
 
 Theorem t1:
   T
@@ -205,8 +206,43 @@ c_manifest_read_once() {
   require_file "$worker_cache/actions/$c_key/manifest"
 }
 
+# A full-install prefix must retain the script's names while still reporting
+# a caught quiet load on a light resume.
+cp -a "$tmpdir/remote" "$tmpdir/before-qload"
+for meta in extended replaced; do
+  if [[ $meta == extended ]]; then
+    meta_open='open Meta'
+    quiet_loader=qload
+  else
+    meta_open=''
+    quiet_loader=saved_qload
+  fi
+  prefix=$(cat <<SML
+val saved_qload = Meta.qload;
+structure Meta = struct $meta_open val project_fact = TRUTH end;
+fun load (n : int) = n + 1;
+SML
+)
+  write_toml "install_dependencies_first = true"
+  write_t 'ALL_TAC >> ALL_TAC >> FAIL_TAC "save a prefix"' '' "$prefix"
+  worker "$meta-full-prefix"
+  expect_exec_action "$meta-full-prefix" 1 "status=failed" "failure=proof"
+  hydrated "$meta-full-prefix" full 2
+  write_toml
+  write_t 'ALL_TAC >> ALL_TAC >> ACCEPT_TAC (if load 41 = 42 then Meta.project_fact else raise Fail "wrong load")' \
+    "$(printf '\nval c_loaded = (%s ("../../../obj/src/C" ^ "Theory"); true) handle _ => false;\n%s\n' \
+      "$quiet_loader" 'val _ = save_thm (if c_loaded then "c_loaded" else "c_missing", TRUTH);')" "$prefix"
+  worker "$meta-resumed"
+  expect_exec_action "$meta-resumed" 0 "status=built"
+  require_grep 'from: failed-prefix checkpoint' "$tmpdir/$meta-resumed.log"
+  reran "$meta-resumed"
+  rm -rf "$tmpdir/remote"/*
+  cp -a "$tmpdir/before-qload"/. "$tmpdir/remote"/
+done
+
 # A failing target, with no checkpoint to resume from, starts from a fresh
 # preload: its dependencies are installed first.  It shares its prefix.
+write_t 'FAIL_TAC "first failure"'
 worker first
 expect_exec_action first 1 "status=failed" "failure=proof"
 asks_dependencies_first && { echo "a named target's spec asks for the dependencies first" >&2; exit 1; }

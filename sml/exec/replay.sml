@@ -113,8 +113,7 @@ fun opened_point statement =
       case statement of
           NONE => ("boolSyntax.T", "[]", 0)
         | SOME path =>
-            ("let val input = TextIO.openIn " ^ TC.sml_string path ^
-             " val text = TextIO.inputAll input before TextIO.closeIn input in Parse.Term [QUOTE text] end",
+            ("Parse.Term [QUOTE (HolbuildRuntime.read_text " ^ TC.sml_string path ^ ")]",
              "[statement]", 1)
   in
     "fn () => (HolbuildProbePoints.replay := NONE; HolbuildProbePoints.saved_ref := " ^
@@ -201,7 +200,6 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
        "], placeholders = " ^ Bool.toString placeholders ^ ", save_points = " ^ Bool.toString save_points ^ "} " ^
        "(fn saved => (HolbuildCallEntry.replay_ready (HolbuildProbePoints.parents ()); HolbuildCallEntry.solve (" ^ opened_point (statement ()) ^ "))) " ^
        "HolbuildCallEntry.finish_replay HolbuildCallEntry.unavailable_replay HolbuildCallEntry.refuse_replay;\n")
-    val child_policy = Path.concat (stage, "holbuild-child-policy.sml")
     val start = Path.concat (stage, Base.script_start_file)
     val timeout = Path.concat (stage, "holbuild-tactic-timeout.txt")
     val generated = Path.concat (stage, Base.generated_script_file)
@@ -217,8 +215,10 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
           if null restored then "val _ = use " ^ TC.sml_string preload ^ ";\n"
           else ""
         val script = Path.concat (directory, "replay.sml")
+        val resumed = not (null restored)
+        val use_policy = if resumed then "HolbuildRuntime.use " else "use "
         val _ = Base.write_text script
-          ("val _ = use " ^ TC.sml_string child_policy ^ ";\n" ^ restore ^
+          ("val _ = " ^ use_policy ^ TC.sml_string (Base.child_policy_path stage resumed) ^ ";\n" ^ restore ^
            "val _ = HolbuildRuntime.use " ^ TC.sml_string start ^ ";\n" ^
            "val _ = HolbuildProbePoints.replay_ended ();\n")
       in
@@ -299,20 +299,20 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
         val _ = Base.remove_file evidence
         val _ = Base.remove_file timing
         val _ = Base.remove_file restored_ok
+        (* A prepared declaration state can precede the first theorem, or be
+           used by a later run that asks for proof steps. Bind the proof
+           runtime before that state can contain project opens. *)
+        val runtime = if before_byte = 0 then HolbuildProofRuntimeModule.proof_runtime_prelude tc else ""
         val _ = Base.write_text generated
-              (Setup.instrumented_source tc NONE policy NONE false (SOME timeout) (#source_name action)
+              (runtime ^ Setup.instrumented_source tc NONE policy NONE false (SOME timeout) (#source_name action)
             (String.substring (source, 0, boundary)) before_byte
             (List.filter (fn cp => #boundary cp <= boundary) theorem_checkpoints) []
             (List.filter (fn t => #boundary t <= boundary) termination_diagnostics)
             {spans = List.filter (fn (_, stop) => stop <= boundary) (#spans declarations),
              line_pragmas = List.filter (fn {offset, ...} => offset <= boundary) (#line_pragmas declarations)} ^
            "\nval _ = HolbuildProbePoints.finish_declarations ();\n" ^
-           "val _ = let val began = Time.now () in\n" ^
-           "HolbuildCheckpointSaveRuntime.save_checkpoint {label = \"prepared_context\", default_share = false, " ^
-           "path = " ^ TC.sml_string save ^ ", ok_text = \"holbuild-prepared-context-v1\\n\", " ^
-           "depth = HolbuildRuntime.save_hierarchy_depth ()};\n" ^
-           "HolbuildRuntime.write_lines " ^ TC.sml_string timing ^
-           " [LargeInt.toString (Time.toMicroseconds (Time.- (Time.now (), began)))] end;\n")
+           "val _ = HolbuildCheckpointSaveRuntime.save_prepared_context " ^
+           TC.sml_string save ^ " " ^ TC.sml_string timing ^ ";\n")
         val load_failure = "could not load checked state"
         fun run direct =
           let
@@ -326,12 +326,12 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
                 in
                   Base.write_text restore
                     ((if isSome direct then "" else Actions.load_hierarchy_code load_failure restored) ^ validate ^
-                    "val _ = TextIO.closeOut (TextIO.openOut " ^ TC.sml_string restored_ok ^ ");\n");
+                    "val _ = HolbuildRuntime.write_text " ^ TC.sml_string restored_ok ^ " \"\";\n");
                   [restore]
                 end
             val argv = ["env"] @ environment @ [Base.statement_error_env ^ "=1"] @
               TC.theory_run_argv tc @ ["--noconfig", "--holstate", Option.getOpt (direct, base)] @
-              restore_files @ [Path.concat (stage, "holbuild-child-policy.sml")] @
+              restore_files @ [Base.child_policy_path stage (not (null restored))] @
               (if null restored then [preload] else []) @ [start_script]
             fun launch run = HolbuildProcessGroup.run_shell_inheriting lease (TC.child_script [] oom_score stage argv run log NONE)
             val _ = HolbuildHolSharedCache.note_hol_start ()

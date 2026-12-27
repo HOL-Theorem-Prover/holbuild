@@ -921,20 +921,33 @@ fun module_store tc =
 
 (* Older HOL installations lack some of what a child uses.  Compile [code]
    only after checking that [name] has the optional [values]. *)
-fun with_structure_values name values code fallback =
+fun if_structure_has name values code =
   "val _ = case #lookupStruct PolyML.globalNameSpace " ^ HolbuildToolchain.sml_string name ^ " of " ^
-  "NONE => " ^ fallback ^ " | SOME found => " ^
+  "NONE => () | SOME found => " ^
   "if List.all (Option.isSome o #lookupVal (PolyML.NameSpace.Structures.contents found)) " ^
   HolbuildToolchain.sml_list values ^ " then " ^
-  "CompilerSpecific.quietbind " ^ HolbuildToolchain.sml_string code ^ " else " ^ fallback ^ ";"
+  "CompilerSpecific.quietbind " ^ HolbuildToolchain.sml_string code ^ " else ();"
 
-fun if_structure_has name values code =
-  with_structure_values name values code "()"
+fun runtime_when_structure_has name values code otherwise =
+  "HolbuildRuntime.when_structure_has " ^ HolbuildToolchain.sml_string name ^ " " ^
+  HolbuildToolchain.sml_list values ^ " " ^ HolbuildToolchain.sml_string code ^
+  " (fn () => " ^ otherwise ^ ")"
+
+fun runtime_if_structure_has name values code =
+  "val _ = " ^ runtime_when_structure_has name values code "()" ^ ";"
 
 (* The ids, in hex, of the modules HOL refused that the loader below
    couldn't release (unreleased_modules_line), which a deps heap saved
    with modules would require. *)
 val unreleased_modules_line = "val holbuild_unreleased_modules = ref ([] : string list);"
+
+fun module_policy_guard resumed name =
+  if resumed then
+    fn values => fn code =>
+      "val _ = HolbuildRuntime.apply_module_policy " ^ HolbuildToolchain.sml_string name ^ " " ^
+      HolbuildToolchain.sml_list values ^ " " ^ HolbuildToolchain.sml_string code ^ ";"
+  else if name = "TheoryModules" then if_theory_modules_has
+  else if_structure_has name
 
 (* HOL's theory loader, except for a module HOL refuses (one whose
    theory's .dat file, hence its file name, is unchanged, but whose
@@ -947,8 +960,8 @@ val unreleased_modules_line = "val holbuild_unreleased_modules = ref ([] : strin
    theory from its .dat and leaves the file alone.  A module Poly/ML can't
    release is recorded in holbuild_unreleased_modules.  RELEASE is the
    function releasing it. *)
-fun module_loader_line release =
-  if_theory_modules_has ["found", "usable", "report_refused"]
+fun module_loader_line resumed release =
+  module_policy_guard resumed "TheoryModules" ["found", "usable", "report_refused"]
     ("val _ = let " ^
      "val loader = !Meta.moduleSourceLoader " ^
      "fun hex id = String.concat (map (fn b => StringCvt.padLeft #\"0\" 2 (Word8.toString b)) " ^
@@ -971,8 +984,8 @@ fun module_loader_line release =
 (* HOL writes a module as tmp-PID-SERIAL in the shared store before giving it
    its name.  Children in different PID namespaces can have the same pid, so
    each starts the serial at random. *)
-val module_serial_line =
-  if_theory_modules_has ["serial"]
+fun module_serial_line resumed =
+  module_policy_guard resumed "TheoryModules" ["serial"]
     ("val _ = TheoryModules.serial := (let val input = BinIO.openIn \"/dev/urandom\" " ^
      "in Word8Vector.foldl (fn (byte, n) => n * 256 + Word8.toInt byte) 0 (BinIO.inputN (input, 6)) " ^
      "before BinIO.closeIn input end);")
@@ -986,7 +999,7 @@ val write_no_modules =
    runs only the first declaration of its code, so each policy is one
    declaration; the loader's runs once the configuration has loaded HOL's
    module helper. *)
-fun module_policy {read_only, store, base_state} =
+fun module_policy_at resumed {read_only, store, base_state} =
   let
     val configure =
       "Meta.configureTheoryModuleCache {directory = " ^
@@ -994,17 +1007,21 @@ fun module_policy {read_only, store, base_state} =
       HolbuildToolchain.sml_string base_state ^ "}"
   in
     (if read_only then
-       if_structure_has "Meta" ["configureTheoryModuleCache", "theoryModuleWriteLimit"]
+       module_policy_guard resumed "Meta" ["configureTheoryModuleCache", "theoryModuleWriteLimit"]
          ("val _ = (Meta.theoryModuleWriteLimit := 0; " ^ configure ^ ");")
-     else if_structure_has "Meta" ["configureTheoryModuleCache"] ("val _ = " ^ configure ^ ";")) ^ "\n" ^
-    module_serial_line ^ "\n" ^
-    unreleased_modules_line ^ "\n" ^
-    module_loader_line
+     else module_policy_guard resumed "Meta" ["configureTheoryModuleCache"] ("val _ = " ^ configure ^ ";")) ^ "\n" ^
+    module_serial_line resumed ^ "\n" ^
+    (if resumed then
+       "val _ = HolbuildRuntime.compile_child_policy " ^ HolbuildToolchain.sml_string unreleased_modules_line ^ ";"
+     else unreleased_modules_line) ^ "\n" ^
+    module_loader_line resumed
       (* Tests make it fail (HOLBUILD_TEST_RELEASE_MODULE_FAILS). *)
       (if OS.Process.getEnv "HOLBUILD_TEST_RELEASE_MODULE_FAILS" = SOME "1"
        then "(fn _ => raise Fail \"releaseModule\")"
        else "PolyML.SaveState.releaseModule")
   end
+
+val module_policy = module_policy_at false
 
 (* Runs [call] on HOL's trace structure, ignoring an unknown trace.  The
    traces moved from Feedback to HOLFlags; naming the structure at run time
@@ -1026,12 +1043,9 @@ val start_source_load_report_line =
   "val _ = if Option.isSome (#lookupStruct PolyML.globalNameSpace \"HolbuildRuntime\") " ^
   "then CompilerSpecific.quietbind \"val _ = HolbuildRuntime.timing_source_loads ();\" else ();\n"
 
-(* Wraps load and qload, top-level and Meta's, so that one finding no file
-   writes HOL's message on a line of its own, when the child's environment
-   asks for it (report_missing_loads): HOL writes none for a quiet load, and
-   a message after output left unterminated starts no line.  A heap the
-   wrapped names were saved in keeps them, so they are wrapped once, and a
-   child whose environment doesn't ask writes nothing more than HOL. *)
+(* Bind both loaders before any project code so checkpoints preserve the
+   wrappers and the project's own bindings. The child environment enables
+   reporting for a light run, including a quiet load the script catches. *)
 fun missing_loads_line after_install =
   let
     val messages = HolbuildToolchain.sml_list missing_file_messages
@@ -1058,13 +1072,17 @@ fun missing_loads_line after_install =
 
 val statement_error_env = "HOLBUILD_STATEMENT_ERROR"
 
-fun missing_load_policy () =
+fun missing_load_policy resumed =
   case !checked_load_wrappers of
       InstallWrappers => ""
-    | DefaultWrappers => if !report_missing_loads then missing_loads_line [] else ""
+    | DefaultWrappers => if resumed then "" else missing_loads_line []
     | RequireWrappers =>
-        "val _ = if Option.isSome (#lookupStruct PolyML.globalNameSpace \"HolbuildCheckedLoadWrappers\") then () " ^
-        "else raise Fail \"checked state lacks missing-load reporting\";\n"
+        if resumed then
+          "val _ = HolbuildRuntime.unless_structure_bound \"HolbuildCheckedLoadWrappers\" " ^
+          "(fn () => HolbuildRuntime.fail \"checked state lacks missing-load reporting\");\n"
+        else
+          "val _ = if Option.isSome (#lookupStruct PolyML.globalNameSpace \"HolbuildCheckedLoadWrappers\") then () " ^
+          "else raise Fail \"checked state lacks missing-load reporting\";\n"
 
 fun prepare_checked_preload path =
   if !checked_load_wrappers = InstallWrappers then
@@ -1126,12 +1144,10 @@ val statement_error_line =
    theory's trace would differ with the action root.  The child configures
    it after HOL, which configures it at startup and again after loading a
    saved state. *)
-fun artifact_layout_line tc stage =
-  if_structure_has "HFS_NameMunge" ["configure"]
-    ("val _ = HFS_NameMunge.configure " ^
-     (if HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc) then "NONE"
-      else "(SOME {srcroot = " ^ HolbuildToolchain.sml_string stage ^
-           ", objroot = " ^ HolbuildToolchain.sml_string (Path.concat(stage, ".hol")) ^ "})") ^ ";")
+fun child_layout tc stage =
+  if HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc) then "NONE"
+  else "(SOME {srcroot = " ^ HolbuildToolchain.sml_string stage ^
+       ", objroot = " ^ HolbuildToolchain.sml_string (Path.concat (stage, ".hol")) ^ "})"
 
 (* The policy file PATH of a child run in the stage holding it.  A
    speculative child (pipelined builds) configures no theory module cache,
@@ -1142,21 +1158,19 @@ fun reads_module_store () = !read_only_module_store orelse HolbuildActionSandbox
 
 val local_phase_log = ".hol/holbuild-local-phases"
 
-(* The exporter runs in the theory script's namespace. Bind the sidecar
-   writer before project code can shadow the Basis structures. *)
-val local_phase_writer =
-  "fun HolbuildAppendLocalPhase row = " ^
-  "(if OS.FileSys.access (" ^ HolbuildToolchain.sml_string local_phase_log ^ ", []) then " ^
-  "let val out = TextIO.openAppend " ^ HolbuildToolchain.sml_string local_phase_log ^
-  " in (TextIO.output (out, row ^ \"\\n\") handle e => (TextIO.closeOut out; raise e)); " ^
-  "TextIO.closeOut out end else ()) handle IO.Io _ => () | OS.SysErr _ => ();\n"
+fun child_policy_path stage resumed =
+  Path.concat (stage, if resumed then "holbuild-resume-policy.sml" else "holbuild-child-policy.sml")
 
-fun write_child_policy_with {module_cache = use_module_cache, pipelined} tc path =
+fun write_child_policy_with {module_cache = use_module_cache} tc path =
   let
     val store = module_store tc
-    val module_cache =
-      module_policy {read_only = reads_module_store (), store = store,
-                     base_state = HolbuildToolchain.base_state tc}
+    val layout = child_layout tc (FS.fullPath (Path.dir path))
+    fun module_settings resumed =
+      if use_module_cache then
+        module_policy_at resumed {read_only = reads_module_store (), store = store,
+                                  base_state = HolbuildToolchain.base_state tc}
+      else ""
+    val traces = map HolbuildToolchain.sml_string child_policy_traces
   in
     (* The cache sweeps evict the stores used least recently, and reading
        modules leaves a store's time alone. *)
@@ -1165,13 +1179,17 @@ fun write_child_policy_with {module_cache = use_module_cache, pipelined} tc path
       ("(* HOL discovers sibling stages at startup; they can disappear during a load. *)\n" ^
        "val _ = Meta.loadPath := List.filter (fn dir => Bool.not " ^
        "(String.isSubstring \"/.holbuild/stage/\" (dir ^ \"/\"))) (!Meta.loadPath);\n" ^
-       artifact_layout_line tc (FS.fullPath (Path.dir path)) ^ "\n" ^
-       String.concat
-         (map (fn trace => trace_line ("set_trace " ^ HolbuildToolchain.sml_string trace ^ " 0") ^ "\n")
-              child_policy_traces) ^ (if use_module_cache then module_cache else "") ^ "\n" ^
-       (if pipelined then local_phase_writer else "") ^
-       statement_error_line ^ missing_load_policy () ^
-       (if timing_source_loads () then start_source_load_report_line else ""))
+       if_structure_has "HFS_NameMunge" ["configure"] ("val _ = HFS_NameMunge.configure " ^ layout ^ ";") ^ "\n" ^
+       String.concat (map (fn trace => trace_line ("set_trace " ^ trace ^ " 0") ^ "\n") traces) ^
+       module_settings false ^ "\n" ^ statement_error_line ^ missing_load_policy false ^
+       (if timing_source_loads () then start_source_load_report_line else ""));
+    write_text (child_policy_path (Path.dir path) true)
+      ("val _ = HolbuildRuntime.restrict_child_load_path ();\n" ^
+       "val _ = HolbuildRuntime.configure_child_layout " ^ layout ^ ";\n" ^
+       String.concat (map (fn trace => "val _ = HolbuildRuntime.configure_child_trace " ^ trace ^ ";\n") traces) ^
+       module_settings true ^ "\n" ^
+       missing_load_policy true ^
+       (if timing_source_loads () then "val _ = HolbuildRuntime.timing_source_loads ();\n" else ""))
   end
 
 (* Checkpoints are saved with the child policy in effect.  A `run --from`
@@ -1203,14 +1221,6 @@ fun generated_metadata_report_lines {parents_report, mldeps_report} =
    itself, where it can, for a remote worker's result record. *)
 val peak_rss_report_name = "holbuild-peak-rss.txt"
 
-fun peak_rss_report_line path =
-  String.concat
-    ["val _ = let fun find s = case TextIO.inputLine s of NONE => \"\" ",
-     "| SOME l => if String.isPrefix \"VmHWM:\" l then l else find s; ",
-     "val s = TextIO.openIn \"/proc/self/status\"; val l = find s before TextIO.closeIn s; ",
-     "val out = TextIO.openOut ", HolbuildToolchain.sml_string path, " ",
-     "in TextIO.output (out, l); TextIO.closeOut out end handle _ => ();"]
-
 fun stage_outline_dir stage = Path.concat(stage, "holbuild-outline")
 
 (* The file a pipelined theory child in STAGE writes once it has rewritten
@@ -1235,10 +1245,10 @@ val script_end_mark = "holscriptend"
 val export_end_mark = "holexportend"
 
 fun phase_mark_expression copy_local name =
-  "(let val row = \"" ^ name ^ "=\" ^ LargeInt.toString (Time.toMilliseconds (Time.now ())); " ^
-  (if copy_local then "val _ = HolbuildAppendLocalPhase row; " else "") ^
-  "in TextIO.output (TextIO.stdErr, \"\\nholbuild hol-phases \" ^ row ^ \"\\n\"); " ^
-  "TextIO.flushOut TextIO.stdErr end)"
+  (if copy_local then "HolbuildRuntime.mark_local_theory_phase " ^
+                       HolbuildToolchain.sml_string local_phase_log
+   else "HolbuildRuntime.mark_theory_phase") ^
+  " " ^ HolbuildToolchain.sml_string name
 
 fun phase_mark_line copy_local name = "val _ = " ^ phase_mark_expression copy_local name ^ ";"
 
@@ -1256,135 +1266,37 @@ fun edit_parent_writer path =
   "HolbuildRuntime.write_lines " ^ HolbuildToolchain.sml_string path
 
 fun edit_parent_event path =
-  edit_parent_writer path ^
-  " (map (fn thy => thy ^ \" \" ^ Theory.hash thy) (Theory.parents \"-\"))"
+  "HolbuildRuntime.write_edit_parent_report " ^ HolbuildToolchain.sml_string path
 
 fun edit_failure_parent_event path =
-  "let " ^ with_structure_values "HolbuildProbePoints" ["failure_parents"]
+  runtime_when_structure_has "HolbuildProbePoints" ["failure_parents"]
     ("val _ = " ^ edit_parent_writer path ^ " (HolbuildProbePoints.failure_parents ());")
-    (edit_parent_event path) ^ " in () end"
+    (edit_parent_event path)
 
 val edit_failure_event = "(!HolbuildRuntime.on_edit_script_failure) ()"
 
-fun write_script_error_recorder stage_dir =
-  let
-    val stage = Path.mkAbsolute {path = stage_dir, relativeTo = FS.getDir ()}
-    val error_path = Path.concat (stage, script_error_file)
-    fun write_recorder owner =
-      let val file = error_path ^ "-" ^ owner ^ ".sml"
-      in
-        write_text file (String.concatWith "\n"
-          ["val _ = let",
-           "  nonfix sink error_path log_path recorded clear_error log_offset previous text start first last",
-           "  val sink = " ^ owner ^ ".ERR_outstream",
-           "  val error_path = " ^ HolbuildToolchain.sml_string error_path,
-           "  val log_path = " ^ HolbuildToolchain.sml_string (Path.concat (stage, script_build_log_file)),
-           "  val recorded = ref false",
-           "  fun clear_error () = if !recorded then",
-           "    ((HOLFileSys.remove error_path; recorded := false)",
-           "     handle e as Portable.Interrupt => PolyML.Exception.reraise e | _ => ()) else ()",
-           (* A project can replace fileSize with an arbitrary SML function. *)
-           "  fun log_offset () = (TextIO.flushOut TextIO.stdOut; TextIO.flushOut TextIO.stdErr;",
-           "    SOME (LargeInt.toString (OS.FileSys.fileSize log_path)))",
-           "    handle e as Portable.Interrupt => PolyML.Exception.reraise e | _ => NONE",
-           "  val previous = !sink",
-           "in",
-           "  sink := (fn text => let",
-           "    val _ = clear_error ()",
-           "    val start = log_offset ()",
-           (* The literal pattern constrains the sink independently of project bindings. *)
-           "    val _ = case text of \"\" => () | _ => ()",
-           "    val () = previous text",
-           "  in",
-           "    case (start, log_offset ()) of",
-           "        (SOME first, SOME last) =>",
-           "          ((recorded := true; HolbuildRuntime.write_text error_path (first ^ \" \" ^ last))",
-           "           handle IO.Io _ => () | OS.SysErr _ => ())",
-           "      | _ => ()",
-           "  end);",
-           "  HolbuildClearScriptError := clear_error",
-           "end;", ""]);
-        HolbuildToolchain.sml_string file
-      end
-    val _ = remove_file error_path
-    val kernel_recorder = write_recorder "HolKernel"
-    val feedback_recorder = write_recorder "Feedback"
-  in
-    (* Project libraries can rebind the sink or the recorder's Basis operations. *)
-    ["val HolbuildClearScriptError = ref (fn () => ());",
-     "val _ = let",
-     "  nonfix install file input read installed run code",
-     "  fun install file = let",
-     "    val input = HOLFileSys.openIn file",
-     "    val {read, ...} = HOLSource.streamToReader {quietOpen = true, print = fn _ => ()} file input",
-     "    val installed = ref false",
-     "    fun run (_, NONE) () = ()",
-     "      | run (_, SOME code) () = let val _ = code () in installed := true end",
-     "  in PolyML.compiler (read,",
-     "       [PolyML.Compiler.CPOutStream (fn _ => ()), PolyML.Compiler.CPCompilerResultFun run]) ();",
-     "     HOLFileSys.closeIn input; !installed",
-     "  end",
-     "in install " ^ kernel_recorder ^ " orelse install " ^ feedback_recorder,
-     "end;"]
-  end
-
 fun write_theory_script_start pipelined scan edit_parents time_declarations record_script_error path source_file =
-  (* QUse checks for parse errors after evaluating the translated declaration.
-     A recovered proof can run indefinitely before that check. *)
   let
-    val abort = if time_declarations then "(!HolbuildAbortDeclaration) (); " else ""
-    val failure_report = Option.map (fn path => edit_failure_parent_event path ^ "; " ^ phase_mark_expression pipelined script_end_mark) edit_parents
-    val failure_event = if isSome edit_parents then edit_failure_event ^ "; " else ""
-    val pending_failure = if isSome edit_parents then "(!HolbuildRuntime.on_edit_exception) e; " else ""
-    val scan_interrupt =
-      if scan then "(case e of Interrupt => (!HolbuildRuntime.on_scan_interrupt) () | _ => ()); "
-      else ""
-    val compile = "PolyML.compiler (read, [PolyML.Compiler.CPFileName file, PolyML.Compiler.CPLineNo line]) ()"
-    val compile_one =
-      if time_declarations orelse scan then
-        "(" ^ compile ^ " handle e => (" ^ abort ^
-        (if scan then "if (!HolbuildRuntime.is_scan_export_rejection) e then () else " else "") ^
-        "PolyML.Exception.reraise e))"
-      else compile
-    (* A batch HOL error exits inside the sink caller. Ordinary returns and
-       exceptions escaping the declaration must discard any earlier record. *)
-    val clear_error = if record_script_error then "(!HolbuildClearScriptError) (); " else ""
-    val recorder = if record_script_error then write_script_error_recorder (Path.dir path) else []
+    val quote = HolbuildToolchain.sml_string
+    val failure_report =
+      case edit_parents of
+          NONE => "()"
+        | SOME path => edit_failure_parent_event path ^ "; " ^ phase_mark_expression pipelined script_end_mark
+    val stage = FS.fullPath (Path.dir path)
+    val record_error = if record_script_error then
+      "SOME (" ^ quote (Path.concat (stage, script_error_file)) ^ ", " ^
+      quote (Path.concat (stage, script_build_log_file)) ^ ")" else "NONE"
   in
-  write_text path (String.concatWith "\n" (
-    [phase_mark_line pipelined script_start_mark,
-     "val _ = HolbuildRuntime.on_edit_script_failure := (fn () => (" ^ getOpt (failure_report, "()") ^ "));",
-     "val HolbuildQUseFailOnError = ref false;"] @
-    ["val _ = Listener.remove_listener Theory.delta_hook \"holbuild verdict\";"] @
-    (if !mark_deps_loaded then
-       ["val _ = TextIO.closeOut (TextIO.openOut " ^ HolbuildToolchain.sml_string deps_loaded_marker ^ ");"]
-     else []) @
-    (if time_declarations then ["val HolbuildAbortDeclaration = ref (fn () => ());"] else []) @
-    [if_structure_has "QUse" ["failOnError"] "val HolbuildQUseFailOnError = QUse.failOnError;"] @
-    recorder @
-    ["val _ = let",
-     "  val file = " ^ HolbuildToolchain.sml_string (Path.file source_file),
-     "  val active = " ^ HolbuildToolchain.sml_string script_active_file,
-     "  val marked = OS.FileSys.access (" ^ HolbuildToolchain.sml_string probe_config_file ^ ", [])",
-     "  fun parse_error msg = (" ^ clear_error ^ abort ^ failure_event ^ "TextIO.print msg; OS.Process.exit OS.Process.failure)",
-     "  val input = HOLFileSys.openIn " ^ HolbuildToolchain.sml_string generated_script_file,
-     "  val _ = if marked then TextIO.closeOut (TextIO.openOut active) else ()",
-     "  val {read, fileline, eof} = HOLSource.streamToReader {quietOpen = false, print = parse_error} file input",
-     "  fun line () = #line (fileline ()) + 1",
-     "in",
-     (* HOL's uncaught exception can otherwise share the last line of script output. *)
-     "  (while Bool.not (eof ()) do (",
-     "    " ^ compile_one ^ ";",
-     "    " ^ clear_error ^ "if !HolbuildQUseFailOnError andalso QUse.hadError () then " ^
-       (if time_declarations then "(" ^ abort ^ failure_event ^ "OS.Process.exit OS.Process.failure)" else "OS.Process.exit OS.Process.failure") ^
-       " else ())",
-     "   handle e => (",
-     "     ((TextIO.flushOut TextIO.stdOut; TextIO.output (TextIO.stdErr, \"\\n\");",
-     "       TextIO.flushOut TextIO.stdErr) handle IO.Io _ => () | OS.SysErr _ => ());",
-     "     " ^ clear_error ^ scan_interrupt ^ pending_failure ^ failure_event ^ "PolyML.Exception.reraise e));",
-     "  if marked then OS.FileSys.rename {old = active, new = " ^ HolbuildToolchain.sml_string script_finished_file ^ "} else ();",
-     "  HOLFileSys.closeIn input",
-     "end;", ""]))
+    write_text path (String.concatWith "\n"
+      [phase_mark_line pipelined script_start_mark,
+       "val _ = HolbuildRuntime.set_script_failure (fn () => (" ^ failure_report ^ "));",
+       "val _ = HolbuildRuntime.run_theory_script {file = " ^ quote (Path.file source_file) ^
+       ", generated = " ^ quote generated_script_file ^ ", probe_config = " ^ quote probe_config_file ^
+       ", active = " ^ quote script_active_file ^ ", finished = " ^ quote script_finished_file ^
+       ", deps_marker = " ^ (if !mark_deps_loaded then "SOME " ^ quote deps_loaded_marker else "NONE") ^
+       ", scan = " ^ Bool.toString scan ^ ", time_declarations = " ^ Bool.toString time_declarations ^
+       ", edit = " ^ Bool.toString (isSome edit_parents) ^ ", record_error = " ^ record_error ^ "};",
+       ""])
   end
 
 (* The exporter marks when the script ended (holscriptend) and, unless
@@ -1395,31 +1307,33 @@ fun write_theory_script_start pipelined scan edit_parents time_declarations reco
 fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipelined, check_only,
                            verdict_ready, edit_parents, scan} =
   let
-    val script_end = phase_mark_line pipelined script_end_mark
-    val finish_declarations = if_structure_has "HolbuildProbePoints" ["finish_declarations"]
-      "val _ = HolbuildProbePoints.finish_declarations ();"
+    val mark_end = phase_mark_expression pipelined script_end_mark
+    val script_end = "val _ = " ^ mark_end ^ ";"
+    val finish_declarations =
+      runtime_when_structure_has "HolbuildProbePoints" ["finish_declarations"]
+        "val _ = HolbuildProbePoints.finish_declarations ();" "()"
     fun finish_edit path =
-      [if_structure_has "HolbuildProofRuntime" ["discard_edit_failure"]
+      [runtime_if_structure_has "HolbuildProofRuntime" ["discard_edit_failure"]
          "val _ = HolbuildProofRuntime.discard_edit_failure ();",
-       with_structure_values "HolbuildProbePoints" ["finish_edit_declarations"]
+       "val _ = " ^ runtime_when_structure_has "HolbuildProbePoints" ["finish_edit_declarations"]
          ("val _ = HolbuildProbePoints.finish_edit_declarations (" ^
-          edit_parent_writer path ^ ") (fn () => " ^ phase_mark_expression pipelined script_end_mark ^ ");")
-         ("let val _ = " ^ edit_parent_event path ^ ";\n" ^ script_end ^ "\n" ^
-          finish_declarations ^ "\nin () end")]
+          edit_parent_writer path ^ ") (fn () => " ^ mark_end ^ ");")
+         ("(" ^ edit_parent_event path ^ "; " ^ mark_end ^ "; " ^ finish_declarations ^ ")") ^ ";"]
     val barrier =
       case verdict_ready of
           NONE => [script_end]
         | SOME ready =>
-            (case edit_parents of SOME file => finish_edit file | NONE => [script_end, finish_declarations]) @
-            [if_structure_has "HolbuildProofRuntime" ["print_hol_phases"]
-               "val _ = (HolbuildProofRuntime.print_hol_phases true; TextIO.flushOut TextIO.stdErr);",
-             "val _ = let val ready = " ^ HolbuildToolchain.sml_string ready ^
-             " in TextIO.closeOut (TextIO.openOut ready); " ^
-             "while OS.FileSys.access (ready, []) do OS.Process.sleep (Time.fromMilliseconds 1) end;"]
-    val peak_rss = peak_rss_report_line (Path.concat(Path.dir path, peak_rss_report_name))
+            (case edit_parents of
+                 SOME file => finish_edit file
+               | NONE => [script_end, "val _ = " ^ finish_declarations ^ ";"]) @
+            [runtime_if_structure_has "HolbuildProofRuntime" ["print_hol_phases"]
+               "val _ = HolbuildProofRuntime.print_hol_phases true;",
+             "val _ = HolbuildRuntime.wait_for_verdict " ^ HolbuildToolchain.sml_string ready ^ ";"]
+    val peak_rss = "val _ = HolbuildRuntime.write_peak_rss " ^
+                   HolbuildToolchain.sml_string (Path.concat(Path.dir path, peak_rss_report_name)) ^ ";"
     val export = "HolbuildRuntime.export_theory_if_needed " ^ HolbuildToolchain.sml_string sig_path
     val lines =
-      (if scan then [if_structure_has "HolbuildProofRuntime" ["finish_scan"]
+      (if scan then [runtime_if_structure_has "HolbuildProofRuntime" ["finish_scan"]
                        "val _ = HolbuildProofRuntime.finish_scan ();"] else []) @
       barrier @
       (if check_only then [peak_rss] else

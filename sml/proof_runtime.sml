@@ -27,6 +27,33 @@ struct
 structure HolbuildProbePoints =
   HolbuildProbePointsOf (structure HolbuildCheckpointSaveRuntime = HolbuildCheckpointSaveRuntime)
 
+(* Print the actual termination goal without running the definition again.
+   Start and end markers delimit it even if another definition fails before
+   reaching its tactic. *)
+structure TerminationDiagnostics =
+struct
+  fun print_line text = HolbuildBoundedOutput.print (text ^ "\n")
+
+  fun goal_text (asms, concl) =
+    String.concat (List.map (fn tm => "asm: " ^ Parse.term_to_string tm ^ "\n") asms) ^
+    "goal: " ^ Parse.term_to_string concl
+
+  fun print_goal name start text =
+    (print_line ("holbuild termination condition goal for " ^ name ^ " at " ^ Int.toString start ^ ":");
+     print_line text;
+     print_line "holbuild termination condition goal end")
+
+  fun begin_definition name start =
+    print_line ("holbuild termination definition start for " ^ name ^ " at " ^ Int.toString start)
+
+  fun end_definition name start =
+    print_line ("holbuild termination definition end for " ^ name ^ " at " ^ Int.toString start)
+
+  fun report_goal name start tac =
+    HolbuildTacticCompat.lift_context_tactic (fn ctxt => fn goal =>
+      (print_goal name start (goal_text goal); HolbuildTacticCompat.run_tactic ctxt tac goal))
+end
+
 (* context_checkpoints: save a context after each theorem (the build's
    targets do; other theories save only failed prefixes).
    share_failed_prefix: the process started from the toolchain's base state

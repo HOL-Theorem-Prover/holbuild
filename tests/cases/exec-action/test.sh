@@ -76,15 +76,8 @@ Proof
   simp[]
 QED
 
-(* The exporter tolerates unavailable process status, so its report is optional. *)
-structure TextIO = struct
-  open TextIO
-  fun openIn path =
-    if path = "/proc/self/status" then
-      raise IO.Io {name = path, function = "openIn",
-                   cause = OS.SysErr ("process status unavailable", SOME Posix.Error.acces)}
-    else TextIO.openIn path
-end
+(* A directory at the report path makes the exporter fail to open it. *)
+val _ = OS.FileSys.mkDir "holbuild-peak-rss.txt"
 SML
 
 worker() { run_exec_action_in_worker_dir "$@"; }
@@ -307,7 +300,7 @@ curl -fsS "$remote_url/cas/$log_sha" > "$tmpdir/a-build.log"
 worker missing-rss "$spec_missing_rss"
 expect missing-rss 0 "status=built"
 if grep -q '^peak-rss-mb=' "$tmpdir/missing-rss.result"; then
-  echo 'unavailable process status produced a peak RSS report' >&2
+  echo 'unwritable RSS report was reported as present' >&2
   exit 1
 fi
 

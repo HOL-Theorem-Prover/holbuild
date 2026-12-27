@@ -10,10 +10,18 @@ from theory_session import Project, Session, answer
 work = Path(sys.argv[2])
 project = Project(os.environ.get("REAL_HOLBUILD_BIN", sys.argv[1]), work, sys.argv[3], "Steps")
 script = project.script
-HEADER = """Theory Steps
-Ancestors bool
 
-fun slow tac goal = (OS.Process.sleep (Time.fromMilliseconds 150); tac goal);
+# This session needs the exporter's parent report with no proof runtime loaded.
+shadowed = Session(project, "shadowed", "--skip-proof-steps", "--skip-checkpoints")
+shadowed_names = Path(__file__).with_name("shadowed-names.sml").read_text()
+shadowed_export = Path(__file__).with_name("shadowed-export.sml").read_text()
+assert shadowed.check(shadowed_export + "\n" + shadowed_names)["ok"]
+
+HEADER = """Theory Steps
+Ancestors arithmetic
+
+fun pause () = OS.Process.sleep (Time.fromMilliseconds 150);
+fun slow tac goal = (pause (); tac goal);
 """
 
 
@@ -56,6 +64,46 @@ original = steps()
 places = [end(original, name) for name in ("one", "two", "three", "four", "five", "six")]
 edited = steps(five="ACCEPT_TAC TRUTH")
 failing = steps(five="FAIL_TAC \"wrong\"")
+
+# Preparation and the next check also restore the script's open structures.
+def with_shadowed_names(text):
+    return text.replace("\nTheorem two:", "\n" + shadowed_names + "\nTheorem two:")
+
+
+shadowed_steps = with_shadowed_names(original)
+shadowed_edit = with_shadowed_names(steps(five='let val () = map () "" in ACCEPT_TAC TRUTH end'))
+for mode, flags in (("proofs", ()), ("declarations", ("--skip-proof-steps",))):
+    shadowed_resume = PreparedSession(f"shadowed-{mode}", *flags)
+    assert shadowed_resume.check(shadowed_steps)["ok"]
+    states, result = shadowed_resume.prepare()
+    assert result == "finished" and end(shadowed_steps, "four") in states, (states, result)
+    assert resumed_at(shadowed_resume.check(shadowed_edit)) >= end(shadowed_steps, "four")
+
+# Save a declaration after the open and before the first proof. Later
+# preparation needs both the proof runtime and the termination diagnostics.
+termination = """
+Definition countdown_def:
+  countdown n = if n = 0 then 0 else countdown (n - 1)
+Termination
+  WF_REL_TAC `measure I` >> simp[]
+End
+"""
+
+
+def before_first_proof(text):
+    return text.replace("\nTheorem one:", "\n" + shadowed_names + "\nval _ = pause ();\n\nTheorem one:").replace(
+        "\nTheorem five:", "\n" + termination + "\nTheorem five:")
+
+
+before_proof = PreparedSession("shadowed-before-proof")
+before_proof_source = before_first_proof(original)
+assert before_proof.check(before_proof_source)["ok"]
+states, result = before_proof.prepare()
+assert before_proof_source.index("val _ = pause ();") + len("val _ = pause ();") in states, states
+assert result == "finished", (states, result)
+with_termination_edit = before_proof_source.replace("WF_REL_TAC `measure I` >> simp[]",
+                                                    "WF_REL_TAC `measure I` >> (simp[])")
+assert resumed_at(before_proof.check(with_termination_edit)) >= end(before_proof_source, "four")
 
 # The next edit starts closer to its change and gets the same answer, passing or failing.
 plain, prepared = PreparedSession("plain"), PreparedSession("prepared")

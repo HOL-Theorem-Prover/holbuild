@@ -161,21 +161,21 @@ fun begin_theorem_line ({kind, name, theorem_start, in_local, tactic_text, conte
 
 fun begin_termination_line ({name, definition_start, ...} : termination) =
   String.concat
-    ["val _ = HolbuildTerminationDiagnosticsRuntime.begin_definition ",
+    ["val _ = HolbuildProofRuntime.TerminationDiagnostics.begin_definition ",
      HolbuildToolchain.sml_string name, " ",
      Int.toString definition_start,
      ";\n"]
 
 fun end_termination_line ({name, definition_start, ...} : termination) =
   String.concat
-    ["\nval _ = HolbuildTerminationDiagnosticsRuntime.end_definition ",
+    ["\nval _ = HolbuildProofRuntime.TerminationDiagnostics.end_definition ",
      HolbuildToolchain.sml_string name, " ",
      Int.toString definition_start,
      ";\n"]
 
 fun termination_tactic_prefix ({name, definition_start, tactic_text, proof_ir_plan, ...} : termination) =
   String.concat
-    ["(HolbuildTerminationDiagnosticsRuntime.report_goal ",
+    ["(HolbuildProofRuntime.TerminationDiagnostics.report_goal ",
      HolbuildToolchain.sml_string name, " ",
      Int.toString definition_start, " (",
      case proof_ir_plan of
@@ -210,30 +210,6 @@ fun save_context_line timed {label, context_path, context_ok} =
 fun runtime_lines lines =
   String.concat (map (fn line => line ^ "\n") lines)
 
-(* The goal is printed from inside the Termination tactic: deriving it with a
-   second Defn.Hol_defn would advance HOL's theorem numbering, so the theory
-   would differ from an uninstrumented build.  A definition that fails before
-   HOL runs its tactic prints no goal, so each definition first prints a start
-   marker; an earlier definition's goal is then not reported for it. The end
-   marker clears the goal once the definition returns successfully. *)
-val termination_runtime_lines =
-  ["structure HolbuildTerminationDiagnosticsRuntime = struct",
-   "fun print_line text = HolbuildBoundedOutput.print (text ^ \"\\n\")",
-   "fun assumptions_text [] = \"\"",
-   "  | assumptions_text asms = String.concat (map (fn tm => \"asm: \" ^ Parse.term_to_string tm ^ \"\\n\") asms)",
-   "fun goal_text (asms, concl) = assumptions_text asms ^ \"goal: \" ^ Parse.term_to_string concl",
-   "fun marker name start = String.concat [\"holbuild termination condition goal for \", name, \" at \", Int.toString start, \":\"]",
-   "fun print_goal name start text = (print_line (marker name start); print_line text; print_line \"holbuild termination condition goal end\")",
-   "fun begin_definition name start = print_line (String.concat [\"holbuild termination definition start for \", name, \" at \", Int.toString start])",
-   "fun end_definition name start = print_line (String.concat [\"holbuild termination definition end for \", name, \" at \", Int.toString start])",
-   "fun report_goal name start tac =",
-   "  HolbuildTacticCompat.lift_context_tactic (fn ctxt => fn g =>",
-   "    (print_goal name start (goal_text g); HolbuildTacticCompat.run_tactic ctxt tac g))",
-   "end;"]
-
-fun termination_runtime_prelude [] = ""
-  | termination_runtime_prelude _ = runtime_lines termination_runtime_lines
-
 fun option_real_sml NONE = "NONE : real option"
   | option_real_sml (SOME r) = "SOME " ^ Real.toString r
 
@@ -246,8 +222,8 @@ fun use_runtime_source relative =
   use_runtime (OS.Path.concat(HolbuildRuntimePaths.runtime_root (), relative))
 
 fun if_structure_missing name body =
-  "if Option.isSome (#lookupStruct PolyML.globalNameSpace " ^
-  HolbuildToolchain.sml_string name ^ ") then () else " ^ body
+  "HolbuildRuntime.unless_structure_bound " ^ HolbuildToolchain.sml_string name ^
+  " (fn () => " ^ body ^ ")"
 
 fun use_checkpoint_save_runtime () =
   if_structure_missing "HolbuildCheckpointSaveRuntime"
@@ -255,8 +231,8 @@ fun use_checkpoint_save_runtime () =
 
 fun declaration_timing_prelude load timeout_marker =
   load ^ runtime_lines
-    ["val _ = HolbuildProbePoints.load (Option.map OS.Path.dir (" ^ option_string_sml timeout_marker ^ "));",
-     "val _ = OS.Process.atExit HolbuildProbePoints.finish_declarations;"]
+    ["val _ = HolbuildProbePoints.load_declarations (" ^
+     option_string_sml (Option.map OS.Path.dir timeout_marker) ^ ");"]
 
 fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, scan_failures, goal_differences, trace_all} =
   ["val _ = HolbuildProofRuntime.install {checkpoint_enabled = " ^
@@ -292,10 +268,7 @@ fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed
    does.  It doesn't load that file again: a second HolbuildCheckpointSaveRuntime
    would have its own context gate, apart from the one the proof runtime the
    heap holds was compiled against. *)
-val resume_theory_cpu_line =
-  "val _ = if Option.isSome (!HolbuildTheoryCpuState.carried) andalso \
-  \Bool.not (Option.isSome (!HolbuildTheoryCpuState.since)) \
-  \then HolbuildTheoryCpuState.since := SOME (HolbuildCheckpointSaveRuntime.process_cpu ()) else ();"
+val resume_theory_cpu_line = "val _ = HolbuildCheckpointSaveRuntime.resume_theory_cpu ();"
 
 (* For a script that doesn't install the proof runtime: the save runtime
    alone, its context gate started at the build's checkpoint_seconds. *)
@@ -475,8 +448,8 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
             of the theory's CPU time. *)
          (if start_offset > 0 orelse not (null active_declaration_checkpoints)
           then checkpoint_save_runtime_prelude checkpoint_seconds else "") ^
-         (if null spans then "" else declaration_timing_prelude load_probe_points timeout_marker)) ^
-      termination_runtime_prelude active_terminations
+         (if null spans then "" else declaration_timing_prelude load_probe_points timeout_marker))
+
     val position = ref start_position
     val timing_position = ref start_position
     val pending_pragmas = ref line_pragmas
@@ -515,15 +488,6 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
         | SOME (_, factories) =>
             ")))" ^ factories_arg (if in_local then SOME factories else NONE) ^
             staged_checkpoint_arg checkpoint termination ^ ")))"
-    val staged_runtime_emitted = ref false
-    fun staged_runtime NONE = ""
-      | staged_runtime (SOME _) =
-          if !staged_runtime_emitted then ""
-          else
-            (staged_runtime_emitted := true;
-             runtime_lines
-               ["val _ = " ^ if_structure_missing "HolbuildTerminationCheckpointRuntime"
-                 (use_runtime_source "sml/termination_checkpoint_runtime.sml") ^ ";"])
     fun loop pos events acc =
       case events of
           [] => String.concat (rev (source_slice pos n :: acc))
@@ -629,13 +593,12 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                  source_slice definition_start tactic_start ::
                  definition_pragma ::
                  begin_termination_line termination ::
-                 staged_runtime checkpoint ::
                  source_slice pos definition_start ::
                  acc)
               end
     val prelude_text = prelude () ^
       (if not (isSome runtime) orelse null spans then ""
-       else "val _ = HolbuildAbortDeclaration := HolbuildProbePoints.abort_declaration;\n")
+       else "val _ = HolbuildRuntime.set_abort_declaration HolbuildProbePoints.abort_declaration;\n")
     val start_pragma = resume_at start_offset
   in
     String.concat [code_pragma, prelude_text, file_pragma source_name, start_pragma,
