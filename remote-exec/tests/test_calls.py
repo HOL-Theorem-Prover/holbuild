@@ -2763,6 +2763,28 @@ async def test_idle_claim_wakes_for_a_call_submitted_to_another_replica(
             listener.cancel()
 
 
+async def test_idle_burst_claim_can_take_a_proof_call_after_turnaround(
+    http: httpx.AsyncClient,
+    point: Point,
+    coordinator: Coordinator,
+) -> None:
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    async with asyncio.TaskGroup() as tasks:
+        listener = tasks.create_task(coordinator.calls.listen())
+        try:
+            await notify_backend(coordinator)
+            pending = tasks.create_task(call_claim(http, tier="high", rank=1, via_work=True, wait_s=20))
+            await wait_until(lambda: bool(coordinator.claim_waiters), timeout=3)
+            now += timedelta(seconds=16)
+            call_id = await start_call(http, point.request("aged-burst-claim"))
+            response = await asyncio.wait_for(pending, timeout=3)
+            assert response.status_code == 200, response.text
+            assert str(CallClaim.from_wire(response.json()).call_id) == call_id
+        finally:
+            listener.cancel()
+
+
 @pytest.mark.parametrize("target_kind", ["ordinary", "check"])
 async def test_proof_ready_wakes_only_the_healthy_saver(
     http,
