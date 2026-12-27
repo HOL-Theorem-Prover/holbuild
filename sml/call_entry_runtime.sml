@@ -306,7 +306,7 @@ fun run () =
                     save (OS.Path.concat (dir, "before-" ^ ticket));
                     Posix.Process.exit 0w0)
                    handle _ => Posix.Process.exit 0w1)
-              | SOME (SOME _) => send_frame "before-saving" ticket
+              | SOME (SOME _) => ignore (accepted "before-saving" ticket)
               | NONE => ()
           end
         fun fork_solver prepare save =

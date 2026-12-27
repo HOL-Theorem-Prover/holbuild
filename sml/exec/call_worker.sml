@@ -380,7 +380,7 @@ fun serve stop dir channel deliver report report_error {fallback, refusal}
         | "hello" => (restored := true; interruptible := true; mark "call-load-state")
         | "replay-start" => (left_solver (); replay_start := SOME (Time.now ()))
         | "replay-ready" => ready text
-        | "before-saving" => before_tickets := text :: !before_tickets
+        | "before-saving" => (before_tickets := text :: !before_tickets; answer_child true)
         | "loaded" => mark "call-load-modules"
         | "entered" => (mark "call-enter"; entered := SOME (!last_mark))
         | "candidate" => accept_result tag text
