@@ -143,6 +143,14 @@ Theory Replay
 Ancestors bool
 
 val probe_replay_state = ref 0;
+val _ =
+  if isSome (OS.Process.getEnv "HOLBUILD_TEST_BEFORE_READ_ONLY") then
+    let
+      val root = OS.Path.dir (valOf (OS.Process.getEnv "HOLBUILD_CALL_DIR"))
+      val light = OS.Path.concat (root, "light/points")
+      val points = if OS.FileSys.access (light, []) then light else OS.Path.concat (root, "points")
+    in Posix.FileSys.chmod (points, Posix.FileSys.S.flags [Posix.FileSys.S.irusr, Posix.FileSys.S.ixusr]) end
+  else ();
 
 Theorem repeated:
   T /\ T
@@ -256,6 +264,63 @@ HOLBUILD_PROBE_LEASE=b0928cb2-9fbd-43ee-8621-c113732595bc worker retained "$spec
 expect_exec_action retained 0 "status=built"
 printf '%s\n' "$(block_of retained)" > "$tmpdir/retained.handles"
 
+# A handle from one revision must remain usable through a checked edit.
+cat > "$project/src/OverlapScript.sml" <<'SML'
+Theory Overlap
+Ancestors bool
+
+Theorem prefix:
+  T
+Proof
+  simp[]
+QED
+
+Theorem edited:
+  T
+Proof
+  ALL_TAC >> cheat
+QED
+SML
+exec_action_client action-spec --upload --check-only --probes-may-follow --checkpoint-seconds 0 \
+  OverlapTheory > "$tmpdir/overlap.batch"
+spec_overlap=$(action_field "$tmpdir/overlap.batch" marked:OverlapTheory 4)
+overlap_checkout=$(printf overlap | sha256sum | cut -d' ' -f1)
+HOLBUILD_PROBE_LEASE=87135b47-294b-48b0-9ccd-4fd840ed499e worker overlap "$spec_overlap" --checkout "$overlap_checkout"
+expect_exec_action overlap 0 "status=built"
+block_of overlap > "$tmpdir/overlap.handles"
+
+# The option and file exclusions are part of the checked ActionSpec.
+printf 'test input\n' > "$tmpdir/option-input"
+printf 'declared input\n' > "$project/src/before-input.txt"
+for option in scratch tool-cache extra-input extra-output; do
+  options=()
+  case "$option" in
+    scratch) options=(--scratch-input "$tmpdir/option-input") ;;
+    tool-cache) options=(--tool-cache before-calls) ;;
+  esac
+  {
+    printf '%s\n' 'Theory BeforeInput' 'Ancestors bool' ''
+    if [[ $option == extra-input ]]; then
+      printf '%s\n' 'fun holbuild_extra_deps (_ : string list) = ()' \
+        'val _ = holbuild_extra_deps ["before-input.txt"];'
+    elif [[ $option == extra-output ]]; then
+      printf '%s\n' 'fun holbuild_extra_outputs (_ : string list) = ()' \
+        'val _ = holbuild_extra_outputs ["before-output.txt"];'
+    fi
+    printf '%s\n' 'Theorem input_point:' '  T' 'Proof' '  cheat' 'QED'
+    if [[ $option == extra-output ]]; then
+      printf '%s\n' 'val _ = TextIO.closeOut (TextIO.openOut "before-output.txt");'
+    fi
+  } > "$project/src/BeforeInputScript.sml"
+  name=before-$option
+  exec_action_client action-spec --upload --probes-may-follow "${options[@]}" BeforeInputTheory > "$tmpdir/$name.batch"
+  spec=$(action_field "$tmpdir/$name.batch" marked:BeforeInputTheory 4)
+  HOLBUILD_PROBE_LEASE=763a5197-a698-4f7a-a110-0539fcd9fd44 worker "$name" "$spec"
+  expect_exec_action "$name" 0 "status=built"
+  block_of "$name" > "$tmpdir/$name.handles"
+  printf '%s\n' "$spec" > "$tmpdir/$name.spec"
+done
+
 # A different revision of the same script must not reuse the old location.
 cp "$project/src/AScript.sml" "$tmpdir/A.original"
 cat >> "$project/src/AScript.sml" <<'SML'
@@ -300,6 +365,7 @@ struct
       val _ =
         case arguments of
             "slow" => OS.Process.sleep (Time.fromSeconds 4)
+          | "wait-for-refresh" => OS.Process.sleep (Time.fromSeconds 34)
           | "private" =>
               let
                 val input = TextIO.openIn "files/input.save"
@@ -311,6 +377,7 @@ struct
       val text = ref (explode "val _ = (FleetTest.observation := !probe_replay_state; probe_replay_state := 100);")
       fun read () = case !text of [] => NONE | c :: rest => (text := rest; SOME c)
       val _ = PolyML.compiler (read, []) ()
+      val _ = if arguments = "mutate-and-fail" then raise Fail "solver changed the reference" else ()
     in emit {checked = false, text = Int.toString (!observation) ^ ":" ^ Parse.term_to_string term} end
   fun needs_dependency ({arguments, emit, ...} : HolbuildCall.input) =
     let
@@ -373,8 +440,8 @@ link_hol_toolchain_cache "$use_call_cache"
 time PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
   timeout 300 python3 "$SCRIPT_DIR/check_calls.py" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$remote_url" "$tmpdir" \
     "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" "$spec_retained" "$spec_passing" \
-    "$spec_install_first"
-discard_workers replay passing retained changed replaced-parent
+    "$spec_install_first" "$spec_overlap"
+discard_workers replay passing retained changed replaced-parent overlap before-scratch before-tool-cache before-extra-input before-extra-output
 cleanup_temp_dir "$use_call_cache" 0
 cleanup_temp_dir "$tmpdir/local-replay" 0
 

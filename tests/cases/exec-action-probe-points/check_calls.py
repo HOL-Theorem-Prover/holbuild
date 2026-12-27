@@ -11,8 +11,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
@@ -82,6 +84,7 @@ class CallCoordinator(Coordinator):
         self.phase_ms: dict[str, int] | None = None
         self.should_cancel: Callable[[], bool] = lambda: False
         self.on_candidate: Callable[[], None] = lambda: None
+        self.on_edit_result: Callable[[bytes], None] = lambda _: None
 
     def call_frame(self, claim: CallClaim, seq: int, kind: FrameKind, content: bytes, timeout: float) -> bool:
         assert seq == len(self.frames)
@@ -93,6 +96,8 @@ class CallCoordinator(Coordinator):
         self.frames.append((kind, content))
         if kind == "candidate":
             self.on_candidate()
+        if kind == "edit-result":
+            self.on_edit_result(content)
         return True
 
     def heartbeat_call(self, claim: CallClaim, *, draining: bool = False) -> bool | None:
@@ -511,9 +516,128 @@ def check_replay_module_eviction(
         assert [value for kind, value in worker.frames if kind == "candidate"] == [candidate, candidate]
 
 
+def saved_before(worker: CallCoordinator, spec: str) -> Point:
+    points = [Point(spec, value.decode().strip()) for kind, value in worker.frames if kind == "saved"]
+    point, = (point for point in points if point.field("kind") == "before")
+    assert point.field("state") == "saved"
+    return point
+
+
+def check_optional_before_save(
+    root: Path, worker: CallCoordinator, expected: bytes, run: Callable[[], None],
+) -> None:
+    with patch.dict(os.environ, HOLBUILD_TEST_BEFORE_READ_ONLY="1"):
+        run()
+    assert worker.outcome == "done" and worker.candidate() == expected and not worker.saved, worker.frames
+
+    status = root / "cache-control" / "cas-put-status"
+    status.write_text("503")
+    try:
+        run()
+        assert worker.outcome == "done" and worker.candidate() == expected and not worker.saved, worker.frames
+    finally:
+        status.unlink()
+
+
+def check_stalled_membership(
+    url: str, worker: CallCoordinator, expected: bytes, run: Callable[[], None],
+) -> None:
+    publishing, stalled, release = (Event() for _ in range(3))
+    members = f"holbuild-cache-members-v1\n{url}\n".encode()
+
+    class Membership(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if publishing.is_set():
+                stalled.set()
+                assert release.wait(10), "the call waited for the stalled membership request"
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(members)))
+            self.end_headers()
+            self.wfile.write(members)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Membership) as server, ThreadPoolExecutor(1) as thread:
+        serving = thread.submit(server.serve_forever)
+        endpoint = f"http://127.0.0.1:{server.server_port}/members"
+        try:
+            with patch.dict(os.environ, HOLBUILD_REMOTE_CACHE_DISCOVERY_URL=endpoint), patch.object(
+                worker, "on_candidate", publishing.set,
+            ):
+                run()
+            assert stalled.is_set(), "the before-state publisher never attempted to refresh membership"
+            assert worker.outcome == "done" and worker.candidate() == expected and not worker.saved, worker.frames
+        finally:
+            release.set()
+            server.shutdown()
+            serving.result()
+
+
+def edit_claim(point: Point, checkout: str, source: bytes) -> CallClaim:
+    attempt = UUID(point.field("lease"))
+    invocation = uuid4()
+    request = (
+        f"holbuild-edit-check-v1\ninvocation={invocation}\ntheory=marked:OverlapTheory\n"
+        f"action={point.field('action')}\nattempt={attempt}\ncheckout={checkout}\n"
+        f"record={sha256(b'overlap checkout record').hexdigest()}\nfile={sha256(source).hexdigest()}\n"
+        f"source={source.hex()}\nprepare=false\n"
+    )
+    return CallClaim(invocation, uuid4(), attempt, point.spec, request, 60, False,
+                     checkout=checkout, previous_source=point.field("file"))
+
+
+@dataclass(frozen=True)
+class CheckedEdit:
+    verdict: str
+    used_state: str
+    executions: int
+
+    @classmethod
+    def read(cls, payload: bytes) -> "CheckedEdit":
+        result = json.loads(payload)
+        return cls(result["verdict"], result["used_state"], result["statistics"]["executions"])
+
+
+def check_overlapping_edit(
+    solver: CallCoordinator, editor: CallCoordinator,
+    run_solver: Callable[[], None], run_edit: Callable[[], None], open_old_handles: Callable[[], None],
+) -> None:
+    solving, editing, release_solver, release_edit = (Event() for _ in range(4))
+    verdicts: list[CheckedEdit] = []
+
+    def hold_solver() -> None:
+        solving.set()
+        assert release_solver.wait(30), "edit did not finish while the old solver was active"
+
+    def hold_edit(result: bytes) -> None:
+        verdicts.append(CheckedEdit.read(result))
+        editing.set()
+        assert release_edit.wait(30), "calls could not open old handles during the edit"
+
+    solver.on_candidate = hold_solver
+    editor.on_edit_result = hold_edit
+    with ThreadPoolExecutor(2) as threads:
+        pending_solver = threads.submit(run_solver)
+        try:
+            assert solving.wait(20), solver.frames
+            pending_edit = threads.submit(run_edit)
+            try:
+                assert editing.wait(20), editor.frames
+                verdict, = verdicts
+                assert verdict.verdict == "passed" and verdict.used_state and verdict.executions == 1, verdict
+                assert not pending_solver.done() and not pending_edit.done()
+                open_old_handles()
+            finally:
+                release_edit.set()
+                pending_edit.result()
+        finally:
+            release_solver.set()
+            pending_solver.result()
+    assert solver.outcome == editor.outcome == "done", (solver.frames, editor.frames)
+
+
 def main(
     binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str,
-    retained_spec: str, passing_spec: str, install_first_spec: str,
+    retained_spec: str, passing_spec: str, install_first_spec: str, overlap_spec: str,
 ) -> None:
     cache = Path(os.environ["HOLBUILD_CACHE"])
     remote = root / "remote"
@@ -534,13 +658,13 @@ def main(
     def call(
         pins: CallPins, saved: Point, arguments: str, *, wall_s: int | None = None, lease_s: int = 60,
         input_sha: str = data, selector: str | None = None, entry: str = "FleetTest.run",
-        checkout: str | None = None,
+        checkout: str | None = None, checked_file: str | None = None, coordinator: CallCoordinator = worker,
     ) -> None:
         argument_sha = put_blob(remote / "cas", arguments.encode())
         if selector is None:
             selector = f"handle={saved.handle}\n"
         request = (
-            f"holbuild-call-request-v1\n{selector}file={saved.field('file')}\ndeps={saved.field('deps')}\n"
+            f"holbuild-call-request-v1\n{selector}file={checked_file or saved.field('file')}\ndeps={saved.field('deps')}\n"
             f"entry={entry}\nmodule={module} FleetTest.pmo\nread-only={library} library.pmo\ndata={input_sha} input.save\n"
             f"arguments={argument_sha}\ninvocation={uuid4()}\n"
         )
@@ -548,10 +672,10 @@ def main(
             uuid4(), uuid4(), UUID(saved.field("lease")), saved.spec, request, lease_s, True,
             wall_s=wall_s, checkout=checkout,
         )
-        worker.frames.clear()
-        worker.outcome = None
+        coordinator.frames.clear()
+        coordinator.outcome = None
         assert not run_call(
-            worker, worker_args, releases,
+            coordinator, worker_args, releases,
             Protection(None, None), claim, pins, Phases(), time.monotonic(),
         )
 
@@ -712,6 +836,23 @@ def main(
         call(pins, base, "find", selector=header + location(base, f"before {before_changes}"),
              entry="FleetTest.observe")
         assert worker.outcome == "done" and ("candidate", "2:¬F".encode()) in worker.frames, worker.frames
+        first_before = saved_before(worker, base.spec)
+        call(pins, first_before, "find", checked_file=sha256(b"changed script").hexdigest())
+        assert worker.outcome in {"failed", "stale_handle"} and not worker.frames, worker.frames
+
+        boundary = header + location(base, f"before {before_changes}")
+        call(pins, base, "mutate-and-fail", selector=boundary, entry="FleetTest.observe")
+        assert worker.outcome == "failed" and "solver changed the reference" in (worker.detail or ""), worker.frames
+        before = saved_before(worker, base.spec)
+        call(pins, before, "find", entry="FleetTest.observe")
+        assert worker.outcome == "done" and not worker.replayed and worker.candidate() == "2:¬F".encode()
+        before.generation(cache).unlink()
+        call(pins, before, "find", entry="FleetTest.observe")
+        assert worker.outcome == "done" and not worker.replayed and worker.candidate() == "2:¬F".encode()
+        before.generation(cache).unlink()
+        before.published(remote).unlink()
+        call(pins, before, "find", entry="FleetTest.observe")
+        assert worker.outcome == "unavailable" and not worker.replayed, worker.frames
 
         call(pins, base, "find", selector=header + location(base, f"before {before_after}"),
              entry="FleetTest.observe")
@@ -720,6 +861,16 @@ def main(
         # Skipping proofs leaves the script's initial value intact. The first solver
         # sets it to 100 in its own process, which the second must never observe.
         earlier = source.index(b"Theorem repeated:")
+        def try_first_before() -> None:
+            call(pins, base, "find", selector=header + location(base, f"before {earlier}"),
+                 entry="FleetTest.observe")
+
+        check_optional_before_save(root, worker, "0:¬F".encode(), try_first_before)
+        check_stalled_membership(
+            url, worker, "0:¬F".encode(),
+            lambda: call(pins, base, "wait-for-refresh", selector=header + location(base, f"before {earlier}"),
+                         entry="FleetTest.observe", wall_s=38),
+        )
         combined = header + "placeholders=true\n" + location(base, f"before {earlier}", f"before {before_after}")
         worker_args.cache_limit_gb = 4
 
@@ -875,6 +1026,61 @@ def main(
         finally:
             entry.write_bytes(original)
 
+    with patch.dict(os.environ, HOLBUILD_CACHE=str(root / "worker-overlap")), closing(
+        CallPins(root / "worker-overlap", worker)
+    ) as pins:
+        checkout = sha256(b"overlap").hexdigest()
+        hole = Point(overlap_spec, (root / "overlap.handles").read_text().strip())
+        source = (root / "project" / "src" / "OverlapScript.sml").read_bytes()
+        boundary = source.index(b"Theorem edited:")
+        selector = location(hole, f"before {boundary}")
+        statement = put_blob(remote / "cas", b"T")
+        selector = f"statement={statement}\n" + selector
+        call(pins, hole, "find", selector=selector, checkout=checkout)
+        assert worker.outcome == "done", worker.frames
+        old_before = saved_before(worker, overlap_spec)
+
+        index, = (root / "worker-overlap" / "checkpoint-store" / "checked-index.lease").glob("checked-*/current")
+        record = index.read_text()
+        try:
+            index.write_text("".join(line for line in record.splitlines(keepends=True)
+                                     if not line.startswith("spec-deps=")))
+            timing.unlink()
+            call(pins, hole, "find", selector=selector, checkout=checkout)
+            assert worker.outcome == "done" and not worker.saved, worker.frames
+            assert "name=call-replay-context\tstatus=ok" in timing.read_text()
+        finally:
+            index.write_text(record)
+        seed = edit_claim(hole, checkout, source.replace(b">> cheat", b">> simp[]"))
+        with closing(CallCoordinator(url)) as solver, closing(CallCoordinator(url)) as editor, closing(
+            CallPins(root / "worker-overlap", solver)
+        ) as solver_pins, closing(CallPins(root / "worker-overlap", editor)) as edit_pins:
+            def run_edit() -> None:
+                assert not run_call(
+                    editor, worker_args, releases, Protection(None, None),
+                    seed, edit_pins, Phases(), time.monotonic(),
+                )
+
+            def open_old_handles() -> None:
+                for point in (hole, old_before):
+                    call(pins, point, "ACCEPT_TAC TRUTH", checkout=checkout)
+                    assert worker.outcome == "done" and not worker.replayed, worker.frames
+                    assert ("checked", b"ACCEPT_TAC TRUTH") in worker.frames
+
+            check_overlapping_edit(
+                solver, editor,
+                lambda: call(solver_pins, old_before, "find", checkout=checkout, coordinator=solver),
+                run_edit, open_old_handles,
+            )
+
+    with closing(CallPins(cache, worker)) as pins:
+        for option in ("scratch", "tool-cache", "extra-input", "extra-output"):
+            name = f"before-{option}"
+            spec = (root / f"{name}.spec").read_text().strip()
+            point = Point(spec, (root / f"{name}.handles").read_text().strip())
+            call(pins, point, "find", selector=location(point, f"before {point.field('decl_start')}"))
+            assert worker.outcome == "done" and not worker.saved, (option, worker.frames)
+
     worker.close()
     assert not (kept / "action").exists()
     if os.environ.get("HOLBUILD_KEEP_TEST_LOGS") != "all":
@@ -884,6 +1090,6 @@ def main(
 
 if __name__ == "__main__":
     (binary, url, root, spec, handle, other_spec, other_handle, replay_spec, changed_spec,
-     retained_spec, passing_spec, install_first_spec) = sys.argv[1:]
+     retained_spec, passing_spec, install_first_spec, overlap_spec) = sys.argv[1:]
     main(binary, url, Path(root), Point(spec, handle), Point(other_spec, other_handle),
-         replay_spec, changed_spec, retained_spec, passing_spec, install_first_spec)
+         replay_spec, changed_spec, retained_spec, passing_spec, install_first_spec, overlap_spec)
