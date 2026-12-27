@@ -3375,6 +3375,7 @@ import os
 import signal
 import socket
 import sys
+import time
 from pathlib import Path
 
 if sys.argv[1:] == ["sandbox-check"]:
@@ -3388,9 +3389,35 @@ with path.open("a+") as lock, socket.socket(socket.AF_UNIX) as bridge:
     fcntl.lockf(lock, fcntl.LOCK_SH)
     bridge.connect("bridge")
 
-    def emit(tag, body):
+    def emit(tag, body, ack=b"A"):
         bridge.sendall(f"{tag} {len(body)}\\n".encode() + body)
-        assert bridge.recv(1) == b"A"
+        assert bridge.recv(1) == ack
+
+    invocation = next(line.removeprefix("invocation=") for line in request.splitlines() if line.startswith("invocation="))
+    if invocation in {"before-wall", "strict-wall", "before-pin-refused", "before-expired", "before-partial", "before-ready"}:
+        assert os.environ["HOLBUILD_CALL_BEFORE_SAVES"] == "1"
+        def after_wall(*_):
+            if invocation == "strict-wall":
+                emit("status", b"completed")
+            sys.exit(0)
+        if invocation.endswith("-wall"):
+            signal.signal(signal.SIGTERM, after_wall)
+        emit("candidate", b"worker proof")
+        if invocation == "strict-wall":
+            signal.pause()
+            sys.exit(0)
+        emit("terminal-before", b"-\\ncompleted")
+        if invocation == "before-wall":
+            signal.pause()
+            sys.exit(0)
+        if invocation == "before-partial":
+            bridge.sendall(b"optional-before 400\\n-\\n")
+            sys.exit(0)
+        deadline = b"-" if invocation != "before-expired" else str(time.time_ns() // 1_000 - 1).encode()
+        handle = next(line.removeprefix("handle=") for line in request.splitlines() if line.startswith("handle="))
+        emit("optional-before", deadline + b"\\n" + family.encode() + b"\\n" + handle.encode(),
+             b"A" if invocation == "before-ready" else b"S")
+        sys.exit(0)
 
     emit("family", family.encode())
     if "invocation=wrapper-failure\\n" in request:
@@ -3494,6 +3521,63 @@ async def worker_claim(
     assert str(claim.call_id) == call_id
     server.specs[claim.source_spec_sha256] = f"holbuild-version={version}\n"
     return claim
+
+
+@pytest.mark.parametrize(
+    ("invocation", "outcome", "saved"),
+    [
+        ("before-wall", "on_host", False),
+        ("strict-wall", "failed", False),
+        ("before-pin-refused", "on_host", False),
+        ("before-expired", "on_host", False),
+        ("before-partial", "on_host", False),
+        ("before-ready", "replayed", True),
+    ],
+)
+async def test_optional_before_tail_preserves_only_an_accepted_terminal_result(
+    http: httpx.AsyncClient,
+    replica: httpx.AsyncClient,
+    point: Point,
+    proof_call_driver: Releases,
+    server: Server,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    invocation: str,
+    outcome: str,
+    saved: bool,
+) -> None:
+    request = point.request(invocation)
+    if invocation.endswith("-wall"):
+        request += "wall=3\n"
+    claim = await worker_claim(http, server, request)
+    worker = WorkerCoordinator(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
+    pins = CallPins(tmp_path, worker)
+
+    def fail_pin(call: UUID, family: str) -> None:
+        assert call == claim.call_id and family.startswith("probe-")
+        raise OSError("optional pin refused")
+
+    if invocation == "before-pin-refused":
+        monkeypatch.setattr(pins, "pin", fail_pin)
+    try:
+        await asyncio.to_thread(
+            run_call,
+            worker,
+            argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0),
+            proof_call_driver,
+            Protection(None, None),
+            claim,
+            pins,
+            Phases(),
+            time.monotonic(),
+        )
+        *frames, tail = await follow(http, str(claim.call_id))
+        assert tail["outcome"] == outcome
+        assert [row["frame"]["kind"] for row in frames] == (["candidate", "saved"] if saved else ["candidate"])
+        assert sweep_can_lock(named_family_lease(tmp_path, request)) is not saved
+    finally:
+        await asyncio.to_thread(pins.close)
+        worker.close()
 
 
 @pytest.mark.parametrize(

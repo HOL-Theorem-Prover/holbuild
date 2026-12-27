@@ -197,19 +197,20 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
     val setup = Path.concat (directory, "location.sml")
     val opened = opened_point (statement ())
     val ready = "HolbuildCallEntry.replay_ready (HolbuildProbePoints.parents ())"
-    fun prepare NONE = opened
-      | prepare (SOME {statement_hash}) =
+    fun save_code NONE = "NONE"
+      | save_code (SOME {statement_hash}) =
           let
             val hash = case statement_hash of NONE => "NONE" | SOME sha => "(SOME " ^ TC.sml_string sha ^ ")"
           in
-            "fn () => ((" ^ opened ^ ") (); case location of HolbuildProbePoints.Before start => " ^
-            "HolbuildProbePoints.save_before start " ^ hash ^ " | _ => ())"
+            "(case location of HolbuildProbePoints.Before start => SOME (HolbuildProbePoints.save_before start " ^
+            hash ^ ") | _ => NONE)"
           end
     fun write_setup before_save = Base.write_text setup
       ("val _ = HolbuildProbePoints.install_replay {locations = [" ^
        String.concatWith ", " (map location_code locations) ^
        "], placeholders = " ^ Bool.toString placeholders ^ ", save_points = " ^ Bool.toString save_points ^ "} " ^
-       "(fn location => fn saved => (" ^ ready ^ "; HolbuildCallEntry.solve (" ^ prepare before_save ^ "))) " ^
+       "(fn location => fn saved => (" ^ ready ^ "; HolbuildCallEntry.solve (" ^ opened ^ ") " ^
+       save_code before_save ^ ")) " ^
        "HolbuildCallEntry.finish_replay HolbuildCallEntry.unavailable_replay HolbuildCallEntry.refuse_replay;\n")
     val start = Path.concat (stage, Base.script_start_file)
     val timeout = Path.concat (stage, "holbuild-tactic-timeout.txt")

@@ -639,8 +639,8 @@ fun record_point config (point : point) visit selected {save, continuation_ok, s
       | SOME points => points := (line, persist) :: !points
   end
 
-(* Called in the isolated solver before it loads modules or invokes a tactic. *)
-fun save_before start statement_hash =
+(* The writer inherits the goal before the solver loads any modules. *)
+fun save_before start statement_hash ticket =
   let
     val config = valOf (!config_ref)
     val {goals, ...} = valOf (!saved_ref)
@@ -653,6 +653,7 @@ fun save_before start statement_hash =
       {label = "probe_point", default_share = false, path = path, ok_text = ok_text,
        depth = HolbuildRuntime.save_hierarchy_depth ()}
     val points = #points_dir config
+    fun failed () = HolbuildCheckpointSaveRuntime.write_text_atomically ticket "" handle _ => ()
     fun save_point persist gen =
       let
         val base = OS.Path.concat (points, bound ^ "." ^ gen)
@@ -661,15 +662,16 @@ fun save_before start statement_hash =
            HolbuildCheckpointSaveRuntime.remove_file (base ^ ".point"))
       in
         (persist ();
-         append_file (OS.Path.concat (points, "before-handles"))
-           (handle_line config (#family config) point 1 bound gen "saved"))
+         HolbuildCheckpointSaveRuntime.write_text_atomically ticket
+           (LargeInt.toString (Time.toMicroseconds (Time.now ())) ^ "\n" ^
+            handle_line config (#family config) point 1 bound gen "saved"))
         handle Thread.Interrupt => raise Thread.Interrupt
-             | _ => discard ()
+             | _ => (discard (); failed ())
       end
   in
     let val (generation, persist) = prepare_generation config points bound NONE [] (SOME save)
     in Option.app (save_point persist) generation end
-    handle Thread.Interrupt => raise Thread.Interrupt | _ => ()
+    handle Thread.Interrupt => raise Thread.Interrupt | _ => failed ()
   end
 
 fun visit_at decl path span kind =

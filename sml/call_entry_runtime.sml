@@ -6,7 +6,7 @@ structure HolbuildCallEntry : sig
   val run : unit -> unit
   val set_read_only_modules : (unit -> unit) -> unit
   val replay_ready : string list -> unit
-  val solve : (unit -> unit) -> unit
+  val solve : (unit -> unit) -> (string -> unit) option -> unit
   val finish_replay : unit -> unit
   val unavailable_replay : unit -> unit
   val refuse_replay : string -> unit
@@ -70,9 +70,12 @@ fun private_inputs linked source destination =
         | SOME name => (stage name; loop ())
   in finally loop (fn () => OS.FileSys.closeDir files) end
 
+fun on_darwin () =
+  List.exists (fn field => field = ("sysname", "Darwin")) (Posix.ProcEnv.uname ())
+
 fun prevent_socket_inheritance fd =
   (Posix.IO.setfd (fd, Posix.IO.FD.cloexec);
-   if List.exists (fn field => field = ("sysname", "Darwin")) (Posix.ProcEnv.uname ()) then
+   if on_darwin () then
      let
        open Foreign
        val symbol = getSymbol (loadExecutable ()) "change_fdguard_np"
@@ -81,6 +84,18 @@ fun prevent_socket_inheritance fd =
        val rc = guard (SysWord.toInt (Posix.FileSys.fdToWord fd), Memory.null, 0, ref 1, 15, Memory.null)
      in if rc = 0 then () else raise Fail "could not guard the call socket" end
    else ())
+
+fun close_writer_socket sock fd =
+  if on_darwin () then
+    let
+      open Foreign
+      val symbol = getSymbol (loadExecutable ()) "close_guarded_np"
+      val close = buildCall2 (symbol, (cInt, cStar cUint64), cInt)
+    in
+      if close (SysWord.toInt (FS.fdToWord fd), ref 1) = 0 then ()
+      else raise Fail "could not close the writer's call socket"
+    end
+  else Socket.close sock
 
 type invocation = {arguments : string, emit : {checked : bool, text : string} -> unit}
 val entry : (invocation -> unit) option ref = ref NONE
@@ -114,12 +129,12 @@ fun bind name =
     " (HolbuildProbePoints.saved_point ());")
 
 val replay_ready_ref = ref (fn (_ : string list) => raise Fail "no replay")
-val solve_ref = ref (fn (_ : unit -> unit) => raise Fail "no replay")
+val solve_ref = ref (fn (_ : unit -> unit) => fn (_ : (string -> unit) option) => raise Fail "no replay")
 val finish_ref = ref (fn () => raise Fail "no replay")
 val unavailable_ref = ref (fn () => raise Fail "no replay")
 val refuse_ref = ref (fn (_ : string) => raise Fail "no replay")
 fun replay_ready parents = !replay_ready_ref parents
-fun solve prepare = !solve_ref prepare
+fun solve prepare save = !solve_ref prepare save
 fun finish_replay () = !finish_ref ()
 fun unavailable_replay () = !unavailable_ref ()
 fun refuse_replay name = !refuse_ref name
@@ -202,8 +217,24 @@ fun run () =
       in finish "error" (General.exnMessage e) end
     val owner = Thread.self ()
     val _ = Signal.signal (Posix.Signal.int, Signal.SIG_HANDLE (fn _ => Thread.interrupt owner))
-    fun end_process tag text =
-      (finish tag text; Socket.shutdown (sock, Socket.NO_SENDS); OS.Process.exit OS.Process.success)
+    val lifetime =
+      if OS.Process.getEnv "HOLBUILD_CALL_SAVE_BEFORE" = SOME "1" then
+        let val pipe as {infd, outfd} = Posix.IO.pipe ()
+        in
+          List.app (fn fd => Posix.IO.setfd (fd, Posix.IO.FD.cloexec)) [infd, outfd];
+          SOME pipe
+        end
+      else NONE
+    fun exit_replay status =
+      let
+        fun wait {infd, outfd} =
+          (Posix.IO.close outfd; ignore (Posix.IO.readVec (infd, 1)); Posix.IO.close infd)
+        val _ = Thread.setAttributes [Thread.InterruptState Thread.InterruptDefer]
+        val _ = Socket.shutdown (sock, Socket.NO_SENDS)
+        (* The watcher must see a live replay leader until the writers leave. *)
+        val _ = Option.app wait lifetime
+      in OS.Process.exit status end
+    fun end_process tag text = (finish tag text; exit_replay OS.Process.success)
     fun staged_file line =
       case String.fields (fn c => c = #"\t") line of
           [name] => (name, NONE)
@@ -244,12 +275,12 @@ fun run () =
         val isolate = isSome (OS.Process.getEnv "HOLBUILD_CALL_ISOLATE")
         val linked = List.mapPartial (fn (name, id) => Option.map (fn _ => name) id) (modules @ read_only)
         val solvers = ref 0
-        fun working_dir () =
+        fun working_dir index =
           if isolate then
-            let val path = OS.Path.concat (dir, "solver-" ^ Int.toString (!solvers))
-            in solvers := !solvers + 1; private_inputs linked dir path; path end
+            let val path = OS.Path.concat (dir, "solver-" ^ Int.toString index)
+            in private_inputs linked dir path; path end
           else dir
-        fun abandon () = (Socket.shutdown (sock, Socket.NO_SENDS); OS.Process.exit OS.Process.failure)
+        fun abandon () = exit_replay OS.Process.failure
         fun redirect old new = if old = new then () else Posix.IO.dup2 {old = old, new = new}
         fun quiet_output () =
           let
@@ -263,13 +294,35 @@ fun run () =
             val () = redirect err FS.stderr
             fun close fd = if fd = FS.stdout orelse fd = FS.stderr then () else Posix.IO.close fd
           in close null; if err = null then () else close err end
-        fun fork_solver prepare =
+        fun start_writer index save =
           let
-            val cwd = working_dir ()
+            val ticket = Int.toString index
+            val forked = SOME (Posix.Process.fork ()) handle OS.SysErr _ => NONE
+          in
+            case forked of
+                SOME NONE =>
+                  ((ignore (Signal.signal (Posix.Signal.int, Signal.SIG_IGN));
+                    close_writer_socket sock fd;
+                    save (OS.Path.concat (dir, "before-" ^ ticket));
+                    Posix.Process.exit 0w0)
+                   handle _ => Posix.Process.exit 0w1)
+              | SOME (SOME _) => send_frame "before-saving" ticket
+              | NONE => ()
+          end
+        fun fork_solver prepare save =
+          let
+            val index = !solvers
+            val _ = solvers := index + 1
+            val cwd = working_dir index
             val () = if report_missing then (TextIO.flushOut TextIO.stdOut; TextIO.flushOut TextIO.stdErr) else ()
           in case Posix.Process.fork () of
               NONE =>
-                ((quiet_output (); prepare (); in_dir cwd (fn () => invoke cwd); Posix.Process.exit 0w0)
+                ((Option.app (Posix.IO.close o #infd) lifetime;
+                  quiet_output ();
+                  prepare ();
+                  Option.app (start_writer index) save;
+                  in_dir cwd (fn () => invoke cwd);
+                  Posix.Process.exit 0w0)
                  handle Thread.Interrupt => Posix.Process.exit 0w2
                       | FileUnavailable msg => (finish "unavailable" msg; Posix.Process.exit 0w1)
                       | e => (failure e; Posix.Process.exit 0w1))
@@ -303,8 +356,7 @@ fun run () =
           | StateUnavailable msg =>
               send_frame "unavailable" ("could not restore saved call state: " ^ msg)
           | e => failure e);
-    Socket.shutdown (sock, Socket.NO_SENDS);
-    OS.Process.exit OS.Process.success
+    exit_replay OS.Process.success
   end
 
 end

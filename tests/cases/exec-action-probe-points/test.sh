@@ -379,7 +379,17 @@ struct
       val text = ref (explode "val _ = (FleetTest.observation := !probe_replay_state; probe_replay_state := 100);")
       fun read () = case !text of [] => NONE | c :: rest => (text := rest; SOME c)
       val _ = PolyML.compiler (read, []) ()
-      val _ = if arguments = "mutate-and-fail" then raise Fail "solver changed the reference" else ()
+      fun fail_after_save () =
+        let
+          val directory = valOf (OS.Process.getEnv "HOLBUILD_CALL_DIR")
+          val ticket = OS.Path.concat (directory, "before-0")
+          val until = Time.+ (Time.now (), Time.fromSeconds 10)
+          fun wait () =
+            if OS.FileSys.access (ticket, [OS.FileSys.A_READ]) then raise Fail "solver changed the reference"
+            else if Time.>= (Time.now (), until) then raise Fail "the checkpoint writer did not finish"
+            else (OS.Process.sleep (Time.fromMilliseconds 20); wait ())
+        in wait () end
+      val _ = if arguments = "mutate-and-fail" then fail_after_save () else ()
     in emit {checked = false, text = Int.toString (!observation) ^ ":" ^ Parse.term_to_string term} end
   fun needs_dependency ({arguments, emit, ...} : HolbuildCall.input) =
     let

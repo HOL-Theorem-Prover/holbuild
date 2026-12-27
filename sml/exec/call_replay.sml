@@ -6,12 +6,13 @@ structure HolbuildCallReplay : sig
   type launch = {directory : string, state : string, chain : string list,
                  environment : string list, script : string, setup : string,
                  publish : unit -> string list,
-                 publish_before : ((unit -> unit) -> (string -> unit) -> unit) option}
+                 publish_before : ((unit -> unit) -> (string -> unit) -> string list -> unit) option}
   val statement_file : HolbuildRemoteCache.t option -> string -> string option -> string option
   val with_source : (unit -> unit) -> HolbuildRemoteCache.t option -> HolbuildToolchain.t ->
     {spec : string, attempt : string, checkout : string option, file : string, deps : string,
      parents : HolbuildBuildExecRemoteClient.replay_parent_file list,
-     locations : HolbuildCallRequest.location list, placeholders : bool, statement : string option} ->
+     locations : HolbuildCallRequest.location list, placeholders : bool, statement : string option,
+     before_saves : bool} ->
     string -> (validation option -> launch -> 'a) -> 'a
   val prepare : HolbuildRemoteCache.t -> (unit -> HolbuildToolchain.t) ->
     {spec : string, attempt : string, checkout : string option, file : string, next_charge_mb : int} ->
@@ -44,7 +45,7 @@ exception NeedFull of retry
 type launch = {directory : string, state : string, chain : string list,
                  environment : string list, script : string, setup : string,
                  publish : unit -> string list,
-                 publish_before : ((unit -> unit) -> (string -> unit) -> unit) option}
+                 publish_before : ((unit -> unit) -> (string -> unit) -> string list -> unit) option}
 
 fun with_dependencies check tc ({checkpoints, store, action, ...} : Replay.staged) heap_key run =
   let
@@ -186,7 +187,7 @@ fun statement_file remote dir =
     let val path = Path.concat (dir, "statement")
     in Inputs.fetch_spec_blob_from remote {hash = sha, dst = path}; path end)
 
-fun with_source check remote tc {spec = text, attempt, checkout, file, deps, parents, locations, placeholders, statement} dir launch =
+fun with_source check remote tc {spec = text, attempt, checkout, file, deps, parents, locations, placeholders, statement, before_saves} dir launch =
   let
     val root = Path.concat (dir, "action")
     val scratch = Path.concat (dir, "scratch")
@@ -200,7 +201,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
     fun before_location (HolbuildCallRequest.Before _) = true
       | before_location _ = false
     val save_before =
-      if not placeholders andalso List.exists before_location locations andalso
+      if before_saves andalso not placeholders andalso List.exists before_location locations andalso
          null (#scratch_inputs spec) andalso not (isSome (#tool_cache spec)) andalso
          null (#inputs spec) andalso null (#extra_outputs spec)
       then SOME {statement_hash = statement} else NONE
@@ -245,14 +246,14 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
                   val _ = Option.app (fn cache => HolbuildRemoteCallState.publish_for_attempt cache tc modules
                     {store = store, family = family, handles = lines, stop = check} attempt) remote
                 in lines end
-            fun publish_before check emit =
+            fun publish_before check emit lines =
               let
-                val publish_chain = Actions.checkpoint_publisher store family (TC.base_state tc)
+                val publish_chain = Actions.checkpoint_publisher_using (SOME check) store family (TC.base_state tc)
                 fun publish line =
                   let
                     val reference = Actions.probe_generation_reference (String.fields (fn c => c = #"\t") line)
                     val _ = check ()
-                    val _ = Actions.publish_probe_reference store family publish_chain ancestry points reference
+                    val _ = Actions.publish_probe_reference_using (SOME check) store family publish_chain ancestry points reference
                       {announce = fn () => (), before_install = check}
                     val _ =
                       case remote of
@@ -260,7 +261,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
                         | SOME cache => HolbuildRemoteCallState.publish_for_attempt cache tc modules
                             {store = store, family = family, handles = [line], stop = check} attempt
                   in check (); emit line end
-              in List.app publish (handles "before-handles") end
+              in List.app publish lines end
           in launch validation {directory = stage, state = TC.base_state tc, chain = chain,
                      environment = environment, script = script, setup = setup,
                      publish = publish, publish_before = Option.map (fn _ => publish_before) save_before} end

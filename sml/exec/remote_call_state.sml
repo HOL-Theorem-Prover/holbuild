@@ -40,17 +40,17 @@ fun module_index (modules : Actions.module_reference list) =
 fun module_digest index id path =
   Redblackmap.peek (index, (Actions.module_id_hex id, Path.file path))
 
-fun hash_module stop path =
+fun checked_digest stop path =
   HolbuildFileUtil.checked_regular_sha256 stop {source = path, copy_to = NONE}
 
 fun module_inspector stop store =
-  Verify.inspect_with_stamp {store = store, read_id = Verify.read_id, read_sha256 = hash_module stop}
+  Verify.inspect_with_stamp {store = store, read_id = Verify.read_id, read_sha256 = checked_digest stop}
 
 fun verified_size stop inspect ({id, path, digest} : module_source) =
   let
     fun matches {id = actual, sha256} = actual = SOME id andalso sha256 = digest
     fun direct () =
-      case Verify.read_uncached (hash_module stop) path of
+      case Verify.read_uncached (checked_digest stop) path of
           SOME value => if matches value then SOME (Position.toString (OS.FileSys.fileSize path)) else NONE
         | NONE => NONE
   in
@@ -188,7 +188,9 @@ fun publish_using traced on_error remote tc pinned_stores {store, family, handle
             val _ = phase "probe_state_chain" (fn () => ListPair.appEq put (chain, states))
             val _ = publish_modules module_store sources
             val digest = phase "probe_state_generation_blob" (fn () =>
-              let val digest = HolbuildHash.file_sha256 generation
+              let val digest =
+                    if isSome (HolbuildHttp.deadline ()) then checked_digest stop generation
+                    else HolbuildHash.file_sha256 generation
               in put (generation, digest); digest end)
             val heap_role =
               case Actions.probe_deps_heap generation states of

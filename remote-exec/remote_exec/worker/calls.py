@@ -67,6 +67,24 @@ class _Frame:
     body: bytes
 
 
+def _bridge_deadline(value: bytes) -> float | None:
+    if value == b"-":
+        return None
+    return time.monotonic() + (int(value) - now_us()) / 1_000_000
+
+
+@dataclass(frozen=True)
+class _BeforeFrame:
+    deadline: float | None
+    family: str
+    handle: bytes
+
+    @classmethod
+    def parse(cls, body: bytes) -> "_BeforeFrame":
+        deadline, family, handle = body.split(b"\n", 2)
+        return cls(_bridge_deadline(deadline), family.decode("ascii"), handle)
+
+
 class _Bridge:
     def __init__(self, socket_: socket.socket, tick: Callable[[], bool]) -> None:
         self._socket = socket_
@@ -131,6 +149,7 @@ class _Attempt:
         self.preparation: PreparationUpdate | None = None
         self.stopping_at: float | None = None
         self.wall_expired = False
+        self.completed_before_tail = False
         self.family: str | None = None
         self.pin_failed = False
         self.seq = 0
@@ -237,6 +256,33 @@ class _Attempt:
             self.seq += 1
             return True
         return False
+
+    def accept_before_tail(self, outcome: FinishOutcome) -> bool:
+        if self.claim.previous_source is not None or self.cancelled:
+            return False
+        if outcome == "done":
+            if self.stopping_at is not None or (self.deadline is not None and time.monotonic() >= self.deadline):
+                return False
+            self.completed_before_tail = True
+        return True
+
+    def append_before(self, frame: _BeforeFrame, until: float | None) -> bool:
+        deadline = min(d for d in (until, frame.deadline, time.monotonic() + _FRAME_TIMEOUT) if d is not None)
+        if self.cancelled or time.monotonic() >= deadline:
+            return False
+        try:
+            self.pins.pin(self.claim.call_id, frame.family)
+            if self.cancelled or time.monotonic() >= deadline:
+                return False
+            if not self.coordinator.call_optional_frame(self.claim, self.seq, frame.handle, deadline):
+                return False
+        except COORDINATOR_ERRORS as error:
+            print(f"could not keep a before-declaration state: {error}", file=sys.stderr)
+            return False
+        self.seq += 1
+        self.saved = True
+        self.replayed = True
+        return True
 
     def record_edit_frame(self, kind: FrameKind, content: bytes) -> None:
         if kind == "edit-result":
@@ -352,6 +398,26 @@ def _admit(
         return pending
 
 
+def _serve_before(bridge: _Bridge, attempt: _Attempt, terminal: bytes) -> FinishOutcome | None:
+    deadline, ending = terminal.split(b"\n", 1)
+    until = _bridge_deadline(deadline)
+    outcome = attempt.terminal(ending)
+    accepted = attempt.accept_before_tail(outcome)
+    bridge.answer(accepted)
+    if not accepted:
+        return None
+    try:
+        while (frame := bridge.frame()) is not None:
+            if frame.tag != "optional-before" or not attempt.append_before(_BeforeFrame.parse(frame.body), until):
+                bridge.answer(False)
+                break
+            bridge.answer()
+    except (OSError, ValueError) as error:
+        # An incomplete optional frame does not replace the accepted status.
+        print(f"could not relay a before-declaration state: {error}", file=sys.stderr)
+    return outcome
+
+
 def _serve(
     bridge: _Bridge,
     attempt: _Attempt,
@@ -362,8 +428,9 @@ def _serve(
     release_tail: Callable[[PendingStart | None], bool],
 ) -> FinishOutcome:
     status: FinishOutcome = "failed"
+    optional_status: FinishOutcome | None = None
     admission: PendingStart | None = None
-    while (frame := bridge.frame()) is not None:
+    while optional_status is None and (frame := bridge.frame()) is not None:
         match frame.tag:
             case "family":
                 attempt.family = frame.body.decode("ascii")
@@ -377,6 +444,8 @@ def _serve(
             case "prepare-edit":
                 attempt.prepare(frame.body, heap)
                 bridge.answer()
+            case "terminal-before":
+                optional_status = _serve_before(bridge, attempt, frame.body)
             case "status":
                 status = attempt.terminal(frame.body)
                 bridge.answer()
@@ -387,7 +456,7 @@ def _serve(
                     bridge.answer(False)
                     return "failed"
                 bridge.answer()
-    return status
+    return status if optional_status is None else optional_status
 
 
 def _drive(
@@ -473,8 +542,10 @@ def _driver_env(version: str, releases: Releases, attempt: _Attempt, timing: Pat
     env.pop("HOLBUILD_REMOTE_EDIT_PREPARATION", None)
     env.pop("HOLBUILD_CALL_WALL_DEADLINE_US", None)
     env.pop("HOLBUILD_CALL_WALL_EXPIRED", None)
+    env.pop("HOLBUILD_CALL_BEFORE_SAVES", None)
     env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(claim.attempt_token)
     if claim.previous_source is None:
+        env["HOLBUILD_CALL_BEFORE_SAVES"] = "1"
         env.setdefault("HOLBUILD_TIMING_LOG", str(timing))
         attempt.wall_marker = timing.with_name("call-wall-expired")
         env["HOLBUILD_CALL_WALL_EXPIRED"] = str(attempt.wall_marker)
@@ -652,7 +723,7 @@ def run_call(
             return True
         if attempt.cancelled:
             outcome = "cancelled"
-        elif attempt.wall_expired and (outcome != "done" or claim.previous_source is not None):
+        elif attempt.wall_expired and (outcome != "done" or not attempt.completed_before_tail):
             outcome = "failed"
         elif coordinator.drain.stop.is_set() and outcome != "done":
             outcome = "memory_refused"

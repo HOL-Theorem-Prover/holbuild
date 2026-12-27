@@ -100,6 +100,9 @@ class CallCoordinator(Coordinator):
             self.on_edit_result(content)
         return True
 
+    def call_optional_frame(self, claim: CallClaim, seq: int, content: bytes, deadline: float) -> bool:
+        return self.call_frame(claim, seq, "saved", content, deadline - time.monotonic())
+
     def heartbeat_call(self, claim: CallClaim, *, draining: bool = False) -> bool | None:
         return self.should_cancel()
 
