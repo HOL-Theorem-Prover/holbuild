@@ -13,39 +13,41 @@ struct
 val protocol_version = "1"
 val analyser_format_version = "holbuild-hol-analyser-v2"
 
-fun escape s =
+(* Fields run to hundreds of kilobytes, so the runs between escapes are
+   copied whole. *)
+fun replace_runs plain replace s =
   let
-    fun add (c, acc) =
-      case c of
-          #"\\" => #"\\" :: #"\\" :: acc
-        | #"\n" => #"n" :: #"\\" :: acc
-        | #"\t" => #"t" :: #"\\" :: acc
-        | #" " => #"s" :: #"\\" :: acc
-        | c => c :: acc
+    fun loop rest runs =
+      let val (run, tail) = Substring.splitl plain rest
+      in
+        case (Substring.getc tail, runs) of
+            (NONE, []) => s
+          | (NONE, _) => Substring.concat (rev (run :: runs))
+          | (SOME (c, rest), _) =>
+              let val (text, rest) = replace (c, rest)
+              in loop rest (Substring.full text :: run :: runs) end
+      end
   in
-    String.implode (rev (List.foldl add [] (String.explode s)))
+    loop (Substring.full s) []
   end
 
-fun unescape s =
-  let
-    val n = size s
-    fun loop i acc =
-      if i >= n then String.implode (rev acc)
-      else
-        case String.sub(s, i) of
-            #"\\" =>
-              if i + 1 >= n then loop (i + 1) (#"\\" :: acc)
-              else
-                (case String.sub(s, i + 1) of
-                     #"\\" => loop (i + 2) (#"\\" :: acc)
-                   | #"n" => loop (i + 2) (#"\n" :: acc)
-                   | #"t" => loop (i + 2) (#"\t" :: acc)
-                   | #"s" => loop (i + 2) (#" " :: acc)
-                   | c => loop (i + 2) (c :: #"\\" :: acc))
-          | c => loop (i + 1) (c :: acc)
-  in
-    loop 0 []
-  end
+val escape =
+  replace_runs (fn c => c <> #"\\" andalso c <> #"\n" andalso c <> #"\t" andalso c <> #" ")
+    (fn (#"\\", rest) => ("\\\\", rest)
+      | (#"\n", rest) => ("\\n", rest)
+      | (#"\t", rest) => ("\\t", rest)
+      | (_, rest) => ("\\s", rest))
+
+val unescape =
+  replace_runs (fn c => c <> #"\\")
+    (fn (_, rest) =>
+        case Substring.getc rest of
+            NONE => ("\\", rest)
+          | SOME (#"\\", rest) => ("\\", rest)
+          | SOME (#"n", rest) => ("\n", rest)
+          | SOME (#"t", rest) => ("\t", rest)
+          | SOME (#"s", rest) => (" ", rest)
+          | SOME (c, rest) => (String.implode [#"\\", c], rest))
 
 fun join fields = String.concatWith " " (map escape fields)
 fun split line = map unescape (String.fields (fn c => c = #" ") line)

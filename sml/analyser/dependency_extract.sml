@@ -5,7 +5,8 @@ structure HolbuildAnalyserDependencyExtract : sig
     {loads : string list, uses : string list, extra_deps : string list,
      extra_outputs : string list, holdep_mentions : string list}
 
-  val extract: {headers : bool} -> string -> {deps : t, headers : string list}
+  (* The dependency facts of a script, given its path and text. *)
+  val extract: {headers : bool} -> string -> string -> {deps : t, headers : string list}
 end =
 struct
 
@@ -31,15 +32,49 @@ fun insert_sorted item items =
 
 fun sort_unique items = List.foldl (fn (item, acc) => insert_sorted item acc) [] items
 
-fun holdep_mentions path =
+fun once text =
+  let val remaining = ref text
+  in fn _ => !remaining before remaining := "" end
+
+(* HOL's plain-SML translation of a script, one declaration at a time. *)
+fun translation path text print =
+  let
+    val pending = ref []
+    val {push, ...} =
+      HOLSource.ToSML.mkPushTranslator
+        {read = once text, filename = path, parseError = HOLSourceParser.filelineParseError print, quietOpen = false}
+        {str = fn s => pending := s :: !pending, startSpan = fn _ => (), stopSpan = fn () => ()}
+    val finished = ref false
+    fun read () =
+      if !finished then ""
+      else
+        (finished := push ();
+         case String.concat (rev (!pending) before pending := []) of "" => read () | chunk => chunk)
+  in read end
+
+fun instream name read =
+  let
+    val buffered = ref (Substring.full "")
+    fun read_vec n =
+      let
+        val chunk = if Substring.isEmpty (!buffered) then Substring.full (read ()) else !buffered
+        val (now, later) = Substring.splitAt (chunk, Int.min (n, Substring.size chunk))
+      in buffered := later; Substring.string now end
+  in
+    TextIO.mkInstream (TextIO.StreamIO.mkInstream
+      (TextPrimIO.RD
+         {name = name, chunkSize = 65536, readVec = SOME read_vec, readArr = NONE, readVecNB = NONE,
+          readArrNB = NONE, block = NONE, canInput = NONE, avail = fn () => NONE, getPos = NONE, setPos = NONE,
+          endPos = NONE, verifyPos = NONE, close = fn () => (), ioDesc = NONE}, ""))
+  end
+
+fun holdep_mentions path text =
   let
     val parse_error = ref NONE
     fun record_error msg =
       if isSome (!parse_error) then () else parse_error := SOME msg
     val mentions =
-      (let
-         val reader = HOLSource.fileToReader {quietOpen = false, print = record_error} path
-       in Holdep_tokens.reader_deps (path, #read reader) end)
+      Holdep_tokens.stream_deps (path, instream path (translation path text record_error))
       (* HOL can report an unclosed literal and then throw while decoding it.
          Keep letting dependency discovery proceed when recovery succeeds. *)
       handle e as Subscript =>
@@ -53,15 +88,6 @@ fun holdep_mentions path =
     raise Error ("Holdep failed for " ^ path ^ ": " ^ msg)
        | e as IO.Io _ =>
     raise Error ("Holdep failed for " ^ path ^ ": " ^ General.exnMessage e)
-
-fun read_all path =
-  let
-    val input = TextIO.openIn path
-      handle e => raise Error ("could not read " ^ path ^ ": " ^ General.exnMessage e)
-  in
-    TextIO.inputAll input before TextIO.closeIn input
-    handle e => (TextIO.closeIn input; raise e)
-  end
 
 fun has_theory_keyword text =
   let
@@ -80,10 +106,8 @@ fun header_facts path text =
   if not (has_theory_keyword text) then []
   else
     let
-      val fed = ref false
-      fun read _ = if !fed then "" else (fed := true; text)
       val {parseDec, ...} =
-        HOLSourceParser.parseSML path read (fn _ => fn _ => fn _ => ()) HOLSourceParser.initialScope
+        HOLSourceParser.parseSML path (once text) (fn _ => fn _ => fn _ => ()) HOLSourceParser.initialScope
       val join = HolbuildAnalysisProtocol.join
       fun attr ({key = (_, name), bind} : AST.kvals) =
         join (name :: (case bind of NONE => [] | SOME {vals, ...} => map #2 vals))
@@ -102,16 +126,15 @@ fun header_facts path text =
           | SOME _ => scan ()
     in scan () end
 
-fun extract {headers = want_headers} path =
+fun extract {headers = want_headers} path text =
   let
-    val text = read_all path
     val {loads, uses, extra_deps, extra_outputs} = Scan.scan_dependencies text
     val libs = Scan.header_libs text
     val headers = if want_headers then header_facts path text else []
   in
     {deps = {loads = sort_unique loads, uses = sort_unique uses,
              extra_deps = sort_unique extra_deps, extra_outputs = sort_unique extra_outputs,
-             holdep_mentions = sort_unique (holdep_mentions path @ libs)},
+             holdep_mentions = sort_unique (holdep_mentions path text @ libs)},
      headers = headers}
   end
 

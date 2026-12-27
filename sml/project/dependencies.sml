@@ -728,8 +728,6 @@ local
              ["boundary ", "termination ", "begin-proof-ir ", "parse-error ",
               "terminations-error ", "declaration ", "line-pragma "] then
           (deps, diagnostics_path (!staged) "" (P.split row) :: spans)
-        else if String.isPrefix "proof-step " row orelse String.isPrefix "end-proof-ir " row then
-          (deps, spans)
         else (row :: deps, spans)
       val (deps, spans) = List.foldl collect ([], []) (HolbuildKVCodec.lines text)
       val deps = rev deps
