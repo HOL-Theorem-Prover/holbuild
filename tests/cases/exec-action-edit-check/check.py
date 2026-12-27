@@ -1189,6 +1189,7 @@ scan_points = []
 
 def scan_point(frame):
     assert frame["failure_index"] == len(scan_points) < len(scan_reports), frame
+    assert frame["toolchain_exact"] == passed["publication"]["toolchain_exact"], frame
     tags = dict(field.split("=", 1) for field in frame["handle"].split("\t")[1:])
     assert tags["state"] == "saved" and tags["decl"] == scan_reports[frame["failure_index"]]["theorem"], tags
     generation = ROOT / "scan" / "checkpoint-store" / tags["family"] / f"{tags['point']}.{tags['gen']}.gen"
@@ -1214,6 +1215,14 @@ assert scan_points == ["failed", "scan-failed", "scan-failed"], scan_points
 SCRIPT.write_bytes(scan_source + additional)
 scan_spec = action_specs("--probes-may-follow", "--scan-failures", "5", "--goal-differences", "BTheory")["editcheck:BTheory"]
 assert scan["registered"] == {"input_key": scan_spec.action, "spec_sha256": scan_spec.spec}
+
+# A scanning build's ready points name the toolchain its result record does.
+scan_result = ROOT / "marked-scan.result"
+build(scan_spec, "scan", expected=1, options=("--scan-frames", "--result", str(scan_result)))
+receipt = dict(line.split("=", 1) for line in scan_result.read_text().splitlines()[1:])
+frames = [path.read_text().split("\t", 3) for path in ROOT.glob("marked-scan.result.scan-*")]
+ready = [json.loads(body) for kind, _, _, body in frames if kind == "edit-point-ready"]
+assert ready and all(point["toolchain_exact"] == receipt["toolchain-exact"] for point in ready), (ready, receipt)
 
 ordinary_source = (scan_source + additional).replace(
     b'FAIL_TAC "first scanned failure"', b"(fn goal => (first_checked := true; simp[] goal))",
