@@ -1089,8 +1089,6 @@ def main(
         phases = replay_retained("end", "done")
         assert "name=call-replay-context\tstatus=fail" in phases, phases
         assert "name=call-replay-deps\tstatus=ok" in phases, phases
-        check_starting_record(call, pins, retained, index, timing, "kept", "deps")
-
         # A loadable deps heap with stale parents saves a hole before the
         # end-of-script call rejects it. Only the retry may publish handles.
         current_candidate = worker.candidate()
@@ -1120,6 +1118,8 @@ def main(
         finally:
             backup.replace(original_heap)
             index.write_text(index_text)
+
+        check_starting_record(call, pins, retained, index, timing, "kept", "deps")
 
         # Publish a different output under the direct parent's input key.
         wire_key = sha256(f"holbuild-remote-ac-v1\n{parent_key}\n".encode()).hexdigest()

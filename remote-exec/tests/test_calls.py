@@ -3405,6 +3405,9 @@ with path.open("a+") as lock, socket.socket(socket.AF_UNIX) as bridge:
     if "invocation=limit-status\\n" in request:
         emit("status", b"limit")
         sys.exit(0)
+    if "invocation=other-status\\n" in request:
+        emit("status", b"unexpected")
+        sys.exit(0)
     if "invocation=lost-lease\\n" in request:
         def stopped(*_):
             emit("status", b"cancelled")
@@ -3503,10 +3506,11 @@ async def worker_claim(
         ),
         ("refused-replay", "failed", "the replay stopped at the failed proof of ev_step_ok_initial_fmp"),
         ("refused-replay-long", "failed", "the replay stopped at the failed proof of long\ufffd" + "x" * 10000),
-        ("limit-status", "failed", "the call driver ended with status limit"),
+        ("limit-status", "failed", "the proof call reached its wall limit"),
+        ("other-status", "failed", "the call driver ended with status unexpected"),
         ("module-evicted", "unavailable", "prepared module library.pmo was lost"),
     ],
-    ids=["wrapper-failure", "refused", "refused-long", "other-status", "module-evicted"],
+    ids=["wrapper-failure", "refused", "refused-long", "wall-limit", "other-status", "module-evicted"],
 )
 async def test_worker_relays_the_drivers_failure_detail_to_client(
     http: httpx.AsyncClient,
