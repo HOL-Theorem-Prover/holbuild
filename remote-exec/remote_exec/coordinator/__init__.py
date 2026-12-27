@@ -1098,17 +1098,18 @@ class Coordinator:
             accept_goal_differences=accept_goal_differences,
         ) as waiter:
             while not await disconnected():
-                waiter.begin_scan()
-                call = await self.calls.claim(
-                    host,
-                    tiers,
-                    worker,
-                    kind,
-                    disconnected,
-                    accept_edits=accept_edits,
-                    accept_goal_differences=accept_goal_differences,
-                )
-                waiter.finish_scan(None if call is None else call.call_id)
+                with self._track_claim(tiers, worker, host.id, host.rank, kind):
+                    waiter.begin_scan()
+                    call = await self.calls.claim(
+                        host,
+                        tiers,
+                        worker,
+                        kind,
+                        disconnected,
+                        accept_edits=accept_edits,
+                        accept_goal_differences=accept_goal_differences,
+                    )
+                    waiter.finish_scan(None if call is None else call.call_id)
                 if call is not None:
                     return call
                 if waiter.future.done() and loop.time() < deadline:
@@ -1147,27 +1148,45 @@ class Coordinator:
             loop.create_future(),
             call_waiter=call_waiter,
         )
-        claiming = (host_id or "", worker)
-        self.claiming[claiming] += 1
-        self.hosts.claim_started(host_id, worker, host_rank, tiers, self.clock(), kind=kind)
         try:
-            while True:
-                quarantine = self.hosts.quarantine(host_id, self.clock, kind=kind) if host_id is not None else None
-                if quarantine is None:
-                    answer = await self._poll_available(polling)
-                else:
-                    answer = await self._poll_quarantined(polling, quarantine)
-                if answer is not None:
-                    return answer.claim
+            with self._track_claim(tiers, worker, host_id, host_rank, kind):
+                try:
+                    while True:
+                        quarantine = (
+                            self.hosts.quarantine(host_id, self.clock, kind=kind) if host_id is not None else None
+                        )
+                        if quarantine is None:
+                            answer = await self._poll_available(polling)
+                        else:
+                            answer = await self._poll_quarantined(polling, quarantine)
+                        if answer is not None:
+                            return answer.claim
+                finally:
+                    if tracking.token is not None:
+                        self._rollback_grant(tracking.token)
         finally:
-            self.hosts.claim_finished(host_id, worker, self.clock())
-            if tracking.token is not None:
-                self._rollback_grant(tracking.token)
+            if polling.wake is not None:
+                self._pass_wake(polling.wake, reading, ahead=polling.ahead)
+
+    @contextlib.contextmanager
+    def _track_claim(
+        self,
+        tiers: list[str],
+        worker: str,
+        host: str | None,
+        rank: int,
+        kind: WorkerKind,
+    ) -> Generator[None]:
+        claiming = (host or "", worker)
+        self.claiming[claiming] += 1
+        self.hosts.claim_started(host, worker, rank, tiers, self.clock(), kind=kind)
+        try:
+            yield
+        finally:
+            self.hosts.claim_finished(host, worker, self.clock())
             self.claiming[claiming] -= 1
             if not self.claiming[claiming]:
                 del self.claiming[claiming]
-            if polling.wake is not None:
-                self._pass_wake(polling.wake, reading, ahead=polling.ahead)
 
     async def _poll_quarantined(self, polling: _ClaimPolling, quarantine: Quarantine) -> _ClaimResult | None:
         ctx = polling.ctx
