@@ -185,6 +185,9 @@ fun matches_generation_inputs inputs plumbing =
       SOME config => #generation config = generation inputs plumbing
     | NONE => false
 
+fun require_generation_inputs inputs plumbing message =
+  if matches_generation_inputs inputs plumbing then () else raise Fail message
+
 fun load stage_dir =
   let
     val path = Option.map (fn dir => OS.Path.concat (dir, config_file)) stage_dir
@@ -503,6 +506,9 @@ fun finish_declarations_with holbuild_read_parents =
        write_edit_replay ()))
 
 fun finish_declarations () = finish_declarations_with failure_parents
+
+fun load_declarations stage_dir =
+  (load stage_dir; OS.Process.atExit finish_declarations)
 
 fun finish_edit_declarations holbuild_write_parents holbuild_mark_script_end =
   (abort_parents := NONE;

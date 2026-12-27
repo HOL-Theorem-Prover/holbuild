@@ -246,8 +246,8 @@ fun use_runtime_source relative =
   use_runtime (OS.Path.concat(HolbuildRuntimePaths.runtime_root (), relative))
 
 fun if_structure_missing name body =
-  "if Option.isSome (#lookupStruct PolyML.globalNameSpace " ^
-  HolbuildToolchain.sml_string name ^ ") then () else " ^ body
+  "HolbuildRuntime.unless_structure_bound " ^ HolbuildToolchain.sml_string name ^
+  " (fn () => " ^ body ^ ")"
 
 fun use_checkpoint_save_runtime () =
   if_structure_missing "HolbuildCheckpointSaveRuntime"
@@ -255,8 +255,8 @@ fun use_checkpoint_save_runtime () =
 
 fun declaration_timing_prelude load timeout_marker =
   load ^ runtime_lines
-    ["val _ = HolbuildProbePoints.load (Option.map OS.Path.dir (" ^ option_string_sml timeout_marker ^ "));",
-     "val _ = OS.Process.atExit HolbuildProbePoints.finish_declarations;"]
+    ["val _ = HolbuildProbePoints.load_declarations (" ^
+     option_string_sml (Option.map OS.Path.dir timeout_marker) ^ ");"]
 
 fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, scan_failures, goal_differences, trace_all} =
   ["val _ = HolbuildProofRuntime.install {checkpoint_enabled = " ^
@@ -292,10 +292,7 @@ fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed
    does.  It doesn't load that file again: a second HolbuildCheckpointSaveRuntime
    would have its own context gate, apart from the one the proof runtime the
    heap holds was compiled against. *)
-val resume_theory_cpu_line =
-  "val _ = if Option.isSome (!HolbuildTheoryCpuState.carried) andalso \
-  \Bool.not (Option.isSome (!HolbuildTheoryCpuState.since)) \
-  \then HolbuildTheoryCpuState.since := SOME (HolbuildCheckpointSaveRuntime.process_cpu ()) else ();"
+val resume_theory_cpu_line = "val _ = HolbuildCheckpointSaveRuntime.resume_theory_cpu ();"
 
 (* For a script that doesn't install the proof runtime: the save runtime
    alone, its context gate started at the build's checkpoint_seconds. *)
@@ -635,7 +632,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
               end
     val prelude_text = prelude () ^
       (if not (isSome runtime) orelse null spans then ""
-       else "val _ = HolbuildAbortDeclaration := HolbuildProbePoints.abort_declaration;\n")
+       else "val _ = HolbuildRuntime.set_abort_declaration HolbuildProbePoints.abort_declaration;\n")
     val start_pragma = resume_at start_offset
   in
     String.concat [code_pragma, prelude_text, file_pragma source_name, start_pragma,

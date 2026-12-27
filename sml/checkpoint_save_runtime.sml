@@ -305,6 +305,14 @@ fun save_context_checkpoint (args as {path, ...} :
     else discard_checkpoint path
   end
 
+(* A process that resumes from a checkpoint saved within a theory loads this
+   file first: its share of the theory's time begins here. *)
+fun resume_theory_cpu () =
+  if Option.isSome (!HolbuildTheoryCpuState.carried) andalso
+     Bool.not (Option.isSome (!HolbuildTheoryCpuState.since))
+  then HolbuildTheoryCpuState.since := SOME (process_cpu ())
+  else ()
+
 end
 
 val _ =
@@ -312,10 +320,4 @@ val _ =
    Theory.register_hook ("HolbuildCheckpointSaveRuntime.theory_cpu",
                          HolbuildCheckpointSaveRuntime.theory_cpu_hook));
 
-(* A process that resumes from a checkpoint saved within a theory loads this
-   file first: its share of the theory's time begins here. *)
-val _ =
-  if Option.isSome (!HolbuildTheoryCpuState.carried) andalso
-     Bool.not (Option.isSome (!HolbuildTheoryCpuState.since))
-  then HolbuildTheoryCpuState.since := SOME (HolbuildCheckpointSaveRuntime.process_cpu ())
-  else ();
+val _ = HolbuildCheckpointSaveRuntime.resume_theory_cpu ();

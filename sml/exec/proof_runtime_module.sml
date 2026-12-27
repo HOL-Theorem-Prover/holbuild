@@ -56,9 +56,7 @@ fun compile_code uses =
 
 (* The code is compiled when it is reached: it names what earlier code of the
    same declaration binds, or what some Poly/ML versions lack. *)
-fun evaluate_code code =
-  "let val holbuild_code = TextIO.openString " ^ TC.sml_string code ^
-  " in PolyML.compiler (fn () => TextIO.input1 holbuild_code, [PolyML.Compiler.CPOutStream (fn _ => ())]) () end"
+fun evaluate_code code = "HolbuildRuntime.compile_text " ^ TC.sml_string code
 
 fun writer_script {context_tactics, base_state, output, unsupported} =
   let
@@ -110,19 +108,12 @@ fun module_path tc = Path.concat (Base.module_store tc, name (TC.has_context_tac
    first, so the code names nothing of the Basis unqualified. *)
 fun prelude {structure_name, functor_name, prerequisites, sources, application} module =
   let
-    val bound =
-      "Option.isSome (#lookupFunct PolyML.globalNameSpace " ^ TC.sml_string functor_name ^ ")"
-    fun load path =
-      "if " ^ bound ^ " then () else if OS.FileSys.access (" ^ TC.sml_string path ^ ", []) \
-      \then (General.ignore (PolyML.SaveState.loadModule " ^ TC.sml_string path ^
-      ") handle holbuild_exn as Portable.Interrupt => PolyML.Exception.reraise holbuild_exn \
-      \| holbuild_exn => TextIO.output (TextIO.stdErr, String.concat \
-      \[\"holbuild: compiling the proof runtime, as its module didn't load: \", \
-      \General.exnMessage holbuild_exn, \"\\n\"])) else ()"
     val compile = "(" ^ String.concatWith "; " sources ^ ")"
     val functors =
       case module of
-          SOME path => [load path, "if " ^ bound ^ " then () else " ^ compile]
+          SOME path =>
+            ["HolbuildRuntime.install_proof_runtime_functors " ^ TC.sml_string functor_name ^
+             " " ^ TC.sml_string path ^ " (fn () => " ^ compile ^ ")"]
         | NONE => [compile]
     val steps = prerequisites @ functors @ [evaluate_code application]
   in

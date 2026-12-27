@@ -13,7 +13,9 @@ script = project.script
 
 # This session needs the exporter's parent report with no proof runtime loaded.
 shadowed = Session(project, "shadowed", "--skip-proof-steps", "--skip-checkpoints")
-assert shadowed.check(Path(__file__).with_name("shadowed-export.sml").read_text())["ok"]
+shadowed_names = Path(__file__).with_name("shadowed-names.sml").read_text()
+shadowed_export = Path(__file__).with_name("shadowed-export.sml").read_text()
+assert shadowed.check(shadowed_export + "\n" + shadowed_names)["ok"]
 
 HEADER = """Theory Steps
 Ancestors bool
@@ -61,6 +63,20 @@ original = steps()
 places = [end(original, name) for name in ("one", "two", "three", "four", "five", "six")]
 edited = steps(five="ACCEPT_TAC TRUTH")
 failing = steps(five="FAIL_TAC \"wrong\"")
+
+# Preparation and the next check also restore the script's open structures.
+def with_shadowed_names(text):
+    return text.replace("\nTheorem two:", "\n" + shadowed_names + "\nTheorem two:")
+
+
+shadowed_steps = with_shadowed_names(original)
+shadowed_edit = with_shadowed_names(steps(five='let val () = map () "" in ACCEPT_TAC TRUTH end'))
+for mode, flags in (("proofs", ()), ("declarations", ("--skip-proof-steps",))):
+    shadowed_resume = PreparedSession(f"shadowed-{mode}", *flags)
+    assert shadowed_resume.check(shadowed_steps)["ok"]
+    states, result = shadowed_resume.prepare()
+    assert result == "finished" and end(shadowed_steps, "four") in states, (states, result)
+    assert resumed_at(shadowed_resume.check(shadowed_edit)) >= end(shadowed_steps, "four")
 
 # The next edit starts closer to its change and gets the same answer, passing or failing.
 plain, prepared = PreparedSession("plain"), PreparedSession("prepared")

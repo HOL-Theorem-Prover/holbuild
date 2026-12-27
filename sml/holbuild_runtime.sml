@@ -395,6 +395,210 @@ struct
      TextIO.closeOut (TextIO.openOut ready);
      while OS.FileSys.access (ready, []) do OS.Process.sleep (Time.fromMilliseconds 1))
 
+  fun restrict_child_load_path () =
+    Meta.loadPath := List.filter (fn dir => not (String.isSubstring "/.holbuild/stage/" (dir ^ "/")))
+                                 (!Meta.loadPath)
+
+  val configure_artifact_layout = ref (fn (_ : {srcroot : string, objroot : string} option) => ())
+  val set_child_trace = ref (fn (_ : string) => fn (_ : int) => ())
+
+  fun configure_child_layout layout = (!configure_artifact_layout) layout
+  fun configure_child_trace name = ((!set_child_trace) name 0 handle _ => ())
+
+  (* Optional HOL interfaces are type-checked only on installations which
+     have them. Their generated policy declarations use these bindings. *)
+  structure PolicyBasis =
+  struct
+    structure BinIO = BinIO
+    structure CompilerSpecific = CompilerSpecific
+    structure List = List
+    structure Meta = Meta
+    structure Option = Option
+    structure OS = OS
+    structure PolyML = PolyML
+    structure String = String
+    structure StringCvt = StringCvt
+    structure Word8 = Word8
+    structure Word8Vector = Word8Vector
+    val op ^ = op ^
+    val op := = op :=
+    val ! = !
+    val op o = op o
+    val op + = op +
+    val op * = op *
+    val op <> = op <>
+    type string = string
+    val map = List.map
+    exception Fail = Fail
+    exception Interrupt = Portable.Interrupt
+  end
+
+  local
+    fun compile_policy alias code =
+      CompilerSpecific.quietbind
+        ("local open HolbuildRuntime.PolicyBasis infixr 6 ^ infix 3 o infix 7 * infix 6 + " ^
+         alias ^ " in " ^ code ^ " end;")
+  in
+    val compile_module_policy = compile_policy ""
+
+    fun apply_module_policy name values code =
+      if name = "TheoryModules" then
+        let
+          val bound = Option.isSome (#lookupStruct PolyML.globalNameSpace "HolbuildTheoryModules")
+          val name = if bound then "HolbuildTheoryModules" else name
+          val alias = if bound then "structure TheoryModules = HolbuildTheoryModules" else ""
+        in
+          case #lookupStruct PolyML.globalNameSpace name of
+              NONE => ()
+            | SOME found =>
+                if List.all (Option.isSome o #lookupVal (PolyML.NameSpace.Structures.contents found)) values
+                then (compile_policy alias code handle _ => ()) else ()
+        end
+      else
+        let
+          val policy = valOf (#lookupStruct PolyML.globalNameSpace "HolbuildRuntime")
+          val basis = valOf (#lookupStruct (PolyML.NameSpace.Structures.contents policy) "PolicyBasis")
+          val meta = valOf (#lookupStruct (PolyML.NameSpace.Structures.contents basis) name)
+        in
+          if List.all (Option.isSome o #lookupVal (PolyML.NameSpace.Structures.contents meta)) values
+          then compile_module_policy code else ()
+        end
+  end
+
+  fun fail message = raise Fail message
+
+  fun wait_for_release loaded release =
+    (write_text loaded "";
+     while not (OS.FileSys.access (release, [])) do OS.Process.sleep (Time.fromMilliseconds 1))
+
+  fun unless_structure_bound name action =
+    if Option.isSome (#lookupStruct PolyML.globalNameSpace name) then () else action ()
+
+  fun compile_text source =
+    let val input = TextIO.openString source
+    in PolyML.compiler (fn () => TextIO.input1 input, [PolyML.Compiler.CPOutStream (fn _ => ())]) () end
+
+  fun install_proof_runtime_functors name path compile =
+    let
+      fun bound () = Option.isSome (#lookupFunct PolyML.globalNameSpace name)
+      fun load () =
+        if OS.FileSys.access (path, []) then (ignore (PolyML.SaveState.loadModule path)
+          handle e as Portable.Interrupt => PolyML.Exception.reraise e
+               | e => TextIO.output (TextIO.stdErr,
+                   "holbuild: compiling the proof runtime, as its module didn't load: " ^
+                   General.exnMessage e ^ "\n"))
+        else ()
+    in
+      if bound () then () else (load (); if bound () then () else compile ())
+    end
+
+  fun set_script_failure callback = on_edit_script_failure := callback
+
+  val abort_declaration = ref (fn () => ())
+  fun set_abort_declaration callback = abort_declaration := callback
+
+  fun attach_script_error_recorder error_path log_path (sink : (string -> unit) ref) =
+    let
+      val recorded = ref false
+      fun clear () =
+        if !recorded then (OS.FileSys.remove error_path; recorded := false)
+          handle IO.Io _ => () | OS.SysErr _ => ()
+        else ()
+      fun offset () =
+        (TextIO.flushOut TextIO.stdOut; TextIO.flushOut TextIO.stdErr;
+         SOME (LargeInt.toString (OS.FileSys.fileSize log_path)))
+        handle IO.Io _ => NONE | OS.SysErr _ => NONE
+      val previous = !sink
+    in
+      sink := (fn text =>
+        let val start = (clear (); offset ())
+            val _ = previous text
+        in
+          case (start, offset ()) of
+              (SOME first, SOME last) =>
+                ((write_text error_path (first ^ " " ^ last); recorded := true)
+                 handle IO.Io _ => () | OS.SysErr _ => ())
+            | _ => ()
+        end);
+      clear
+    end
+
+  (* HOL libraries may replace the sink. Check its type in the live namespace
+     but bind all of the recorder's operations here. *)
+  local
+    val clear_script_error = ref (fn () => ())
+  in
+    fun set_error_recorder error_path log_path sink =
+      clear_script_error := attach_script_error_recorder error_path log_path sink
+
+    fun install_error_recorder error_path log_path =
+      let
+        fun install owner =
+          let
+            val input = TextIO.openString
+              ("val _ = HolbuildRuntime.set_error_recorder " ^
+               "\"" ^ String.toString error_path ^ "\" \"" ^ String.toString log_path ^ "\" " ^
+               owner ^ ".ERR_outstream;")
+            val installed = ref false
+            fun run (_, NONE) () = ()
+              | run (_, SOME code) () = (code (); installed := true)
+          in
+            PolyML.compiler (fn () => TextIO.input1 input,
+              [PolyML.Compiler.CPOutStream (fn _ => ()), PolyML.Compiler.CPCompilerResultFun run]) ();
+            TextIO.closeIn input;
+            !installed
+          end
+      in
+        clear_script_error := (fn () => ());
+        (OS.FileSys.remove error_path handle OS.SysErr _ => ());
+        ignore (install "HolKernel" orelse install "Feedback")
+      end
+
+    val quse_fail_on_error : bool ref =
+      case lookup_value ["QUse"] "failOnError" of
+          SOME value => RunCall.unsafeCast value
+        | NONE => ref false
+
+    fun run_theory_script {file, generated, probe_config, active, finished, deps_marker,
+                           scan, time_declarations, edit, record_error} =
+      let
+        val _ = Listener.remove_listener Theory.delta_hook "holbuild verdict"
+        val _ = Option.app (fn path => write_text path "") deps_marker
+        val _ = set_abort_declaration (fn () => ())
+        val _ = clear_script_error := (fn () => ())
+        val _ = Option.app (fn (error_path, log_path) => install_error_recorder error_path log_path) record_error
+        fun abort () = if time_declarations then (!abort_declaration) () else ()
+        fun failure () = if edit then (!on_edit_script_failure) () else ()
+        fun parse_error msg =
+          ((!clear_script_error) (); abort (); failure (); TextIO.print msg; OS.Process.exit OS.Process.failure)
+        val input = HOLFileSys.openIn generated
+        val marked = OS.FileSys.access (probe_config, [])
+        val _ = if marked then write_text active "" else ()
+        val {read, fileline, eof} = HOLSource.streamToReader {quietOpen = false, print = parse_error} file input
+        fun line () = #line (fileline ()) + 1
+        fun compile () = PolyML.compiler (read, [PolyML.Compiler.CPFileName file, PolyML.Compiler.CPLineNo line]) ()
+        fun declaration () =
+          ((compile () handle e =>
+              (abort (); if scan andalso (!is_scan_export_rejection) e then () else PolyML.Exception.reraise e));
+           (!clear_script_error) ();
+           if !quse_fail_on_error andalso QUse.hadError () then
+             (if time_declarations then (abort (); failure ()) else (); OS.Process.exit OS.Process.failure)
+           else ())
+        fun failed e =
+          (((TextIO.flushOut TextIO.stdOut; TextIO.output (TextIO.stdErr, "\n");
+             TextIO.flushOut TextIO.stdErr) handle IO.Io _ => () | OS.SysErr _ => ());
+           (!clear_script_error) ();
+           (case e of Portable.Interrupt => if scan then (!on_scan_interrupt) () else () | _ => ());
+           if edit then (!on_edit_exception) e else ();
+           failure ();
+           PolyML.Exception.reraise e)
+      in
+        (while not (eof ()) do declaration ()) handle e => failed e;
+        if marked then OS.FileSys.rename {old = active, new = finished} else ();
+        HOLFileSys.closeIn input
+      end
+  end
+
   fun write_peak_rss path =
     let
       fun find input =
@@ -657,3 +861,22 @@ val _ =
       PolyML.compiler (fn () => TextIO.input1 stream, []) ()
     end
   else ();
+
+val _ =
+  HolbuildRuntime.when_structure_has "HFS_NameMunge" ["configure"]
+    "val _ = HolbuildRuntime.configure_artifact_layout := HFS_NameMunge.configure;" (fn () => ());
+
+val _ =
+  let
+    val flags =
+      if Option.isSome (#lookupStruct PolyML.globalNameSpace "HOLFlags") then "HOLFlags" else "Feedback"
+  in
+    HolbuildRuntime.when_structure_has flags ["set_trace"]
+      ("val _ = HolbuildRuntime.set_child_trace := " ^ flags ^ ".set_trace;") (fn () => ())
+  end;
+
+(* Module-backed heaps retain the optional module helper, even when a script
+   subsequently binds its own TheoryModules. *)
+val _ =
+  HolbuildRuntime.when_structure_has "TheoryModules" ["serial"]
+    "structure HolbuildTheoryModules = TheoryModules;" (fn () => ());

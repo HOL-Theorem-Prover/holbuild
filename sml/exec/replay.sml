@@ -201,7 +201,6 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
        "], placeholders = " ^ Bool.toString placeholders ^ ", save_points = " ^ Bool.toString save_points ^ "} " ^
        "(fn saved => (HolbuildCallEntry.replay_ready (HolbuildProbePoints.parents ()); HolbuildCallEntry.solve (" ^ opened_point (statement ()) ^ "))) " ^
        "HolbuildCallEntry.finish_replay HolbuildCallEntry.unavailable_replay HolbuildCallEntry.refuse_replay;\n")
-    val child_policy = Path.concat (stage, "holbuild-child-policy.sml")
     val start = Path.concat (stage, Base.script_start_file)
     val timeout = Path.concat (stage, "holbuild-tactic-timeout.txt")
     val generated = Path.concat (stage, Base.generated_script_file)
@@ -217,8 +216,10 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
           if null restored then "val _ = use " ^ TC.sml_string preload ^ ";\n"
           else ""
         val script = Path.concat (directory, "replay.sml")
+        val resumed = not (null restored)
+        val use_policy = if resumed then "HolbuildRuntime.use " else "use "
         val _ = Base.write_text script
-          ("val _ = use " ^ TC.sml_string child_policy ^ ";\n" ^ restore ^
+          ("val _ = " ^ use_policy ^ TC.sml_string (Base.child_policy_path stage resumed) ^ ";\n" ^ restore ^
            "val _ = HolbuildRuntime.use " ^ TC.sml_string start ^ ";\n" ^
            "val _ = HolbuildProbePoints.replay_ended ();\n")
       in
@@ -322,12 +323,12 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
                 in
                   Base.write_text restore
                     ((if isSome direct then "" else Actions.load_hierarchy_code load_failure restored) ^ validate ^
-                    "val _ = TextIO.closeOut (TextIO.openOut " ^ TC.sml_string restored_ok ^ ");\n");
+                    "val _ = HolbuildRuntime.write_text " ^ TC.sml_string restored_ok ^ " \"\";\n");
                   [restore]
                 end
             val argv = ["env"] @ environment @ [Base.statement_error_env ^ "=1"] @
               TC.theory_run_argv tc @ ["--noconfig", "--holstate", Option.getOpt (direct, base)] @
-              restore_files @ [Path.concat (stage, "holbuild-child-policy.sml")] @
+              restore_files @ [Base.child_policy_path stage (not (null restored))] @
               (if null restored then [preload] else []) @ [start_script]
             fun launch run = HolbuildProcessGroup.run_shell_inheriting lease (TC.child_script [] oom_score stage argv run log NONE)
             val _ = HolbuildHolSharedCache.note_hol_start ()

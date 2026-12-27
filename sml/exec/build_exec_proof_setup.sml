@@ -1497,7 +1497,7 @@ fun failed_prefix_resume_source prefix_source policy scan contexts timeout_marke
           | NONE => ""
     val resumed_timing =
       if null (#spans declarations) then ("", "")
-      else ("val _ = HolbuildAbortDeclaration := HolbuildProbePoints.abort_declaration;\n" ^
+      else ("val _ = HolbuildRuntime.set_abort_declaration HolbuildProbePoints.abort_declaration;\n" ^
             "val _ = HolbuildProbePoints.begin_declaration " ^ Int.toString (#theorem_start checkpoint) ^
             " " ^ Int.toString (#boundary checkpoint) ^ ";\n",
             "val _ = HolbuildProbePoints.end_declaration ();\n")
