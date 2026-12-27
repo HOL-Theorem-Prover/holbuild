@@ -1053,17 +1053,19 @@ fun missing_loads_line resumed after_install =
   let
     val messages = HolbuildToolchain.sml_list missing_file_messages
     val env = HolbuildToolchain.sml_string report_missing_loads_env
-    val wrappers =
-      ["structure HolbuildMissingLoads = struct " ^
-       "val load = Meta.load val qload = Meta.qload " ^
-       "fun reporting f name = f name handle e as Fail msg => " ^
-       "((if OS.Process.getEnv " ^ env ^ " = SOME \"1\" andalso " ^
-       "List.exists (fn m => String.isPrefix m msg) " ^ messages ^ " " ^
-       "then (TextIO.flushOut TextIO.stdOut; TextIO.output (TextIO.stdErr, \"\\n\" ^ msg ^ \"\\n\"); " ^
-       "TextIO.flushOut TextIO.stdErr) else ()); PolyML.Exception.reraise e) end",
-       "structure Meta = struct open Meta " ^
-       "val load = HolbuildMissingLoads.reporting HolbuildMissingLoads.load " ^
-       "val qload = HolbuildMissingLoads.reporting HolbuildMissingLoads.qload end"]
+    val reporting =
+      "structure HolbuildMissingLoads = struct " ^
+      "fun reporting f name = f name handle e as Fail msg => " ^
+      "((if OS.Process.getEnv " ^ env ^ " = SOME \"1\" andalso " ^
+      "List.exists (fn m => String.isPrefix m msg) " ^ messages ^ " " ^
+      "then (TextIO.flushOut TextIO.stdOut; TextIO.output (TextIO.stdErr, \"\\n\" ^ msg ^ \"\\n\"); " ^
+      "TextIO.flushOut TextIO.stdErr) else ()); PolyML.Exception.reraise e) end"
+    (* Open the project's Meta when a prefix has extended it. *)
+    val bindings =
+      ["structure Meta = struct open Meta nonfix load qload " ^
+       "val load = HolbuildMissingLoads.reporting Meta.load " ^
+       "val qload = HolbuildMissingLoads.reporting Meta.qload end",
+       "local nonfix load qload in val load = Meta.load val qload = Meta.qload end;"]
     fun compile compiler code = compiler ^ " " ^ HolbuildToolchain.sml_string code
     val (guard, compiler) =
       if resumed then
@@ -1072,12 +1074,12 @@ fun missing_loads_line resumed after_install =
       else
         ("if Option.isSome (#lookupStruct PolyML.globalNameSpace \"HolbuildMissingLoads\") then () else ",
          "CompilerSpecific.quietbind")
-    val export = ["local nonfix load qload in val load = Meta.load val qload = Meta.qload end;"]
   in
     "val _ = " ^ guard ^ "(" ^
     String.concatWith "; "
-      (map (compile compiler) wrappers @
-       map (compile (if resumed then "HolbuildRuntime.compile_text" else compiler)) (export @ after_install)) ^
+      (compile compiler reporting ::
+       map (compile (if resumed then "HolbuildRuntime.compile_text" else compiler))
+         (bindings @ after_install)) ^
     (if resumed then "));\n" else ");\n")
   end
 

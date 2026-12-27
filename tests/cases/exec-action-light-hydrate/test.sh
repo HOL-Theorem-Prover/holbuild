@@ -90,12 +90,13 @@ Ancestors bool
 val _ = save_thm ("a" ^ LargeInt.toString (Time.toMicroseconds (Time.now ())), TRUTH);
 SML
 
-# write_t STEP [AFTER]: theory T, on A, whose second theorem's last step is
-# STEP, followed by AFTER.  C is a dependency T's preload doesn't load.
+# write_t STEP [AFTER [BEFORE]]: theory T, on A, whose second theorem's last
+# step is STEP. BEFORE and AFTER surround the theorems. T's preload skips C.
 write_t() {
   cat > "$project/src/TScript.sml" <<SML
 Theory T
 Ancestors A
+${3:-}
 
 Theorem t1:
   T
@@ -205,18 +206,19 @@ c_manifest_read_once() {
   require_file "$worker_cache/actions/$c_key/manifest"
 }
 
-# A prefix from a full install lacks missing-load reporting. The next
-# worker must still catch the quiet load and retry with C installed.
+# A prefix from a full install lacks missing-load reporting. Installing
+# it on resume must keep the script's additions to Meta and retry with C.
 cp -a "$tmpdir/remote" "$tmpdir/before-qload"
 write_toml "install_dependencies_first = true"
-write_t 'ALL_TAC >> ALL_TAC >> FAIL_TAC "save a prefix"'
+meta_extension='structure Meta = struct open Meta val project_fact = TRUTH end;'
+write_t 'ALL_TAC >> ALL_TAC >> FAIL_TAC "save a prefix"' '' "$meta_extension"
 worker qload-full-prefix
 expect_exec_action qload-full-prefix 1 "status=failed" "failure=proof"
 hydrated qload-full-prefix full 2
 write_toml
-write_t "ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH" "$(printf '\n%s\n%s\n' \
+write_t "ALL_TAC >> ALL_TAC >> ACCEPT_TAC Meta.project_fact" "$(printf '\n%s\n%s\n' \
   'val c_loaded = (qload ("../../../obj/src/C" ^ "Theory"); true) handle _ => false;' \
-  'val _ = save_thm (if c_loaded then "c_loaded" else "c_missing", TRUTH);')"
+  'val _ = save_thm (if c_loaded then "c_loaded" else "c_missing", TRUTH);')" "$meta_extension"
 worker qload-resumed
 expect_exec_action qload-resumed 0 "status=built"
 require_grep 'from: failed-prefix checkpoint' "$tmpdir/qload-resumed.log"
