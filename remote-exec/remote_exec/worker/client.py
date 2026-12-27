@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import http.client
 import itertools
@@ -455,12 +456,12 @@ class Coordinator:
             case _:
                 raise FormatError("invalid call heartbeat response")
 
-    def call_frame(self, claim: CallClaim, seq: int, kind: FrameKind, content: bytes, timeout: float) -> bool:
-        reply = self._post_json(
-            f"/v1/call-work/{claim.call_id}/{claim.attempt_token}/frames/{seq}",
-            _CallFrame(kind, b64encode(content).decode("ascii")),
-            timeout,
-        )
+    @staticmethod
+    def _call_frame_path(claim: CallClaim, seq: int) -> str:
+        return f"/v1/call-work/{claim.call_id}/{claim.attempt_token}/frames/{seq}"
+
+    @staticmethod
+    def _call_frame_accepted(reply: _Reply) -> bool:
         if 400 <= reply.status < 500 and reply.status != 429:
             return False
         if reply.status != 200:
@@ -470,6 +471,43 @@ class Coordinator:
                 return True
             case _:
                 raise FormatError("invalid call frame acknowledgement")
+
+    def call_frame(self, claim: CallClaim, seq: int, kind: FrameKind, content: bytes, timeout: float) -> bool:
+        reply = self._post_json(
+            self._call_frame_path(claim, seq), _CallFrame(kind, b64encode(content).decode("ascii")), timeout
+        )
+        return self._call_frame_accepted(reply)
+
+    def call_optional_frame(self, claim: CallClaim, seq: int, content: bytes, deadline: float) -> bool:
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(self._post_optional_frame(claim, seq, content, deadline))
+        finally:
+            # Cancelling a DNS wait should not make us join its resolver thread.
+            loop.close()
+
+    async def _post_optional_frame(self, claim: CallClaim, seq: int, content: bytes, deadline: float) -> bool:
+        # Native worker fixtures use the ordinary transport with only the standard library.
+        import httpx
+
+        try:
+            async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                if time.monotonic() >= deadline:
+                    return False
+                body = _CallFrame("saved", b64encode(content).decode("ascii"))
+                async with httpx.AsyncClient(verify=ssl.create_default_context()) as client:
+                    if time.monotonic() >= deadline:
+                        return False
+                    response = await client.post(
+                        self.url + self._call_frame_path(claim, seq),
+                        content=json.dumps(body, default=vars).encode(),
+                        headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+                    )
+                return self._call_frame_accepted(
+                    _Reply(response.status_code, cast(_JSON, response.json()) if response.status_code == 200 else None)
+                )
+        except (TimeoutError, httpx.HTTPError):
+            return False
 
     def build_frame(
         self,

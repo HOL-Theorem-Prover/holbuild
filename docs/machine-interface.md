@@ -422,6 +422,21 @@ With `--scan-failures` and `--json`, an event `point_ready` gives the `handle` o
 failure as soon as its state can be used, and its `failure_index`, counted from 0. The
 handles of failures after the first have the kind `scan-failed` and are only for `call`.
 
+A fleet build's `point_ready` also gives what a caller needs to start a solver
+before the build finishes:
+
+- `call_coordinator`, the coordinator URL, and `call_curl_config`, the absolute
+  path to the coordinator's curl config file when configured. Both are omitted if
+  the URL is unsuitable for a call, for example if it contains embedded
+  credentials.
+- `toolchain_exact`, the exact HOL toolchain of the worker that saved the point.
+  Give it to `run-action --toolchain-exact` to compile the call's modules for
+  that worker. It is omitted if the worker didn't report it.
+
+These strings match the build's [command record](#command-records), where
+`toolchain_exact` is that of the action in `fleet_actions`. Local builds have none
+of these fields.
+
 ## Calling a solver
 
 `holbuild call` starts HOL in a saved proof state and runs a compiled SML function
@@ -433,7 +448,10 @@ holbuild call --request request.txt --results results.txt
 
 For a handle from a fleet, add `--build-record FILE` with the build's
 [command record](#command-records), which names the coordinator and its credentials, or
-`--remote-exec URL`. The credentials file may hold only `header` lines. The fleet takes the files from the remote cache. A program that
+`--remote-exec URL`. When calling from a live `point_ready` event, pass
+`call_coordinator` as that URL and set `HOLBUILD_REMOTE_EXEC_CURL_CONFIG` to
+`call_curl_config` if present. The credentials file may hold only `header` lines.
+The fleet takes the files from the remote cache. A program that
 makes many calls can use the [HTTP protocol](../remote-exec/CALLS.md) directly.
 
 ### Request

@@ -13,6 +13,7 @@ structure HolbuildCallChannel : sig
   type sender
   val with_sender : string -> (sender -> 'a) -> 'a
   val send_frame : sender -> string -> string -> bool
+  val send_final_frame : sender -> Time.time option -> string -> string -> bool
   val disconnected : sender -> bool
 end =
 struct
@@ -143,6 +144,41 @@ fun send_frame sock tag text =
     write text;
     Byte.bytesToString (Socket.recvVec (sock, 1)) = "A"
   end
+
+(* Optional frames are the last exchange on the bridge. A partial send
+   can close the stream because the worker already has the terminal status. *)
+fun send_final_frame sock NONE tag text = send_frame sock tag text
+  | send_final_frame sock (SOME until) tag text =
+      let
+        exception Elapsed
+        val desc = Socket.sockDesc sock
+        fun remaining () =
+          let val now = Time.now ()
+          in if Time.< (now, until) then Time.- (until, now) else raise Elapsed end
+        fun wait_for writing =
+          (ignore (Socket.select {rds = if writing then [] else [desc], wrs = if writing then [desc] else [],
+                                  exs = [], timeout = SOME (remaining ())});
+           ignore (remaining ()))
+        fun send slice =
+          if Word8VectorSlice.isEmpty slice then ()
+          else
+            (ignore (remaining ());
+             case Socket.sendVecNB (sock, slice) of
+                 NONE => (wait_for true; send slice)
+               | SOME 0 => raise Elapsed
+               | SOME n => send (Word8VectorSlice.subslice (slice, n, NONE)))
+        fun receive () =
+          (ignore (remaining ());
+           case Socket.recvVecNB (sock, 1) of
+               NONE => (wait_for false; receive ())
+             | SOME data => Byte.bytesToString data = "A")
+        fun close_output () = (Socket.shutdown (sock, Socket.NO_SENDS) handle OS.SysErr _ => ())
+        fun write value = send (Word8VectorSlice.full (Byte.stringToBytes value))
+      in
+        (write (header tag text); write text; receive ())
+        handle Elapsed => (close_output (); false)
+             | OS.SysErr _ => (close_output (); false)
+      end
 
 fun disconnected sock =
   on_reset true (fn () =>

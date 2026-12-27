@@ -18,7 +18,8 @@ fun die msg = raise Error msg
 
 fun read_all path =
   let val input = TextIO.openIn path
-  in TextIO.inputAll input before TextIO.closeIn input end
+  in (TextIO.inputAll input handle e => (TextIO.closeIn input; raise e)) before TextIO.closeIn input end
+  handle e => die ("could not read " ^ path ^ ": " ^ General.exnMessage e)
 
 fun write_file path text =
   let val out = TextIO.openOut path
@@ -63,10 +64,6 @@ fun emit_deps ({loads, uses, extra_deps, extra_outputs, holdep_mentions} : D.t) 
   map (fn x => P.join ["extra-dep", x]) extra_deps @
   map (fn x => P.join ["extra-output", x]) extra_outputs @
   map (fn x => P.join ["mention", x]) holdep_mentions
-
-fun read_all_file path =
-  let val input = TextIO.openIn path
-  in TextIO.inputAll input before TextIO.closeIn input end
 
 fun emit_boundary ({kind, name, safe_name, in_local, theorem_start, theorem_stop, boundary, tactic_start,
                     tactic_end, tactic_text, proof_attrs, prefix_hash, proof_body = (body_start, body_end),
@@ -200,28 +197,20 @@ fun emit_steps steps =
         | _ => [emit_step step]
   in List.concat (map one steps) end
 
-fun emit_proof_plan ({name, tactic_start, tactic_end, steps} : PI.theorem_plan) =
-  P.join ["begin-proof-ir", name, Int.toString tactic_start, Int.toString tactic_end, plan_sml steps, factories_sml steps] ::
-  emit_steps steps @
-  [P.join ["end-proof-ir", name]]
-
-fun emit_proof_plan_with_id id ({name, tactic_start, tactic_end, steps} : PI.theorem_plan) =
-  P.join ["begin-proof-ir", id, name, Int.toString tactic_start, Int.toString tactic_end, plan_sml steps, factories_sml steps] ::
-  emit_steps steps @
-  [P.join ["end-proof-ir", id]]
+fun proof_plan_row id ({name, tactic_start, tactic_end, steps} : PI.theorem_plan) =
+  P.join ["begin-proof-ir", id, name, Int.toString tactic_start, Int.toString tactic_end, plan_sml steps, factories_sml steps]
 
 (* With the want proof-ir-plans, each boundary's and termination's proof-IR
    plan follows them, with ids b0, b1, ... and t0, t1, ... in their order,
-   as a proof-ir-plan request for them would answer: the build needs both,
-   and one analyser process costs less than two. *)
-fun span_lines path wants =
+   as the first row of a proof-ir-plan request's answer for them: the build
+   needs both, and one analyser process costs less than two. *)
+fun span_lines path text wants =
   let
     fun plan_lines prefix inputs =
       if not (member "proof-ir-plans" wants) then []
       else
-        List.concat
-          (ListPair.map (fn (i, input) => emit_proof_plan_with_id (prefix ^ Int.toString i) (PI.plan_text input))
-             (List.tabulate (length inputs, fn i => i), inputs))
+        ListPair.map (fn (i, input) => proof_plan_row (prefix ^ Int.toString i) (PI.plan_text input))
+          (List.tabulate (length inputs, fn i => i), inputs)
     fun boundary_lines boundaries =
       map emit_boundary boundaries @
       plan_lines "b"
@@ -237,7 +226,7 @@ fun span_lines path wants =
     val want_declarations = member "declarations" wants
     val {boundaries, errors, terminations, termination_error, declarations, line_pragmas} =
       if isSome mode orelse want_terminations orelse want_declarations
-      then S.scan_spans path (read_all_file path)
+      then S.scan_spans path text
              {boundaries = mode, terminations = want_terminations, declarations = want_declarations}
       else {boundaries = [], errors = [], terminations = [], termination_error = NONE, declarations = [], line_pragmas = []}
     val boundary_lines =
@@ -260,13 +249,14 @@ fun span_lines path wants =
 
 fun analyse_file ({id, path, wants} : file_req) =
   let
+    val text = read_all path
     val deps_lines =
       if null wants orelse member "deps" wants then
-        let val {deps, headers} = D.extract {headers = member "headers" wants} path
+        let val {deps, headers} = D.extract {headers = member "headers" wants} path text
         in emit_deps deps @ map (fn fact => P.join ["header", fact]) headers
         end
       else []
-    val span_lines = span_lines path wants
+    val span_lines = span_lines path text wants
   in
     P.join ["begin-file", id] :: deps_lines @ span_lines @ [P.join ["end-file", id]]
   end
@@ -274,8 +264,8 @@ fun analyse_file ({id, path, wants} : file_req) =
 fun proof_ir_plan_response items =
   let
     fun one ({id, name, tactic_start, tactic_end, tactic_text} : proof_req) =
-      emit_proof_plan_with_id id (PI.plan_text {name = name, tactic_start = tactic_start,
-                                                tactic_end = tactic_end, tactic_text = tactic_text})
+      let val plan = PI.plan_text {name = name, tactic_start = tactic_start, tactic_end = tactic_end, tactic_text = tactic_text}
+      in proof_plan_row id plan :: emit_steps (#steps plan) @ [P.join ["end-proof-ir", id]] end
   in List.concat (map one items) end
 
 fun response req =

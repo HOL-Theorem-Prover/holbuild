@@ -1880,6 +1880,56 @@ write_theories json
 run follow-json 0 --json build --remote-exec "$coordinator" --remote-only BTheory
 json_events follow-json $'node_finished ATheory\nnode_finished BTheory\nbuild_finished'
 
+# A scan's ready points name the coordinator and curl config as the command
+# record does, so a follower can call before the build ends.
+# scan_ready NAME [VAR=VALUE]: a marked scan whose stream has two ready points.
+scan_ready() {
+  local name=$1 batch status=0
+  shift
+  write_broken "$name"
+  batch=$state/b$(($(find "$state" -maxdepth 1 -name '*.batch' | wc -l) + 1)).batch
+  cat > "$state/on-submit" <<SH
+python3 - "$batch" <<'PY'
+import base64, json, sys
+from pathlib import Path
+
+batch = Path(sys.argv[1])
+[key] = [row.split()[1] for row in batch.read_text().splitlines()
+         if row.startswith("action ") and row.endswith(":BTheory")]
+events = [
+    {"type": "scan-frame", "cursor": index + 1, "input_key": key, "attempt_token": "attempt",
+     "progress": {"frame": {"kind": "edit-point-ready", "content": base64.b64encode(
+         json.dumps({"failure_index": index, "handle": "fixture"}).encode()).decode()}}}
+    for index in range(2)
+]
+events.append({"type": "batch", "state": "failed", "failure": "test scan failed"})
+batch.with_suffix(".events").write_text("".join(json.dumps(event) + "\\n" for event in events))
+PY
+SH
+  (cd "$project" && export "$@" HOLBUILD_COMMAND_RECORD="$tmpdir/$name.json" &&
+     exec env HOLBUILD_COMMAND_RECORD_PID=$BASHPID "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" \
+     --remote-cache "$remote_url" --json build --remote-exec "$coordinator" --remote-only \
+     --probes-may-follow --scan-failures 20 BTheory) > "$tmpdir/$name.log" 2>&1 || status=$?
+  expect_exit "$name" 75 "$status"
+  rm "$state/on-submit"
+  python3 - "$tmpdir/$name.log" "$tmpdir/$name.json" "$coordinator" <<'PY'
+import json, sys
+
+events = [json.loads(line) for line in open(sys.argv[1]) if line.startswith("{")]
+points = [event for event in events if event["event"] == "point_ready"]
+assert [point["failure_index"] for point in points] == [0, 1], events
+record = json.load(open(sys.argv[2]))
+assert record["call_coordinator"] == sys.argv[3], record
+for point in points:
+    for name in ("call_coordinator", "call_curl_config"):
+        assert point.get(name) == record.get(name), (name, point, record)
+PY
+}
+scan_ready scan-config HOLBUILD_REMOTE_EXEC_CURL_CONFIG=../coordinator.curl
+require_grep "\"call_curl_config\":\"$project/../coordinator.curl\"" "$tmpdir/scan-config.log"
+scan_ready scan-no-config
+require_no_grep '"call_curl_config"' "$tmpdir/scan-no-config.log"
+
 # The export can see an older v4 entry whose SML names a checkout-specific
 # .dat. The worker requests the missing parent and the next batch rebuilds it.
 portable_project=$tmpdir/portable-seed

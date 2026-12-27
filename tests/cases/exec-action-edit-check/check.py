@@ -1189,6 +1189,7 @@ scan_points = []
 
 def scan_point(frame):
     assert frame["failure_index"] == len(scan_points) < len(scan_reports), frame
+    assert frame["toolchain_exact"] == passed["publication"]["toolchain_exact"], frame
     tags = dict(field.split("=", 1) for field in frame["handle"].split("\t")[1:])
     assert tags["state"] == "saved" and tags["decl"] == scan_reports[frame["failure_index"]]["theorem"], tags
     generation = ROOT / "scan" / "checkpoint-store" / tags["family"] / f"{tags['point']}.{tags['gen']}.gen"
@@ -1229,6 +1230,16 @@ ordinary_edit = edit(ordinary_source, scan_spec, "scan", previous=scan_source + 
 assert ordinary_edit["registered"] == {"input_key": ordinary_spec.action, "spec_sha256": ordinary_spec.spec}
 SCRIPT.write_bytes(ORIGINAL)
 assert ordinary_edit["verdict"] == "failed" and "ordinary second failure" in ordinary_edit["detail"], ordinary_edit
+
+# A scanning build's ready points name the toolchain its result record does.
+# Its own cache keeps the edits' saved states as they were.
+scan_result = ROOT / "marked-scan.result"
+build(scan_spec, "marked-scan", expected=1, options=("--scan-frames", "--result", str(scan_result)))
+receipt = dict(line.split("=", 1) for line in scan_result.read_text().splitlines()[1:])
+frames = [path.read_text().split("\t", 3) for path in ROOT.glob("marked-scan.result.scan-*")]
+ready = [json.loads(body) for kind, _, _, body in frames if kind == "edit-point-ready"]
+assert ready and all(point["toolchain_exact"] == receipt["toolchain-exact"] for point in ready), (ready, receipt)
+discard_worker_caches("marked-scan")
 
 diagnostic = f'\nval _ = print "Cannot find file {scan_objects}/CTheory.ui\\n";\n'.encode()
 after_failure_reports = []
