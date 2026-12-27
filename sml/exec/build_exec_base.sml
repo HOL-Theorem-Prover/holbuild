@@ -1043,44 +1043,31 @@ val start_source_load_report_line =
   "val _ = if Option.isSome (#lookupStruct PolyML.globalNameSpace \"HolbuildRuntime\") " ^
   "then CompilerSpecific.quietbind \"val _ = HolbuildRuntime.timing_source_loads ();\" else ();\n"
 
-(* Wraps load and qload, top-level and Meta's, so that one finding no file
-   writes HOL's message on a line of its own, when the child's environment
-   asks for it (report_missing_loads): HOL writes none for a quiet load, and
-   a message after output left unterminated starts no line.  A heap the
-   wrapped names were saved in keeps them, so they are wrapped once, and a
-   child whose environment doesn't ask writes nothing more than HOL. *)
-fun missing_loads_line resumed after_install =
+(* Bind both loaders before any project code so checkpoints preserve the
+   wrappers and the project's own bindings. The child environment enables
+   reporting for a light run, including a quiet load the script catches. *)
+fun missing_loads_line after_install =
   let
     val messages = HolbuildToolchain.sml_list missing_file_messages
     val env = HolbuildToolchain.sml_string report_missing_loads_env
-    val reporting =
-      "structure HolbuildMissingLoads = struct " ^
-      "fun reporting f name = f name handle e as Fail msg => " ^
-      "((if OS.Process.getEnv " ^ env ^ " = SOME \"1\" andalso " ^
-      "List.exists (fn m => String.isPrefix m msg) " ^ messages ^ " " ^
-      "then (TextIO.flushOut TextIO.stdOut; TextIO.output (TextIO.stdErr, \"\\n\" ^ msg ^ \"\\n\"); " ^
-      "TextIO.flushOut TextIO.stdErr) else ()); PolyML.Exception.reraise e) end"
-    (* Open the project's Meta when a prefix has extended it. *)
-    val bindings =
-      ["structure Meta = struct open Meta nonfix load qload " ^
-       "val load = HolbuildMissingLoads.reporting Meta.load " ^
-       "val qload = HolbuildMissingLoads.reporting Meta.qload end",
-       "local nonfix load qload in val load = Meta.load val qload = Meta.qload end;"]
-    fun compile compiler code = compiler ^ " " ^ HolbuildToolchain.sml_string code
-    val (guard, compiler) =
-      if resumed then
-        ("HolbuildRuntime.unless_structure_bound \"HolbuildMissingLoads\" (fn () => ",
-         "HolbuildRuntime.compile_child_policy")
-      else
-        ("if Option.isSome (#lookupStruct PolyML.globalNameSpace \"HolbuildMissingLoads\") then () else ",
-         "CompilerSpecific.quietbind")
+    val code =
+      ["structure HolbuildMissingLoads = struct " ^
+       "val load = Meta.load val qload = Meta.qload " ^
+       "fun reporting f name = f name handle e as Fail msg => " ^
+       "((if OS.Process.getEnv " ^ env ^ " = SOME \"1\" andalso " ^
+       "List.exists (fn m => String.isPrefix m msg) " ^ messages ^ " " ^
+       "then (TextIO.flushOut TextIO.stdOut; TextIO.output (TextIO.stdErr, \"\\n\" ^ msg ^ \"\\n\"); " ^
+       "TextIO.flushOut TextIO.stdErr) else ()); PolyML.Exception.reraise e) end",
+       "structure Meta = struct open Meta " ^
+       "val load = HolbuildMissingLoads.reporting HolbuildMissingLoads.load " ^
+       "val qload = HolbuildMissingLoads.reporting HolbuildMissingLoads.qload end",
+       "val load = Meta.load",
+       "val qload = Meta.qload"]
   in
-    "val _ = " ^ guard ^ "(" ^
+    "val _ = if Option.isSome (#lookupStruct PolyML.globalNameSpace \"HolbuildMissingLoads\") then () else (" ^
     String.concatWith "; "
-      (compile compiler reporting ::
-       map (compile (if resumed then "HolbuildRuntime.compile_text" else compiler))
-         (bindings @ after_install)) ^
-    (if resumed then "));\n" else ");\n")
+      (map (fn c => "CompilerSpecific.quietbind " ^ HolbuildToolchain.sml_string c) (code @ after_install)) ^
+    ");\n"
   end
 
 val statement_error_env = "HOLBUILD_STATEMENT_ERROR"
@@ -1088,7 +1075,7 @@ val statement_error_env = "HOLBUILD_STATEMENT_ERROR"
 fun missing_load_policy resumed =
   case !checked_load_wrappers of
       InstallWrappers => ""
-    | DefaultWrappers => if !report_missing_loads then missing_loads_line resumed [] else ""
+    | DefaultWrappers => if resumed then "" else missing_loads_line []
     | RequireWrappers =>
         if resumed then
           "val _ = HolbuildRuntime.unless_structure_bound \"HolbuildCheckedLoadWrappers\" " ^
@@ -1100,7 +1087,7 @@ fun missing_load_policy resumed =
 fun prepare_checked_preload path =
   if !checked_load_wrappers = InstallWrappers then
     write_text path
-      (missing_loads_line false ["structure HolbuildCheckedLoadWrappers = struct end"] ^ read_text path)
+      (missing_loads_line ["structure HolbuildCheckedLoadWrappers = struct end"] ^ read_text path)
   else ()
 
 val statement_error_line =

@@ -206,25 +206,39 @@ c_manifest_read_once() {
   require_file "$worker_cache/actions/$c_key/manifest"
 }
 
-# A prefix from a full install lacks missing-load reporting. Installing
-# it on resume must keep the script's additions to Meta and retry with C.
+# A full-install prefix must retain the script's names while still reporting
+# a caught quiet load on a light resume.
 cp -a "$tmpdir/remote" "$tmpdir/before-qload"
-write_toml "install_dependencies_first = true"
-meta_extension='structure Meta = struct open Meta val project_fact = TRUTH end;'
-write_t 'ALL_TAC >> ALL_TAC >> FAIL_TAC "save a prefix"' '' "$meta_extension"
-worker qload-full-prefix
-expect_exec_action qload-full-prefix 1 "status=failed" "failure=proof"
-hydrated qload-full-prefix full 2
-write_toml
-write_t "ALL_TAC >> ALL_TAC >> ACCEPT_TAC Meta.project_fact" "$(printf '\n%s\n%s\n' \
-  'val c_loaded = (qload ("../../../obj/src/C" ^ "Theory"); true) handle _ => false;' \
-  'val _ = save_thm (if c_loaded then "c_loaded" else "c_missing", TRUTH);')" "$meta_extension"
-worker qload-resumed
-expect_exec_action qload-resumed 0 "status=built"
-require_grep 'from: failed-prefix checkpoint' "$tmpdir/qload-resumed.log"
-reran qload-resumed
-rm -rf "$tmpdir/remote"/*
-cp -a "$tmpdir/before-qload"/. "$tmpdir/remote"/
+for meta in extended replaced; do
+  if [[ $meta == extended ]]; then
+    meta_open='open Meta'
+    quiet_loader=qload
+  else
+    meta_open=''
+    quiet_loader=saved_qload
+  fi
+  prefix=$(cat <<SML
+val saved_qload = Meta.qload;
+structure Meta = struct $meta_open val project_fact = TRUTH end;
+fun load (n : int) = n + 1;
+SML
+)
+  write_toml "install_dependencies_first = true"
+  write_t 'ALL_TAC >> ALL_TAC >> FAIL_TAC "save a prefix"' '' "$prefix"
+  worker "$meta-full-prefix"
+  expect_exec_action "$meta-full-prefix" 1 "status=failed" "failure=proof"
+  hydrated "$meta-full-prefix" full 2
+  write_toml
+  write_t 'ALL_TAC >> ALL_TAC >> ACCEPT_TAC (if load 41 = 42 then Meta.project_fact else raise Fail "wrong load")' \
+    "$(printf '\nval c_loaded = (%s ("../../../obj/src/C" ^ "Theory"); true) handle _ => false;\n%s\n' \
+      "$quiet_loader" 'val _ = save_thm (if c_loaded then "c_loaded" else "c_missing", TRUTH);')" "$prefix"
+  worker "$meta-resumed"
+  expect_exec_action "$meta-resumed" 0 "status=built"
+  require_grep 'from: failed-prefix checkpoint' "$tmpdir/$meta-resumed.log"
+  reran "$meta-resumed"
+  rm -rf "$tmpdir/remote"/*
+  cp -a "$tmpdir/before-qload"/. "$tmpdir/remote"/
+done
 
 # A failing target, with no checkpoint to resume from, starts from a fresh
 # preload: its dependencies are installed first.  It shares its prefix.
