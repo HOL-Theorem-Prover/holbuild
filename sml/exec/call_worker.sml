@@ -552,8 +552,11 @@ fun start tc request stop remote before_admit deliver report report_error prepar
                 val env = ["HOLBUILD_CALL_PROVENANCE=" ^ (if isSome provenance then provenance_path else "")] @
                           env @ replay_env
                 val cwd = if isSome replay then directory else call_dir
+                val run_argv = case replay of
+                    SOME {base = true, ...} => HolbuildToolchain.theory_run_argv tc
+                  | _ => HolbuildToolchain.checkpoint_run_argv tc
                 val argv = (if null env then [] else "env" :: env) @
-                  HolbuildToolchain.theory_run_argv tc @ ["--noconfig", "--poly", file]
+                  run_argv @ ["--noconfig", "--poly", file]
                 val ready_inputs = HolbuildToolchain.time_phase "call-inputs"
                   (fn () => materialize stop remote call_dir chain request)
                 val channel = listen_in call_dir

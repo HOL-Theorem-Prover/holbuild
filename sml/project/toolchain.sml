@@ -7,6 +7,7 @@ structure HolbuildToolchain : sig
   val action_toolchain_key: t -> (t -> string) -> string
   val append_timing: string -> unit
   val base_state : t -> string
+  val checkpoint_run_argv : t -> string list
   val child_script:
      string list ->
        int option ->
@@ -148,6 +149,9 @@ fun hol_subcommand_argv tc subcommand =
    hol tc :: "--gcthreads=1" :: poly_runtime_args tc @ [subcommand])
 
 fun theory_run_argv tc = hol_subcommand_argv tc "run"
+
+fun checkpoint_run_argv (tc : t) =
+  theory_run_argv tc @ ["--minheap=" ^ Int.toString (Int.min (32, getOpt (#maxheap tc, 32)))]
 
 fun quote s =
   "'" ^ String.translate (fn #"'" => "'\\''" | c => str c) s ^ "'"
