@@ -281,7 +281,7 @@ Proof
   ALL_TAC >> cheat
 QED
 SML
-exec_action_client action-spec --upload --check-only --probes-may-follow --checkpoint-seconds 0 \
+exec_action_client action-spec --upload --probes-may-follow --checkpoint-seconds 0 \
   OverlapTheory > "$tmpdir/overlap.batch"
 spec_overlap=$(action_field "$tmpdir/overlap.batch" marked:OverlapTheory 4)
 overlap_checkout=$(printf overlap | sha256sum | cut -d' ' -f1)
@@ -299,7 +299,7 @@ for option in scratch tool-cache extra-input extra-output; do
     tool-cache) options=(--tool-cache before-calls) ;;
   esac
   {
-    printf '%s\n' 'Theory BeforeInput' 'Ancestors bool' ''
+    printf '%s\n' 'Theory BeforeInput' 'Ancestors bool' '' "(* $option *)"
     if [[ $option == extra-input ]]; then
       printf '%s\n' 'fun holbuild_extra_deps (_ : string list) = ()' \
         'val _ = holbuild_extra_deps ["before-input.txt"];'
@@ -315,6 +315,7 @@ for option in scratch tool-cache extra-input extra-output; do
   name=before-$option
   exec_action_client action-spec --upload --probes-may-follow "${options[@]}" BeforeInputTheory > "$tmpdir/$name.batch"
   spec=$(action_field "$tmpdir/$name.batch" marked:BeforeInputTheory 4)
+  [[ -n $spec ]] || { cat "$tmpdir/$name.batch" >&2; exit 1; }
   HOLBUILD_PROBE_LEASE=763a5197-a698-4f7a-a110-0539fcd9fd44 worker "$name" "$spec"
   expect_exec_action "$name" 0 "status=built"
   block_of "$name" > "$tmpdir/$name.handles"

@@ -516,6 +516,49 @@ def check_replay_module_eviction(
         assert [value for kind, value in worker.frames if kind == "candidate"] == [candidate, candidate]
 
 
+def location(saved: Point, *places: str) -> str:
+    return (
+        f"checked-file={saved.field('file')}\nchecked-deps={saved.field('deps')}\n"
+        f"action={saved.field('action')}\nattempt={saved.field('lease')}\n"
+        + "".join(f"location={place}\n" for place in places)
+    )
+
+@dataclass(frozen=True)
+class CallFixture:
+    root: Path
+    worker: CallCoordinator
+    worker_args: argparse.Namespace
+    releases: Releases
+    module: str
+    library: str
+    data: str
+
+    def __call__(
+        self, pins: CallPins, saved: Point, arguments: str, *, wall_s: int | None = None, lease_s: int = 60,
+        input_sha: str | None = None, selector: str | None = None, entry: str = "FleetTest.run",
+        checkout: str | None = None, checked_file: str | None = None, coordinator: CallCoordinator | None = None,
+    ) -> None:
+        if coordinator is None:
+            coordinator = self.worker
+        argument_sha = put_blob(self.root / "remote" / "cas", arguments.encode())
+        if selector is None:
+            selector = f"handle={saved.handle}\n"
+        request = (
+            f"holbuild-call-request-v1\n{selector}file={checked_file or saved.field('file')}\ndeps={saved.field('deps')}\n"
+            f"entry={entry}\nmodule={self.module} FleetTest.pmo\nread-only={self.library} library.pmo\ndata={input_sha or self.data} input.save\n"
+            f"arguments={argument_sha}\ninvocation={uuid4()}\n"
+        )
+        claim = CallClaim(
+            uuid4(), uuid4(), UUID(saved.field("lease")), saved.spec, request, lease_s, True,
+            wall_s=wall_s, checkout=checkout,
+        )
+        coordinator.frames.clear()
+        coordinator.outcome = None
+        assert not run_call(
+            coordinator, self.worker_args, self.releases,
+            Protection(None, None), claim, pins, Phases(), time.monotonic(),
+        )
+
 def saved_before(worker: CallCoordinator, spec: str) -> Point:
     points = [Point(spec, value.decode().strip()) for kind, value in worker.frames if kind == "saved"]
     point, = (point for point in points if point.field("kind") == "before")
@@ -523,17 +566,38 @@ def saved_before(worker: CallCoordinator, spec: str) -> Point:
     return point
 
 
+def check_before_restores(call: CallFixture, pins: CallPins, base: Point, boundary: str, cache: Path) -> None:
+    worker = call.worker
+    remote = call.root / "remote"
+    first_before = saved_before(worker, base.spec)
+    call(pins, first_before, "find", checked_file=sha256(b"changed script").hexdigest())
+    assert worker.outcome in {"failed", "stale_handle"} and not worker.frames, worker.frames
+
+    call(pins, base, "mutate-and-fail", selector=boundary, entry="FleetTest.observe")
+    assert worker.outcome == "failed" and "solver changed the reference" in (worker.detail or ""), worker.frames
+    before = saved_before(worker, base.spec)
+    call(pins, before, "find", entry="FleetTest.observe")
+    assert worker.outcome == "done" and not worker.replayed and worker.candidate() == "2:¬F".encode()
+    before.generation(cache).unlink()
+    call(pins, before, "find", entry="FleetTest.observe")
+    assert worker.outcome == "done" and not worker.replayed and worker.candidate() == "2:¬F".encode()
+    before.generation(cache).unlink()
+    before.published(remote).unlink()
+    call(pins, before, "find", entry="FleetTest.observe")
+    assert worker.outcome == "unavailable" and not worker.replayed, worker.frames
+
+
 def check_optional_before_save(
-    root: Path, worker: CallCoordinator, expected: bytes, run: Callable[[], None],
+    root: Path, worker: CallCoordinator, expected: bytes, run: Callable[[int | None], None],
 ) -> None:
     with patch.dict(os.environ, HOLBUILD_TEST_BEFORE_READ_ONLY="1"):
-        run()
+        run(None)
     assert worker.outcome == "done" and worker.candidate() == expected and not worker.saved, worker.frames
 
     status = root / "cache-control" / "cas-put-status"
     status.write_text("503")
     try:
-        run()
+        run(8)
         assert worker.outcome == "done" and worker.candidate() == expected and not worker.saved, worker.frames
     finally:
         status.unlink()
@@ -572,6 +636,26 @@ def check_stalled_membership(
             serving.result()
 
 
+def check_refused_replay(
+    call: CallFixture, pins: CallPins, install_first: Point, cache: Path, timing: Path,
+) -> None:
+    root, worker = call.root, call.worker
+    remote = root / "remote"
+    source = (root / "project" / "src" / "RecallScript.sml").read_bytes()
+    start = source.index(b"Theorem recall:")
+    statement = put_blob(remote / "cas", b"T")
+    selector = f"statement={statement}\n" + location(install_first, f"before {start}")
+    family = install_first.generation(cache).parent
+    generations = set(family.glob("*.gen"))
+    timing.unlink()
+    call(pins, install_first, "find", selector=selector, entry="FleetTest.describe", checkout="kept")
+    assert worker.outcome == "done" and worker.candidate() == b"1:T", worker.frames
+    recovered = saved_before(worker, install_first.spec)
+    assert set(family.glob("*.gen")) - generations == {recovered.generation(cache)}
+    assert "name=call-replay-deps\tstatus=fail" in timing.read_text()
+    call(pins, recovered, "find", entry="FleetTest.describe")
+    assert worker.outcome == "done" and not worker.replayed and worker.candidate() == b"1:T", worker.frames
+
 def edit_claim(point: Point, checkout: str, source: bytes) -> CallClaim:
     attempt = UUID(point.field("lease"))
     invocation = uuid4()
@@ -587,14 +671,14 @@ def edit_claim(point: Point, checkout: str, source: bytes) -> CallClaim:
 
 @dataclass(frozen=True)
 class CheckedEdit:
-    verdict: str
     used_state: str
     executions: int
 
     @classmethod
     def read(cls, payload: bytes) -> "CheckedEdit":
         result = json.loads(payload)
-        return cls(result["verdict"], result["used_state"], result["statistics"]["executions"])
+        assert result["verdict"] == "passed", result
+        return cls(result["used_state"], result["statistics"]["executions"])
 
 
 def check_overlapping_edit(
@@ -602,14 +686,14 @@ def check_overlapping_edit(
     run_solver: Callable[[], None], run_edit: Callable[[], None], open_old_handles: Callable[[], None],
 ) -> None:
     solving, editing, release_solver, release_edit = (Event() for _ in range(4))
-    verdicts: list[CheckedEdit] = []
+    verdicts: list[bytes] = []
 
     def hold_solver() -> None:
         solving.set()
         assert release_solver.wait(30), "edit did not finish while the old solver was active"
 
     def hold_edit(result: bytes) -> None:
-        verdicts.append(CheckedEdit.read(result))
+        verdicts.append(result)
         editing.set()
         assert release_edit.wait(30), "calls could not open old handles during the edit"
 
@@ -622,8 +706,9 @@ def check_overlapping_edit(
             pending_edit = threads.submit(run_edit)
             try:
                 assert editing.wait(20), editor.frames
-                verdict, = verdicts
-                assert verdict.verdict == "passed" and verdict.used_state and verdict.executions == 1, verdict
+                payload, = verdicts
+                verdict = CheckedEdit.read(payload)
+                assert verdict.used_state and verdict.executions == 1, verdict
                 assert not pending_solver.done() and not pending_edit.done()
                 open_old_handles()
             finally:
@@ -633,6 +718,76 @@ def check_overlapping_edit(
             release_solver.set()
             pending_solver.result()
     assert solver.outcome == editor.outcome == "done", (solver.frames, editor.frames)
+
+
+def check_handles_during_edit(call: CallFixture, overlap_spec: str, url: str, timing: Path) -> None:
+    root, worker = call.root, call.worker
+    worker_args, releases = call.worker_args, call.releases
+    remote = root / "remote"
+    with patch.dict(os.environ, HOLBUILD_CACHE=str(root / "worker-overlap")), closing(
+        CallPins(root / "worker-overlap", worker)
+    ) as pins:
+        checkout = sha256(b"overlap").hexdigest()
+        hole = Point(overlap_spec, (root / "overlap.handles").read_text().strip())
+        source = (root / "project" / "src" / "OverlapScript.sml").read_bytes()
+        boundary = source.index(b"Theorem edited:")
+        selector = location(hole, f"before {boundary}")
+        statement = put_blob(remote / "cas", b"T")
+        selector = f"statement={statement}\n" + selector
+        call(pins, hole, "find", selector=selector, checkout=checkout)
+        assert worker.outcome == "done", worker.frames
+        old_before = saved_before(worker, overlap_spec)
+
+        index, = (root / "worker-overlap" / "checkpoint-store" / "checked-index.lease").glob("checked-*/current")
+        record = index.read_text()
+        without_inputs = "".join(line for line in record.splitlines(keepends=True)
+                                 if not line.startswith("spec-deps="))
+        with_tool_cache = record.replace("spec-option ", "spec-option option\\stool-cache=old-tools\nspec-option ", 1)
+        try:
+            for starting_record in (without_inputs, with_tool_cache):
+                heap_only = "".join(line for line in starting_record.splitlines(keepends=True)
+                                    if not line.startswith("context-ref "))
+                for text, phase in ((starting_record, "context"), (heap_only, "deps")):
+                    index.write_text(text)
+                    timing.unlink()
+                    call(pins, hole, "find", selector=selector, checkout=checkout)
+                    assert worker.outcome == "done" and not worker.saved, worker.frames
+                    assert f"name=call-replay-{phase}\tstatus=ok" in timing.read_text()
+        finally:
+            index.write_text(record)
+        seed = edit_claim(hole, checkout, source.replace(b"ALL_TAC >> cheat", b"simp[]"))
+        with closing(CallCoordinator(url)) as solver, closing(CallCoordinator(url)) as editor, closing(
+            CallPins(root / "worker-overlap", solver)
+        ) as solver_pins, closing(CallPins(root / "worker-overlap", editor)) as edit_pins:
+            def run_edit() -> None:
+                assert not run_call(
+                    editor, worker_args, releases, Protection(None, None),
+                    seed, edit_pins, Phases(), time.monotonic(),
+                )
+
+            def open_old_handles() -> None:
+                for point in (hole, old_before):
+                    call(pins, point, "ACCEPT_TAC TRUTH", checkout=checkout)
+                    assert worker.outcome == "done" and not worker.replayed, worker.frames
+                    assert ("checked", b"ACCEPT_TAC TRUTH") in worker.frames
+
+            check_overlapping_edit(
+                solver, editor,
+                lambda: call(solver_pins, old_before, "find", checkout=checkout, coordinator=solver),
+                run_edit, open_old_handles,
+            )
+
+
+def check_excluded_inputs(call: CallFixture, cache: Path) -> None:
+    root, worker = call.root, call.worker
+    with closing(CallPins(cache, worker)) as pins:
+        for option in ("scratch", "tool-cache", "extra-input", "extra-output"):
+            name = f"before-{option}"
+            spec = (root / f"{name}.spec").read_text().strip()
+            point = Point(spec, (root / f"{name}.handles").read_text().strip())
+            call(pins, point, "find", selector=location(point, f"before {point.field('decl_start')}"))
+            assert worker.outcome == "done" and not worker.saved, (option, worker.frames)
+
 
 
 def main(
@@ -655,29 +810,7 @@ def main(
     releases = Releases(str(root / "releases"), "", url, None, baked_root=str(baked), drain=worker.drain)
     worker_args = argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=4, cache_min_free_gb=0)
 
-    def call(
-        pins: CallPins, saved: Point, arguments: str, *, wall_s: int | None = None, lease_s: int = 60,
-        input_sha: str = data, selector: str | None = None, entry: str = "FleetTest.run",
-        checkout: str | None = None, checked_file: str | None = None, coordinator: CallCoordinator = worker,
-    ) -> None:
-        argument_sha = put_blob(remote / "cas", arguments.encode())
-        if selector is None:
-            selector = f"handle={saved.handle}\n"
-        request = (
-            f"holbuild-call-request-v1\n{selector}file={checked_file or saved.field('file')}\ndeps={saved.field('deps')}\n"
-            f"entry={entry}\nmodule={module} FleetTest.pmo\nread-only={library} library.pmo\ndata={input_sha} input.save\n"
-            f"arguments={argument_sha}\ninvocation={uuid4()}\n"
-        )
-        claim = CallClaim(
-            uuid4(), uuid4(), UUID(saved.field("lease")), saved.spec, request, lease_s, True,
-            wall_s=wall_s, checkout=checkout,
-        )
-        coordinator.frames.clear()
-        coordinator.outcome = None
-        assert not run_call(
-            coordinator, worker_args, releases,
-            Protection(None, None), claim, pins, Phases(), time.monotonic(),
-        )
+    call = CallFixture(root, worker, worker_args, releases, module, library, data)
 
     generation = point.generation(cache)
     assert generation.parent != unrelated.generation(cache).parent
@@ -774,13 +907,6 @@ def main(
     phases = timing.read_text()
     assert "name=call-pin\tstatus=fail" in phases and "name=call-admit\t" not in phases
     with closing(CallPins(cache, worker)) as pins:
-        def location(saved: Point, *places: str) -> str:
-            return (
-                f"checked-file={saved.field('file')}\nchecked-deps={saved.field('deps')}\n"
-                f"action={saved.field('action')}\nattempt={saved.field('lease')}\n"
-                + "".join(f"location={place}\n" for place in places)
-            )
-
         hole = "hole " + " ".join(unrelated.field(key) for key in ("decl_start", "path", "span", "visit"))
         call(pins, unrelated, "find", selector=location(unrelated, hole), entry="FleetTest.describe")
         assert worker.outcome == "done" and worker.replayed and worker.saved, worker.frames
@@ -836,34 +962,18 @@ def main(
         call(pins, base, "find", selector=header + location(base, f"before {before_changes}"),
              entry="FleetTest.observe")
         assert worker.outcome == "done" and ("candidate", "2:¬F".encode()) in worker.frames, worker.frames
-        first_before = saved_before(worker, base.spec)
-        call(pins, first_before, "find", checked_file=sha256(b"changed script").hexdigest())
-        assert worker.outcome in {"failed", "stale_handle"} and not worker.frames, worker.frames
-
-        boundary = header + location(base, f"before {before_changes}")
-        call(pins, base, "mutate-and-fail", selector=boundary, entry="FleetTest.observe")
-        assert worker.outcome == "failed" and "solver changed the reference" in (worker.detail or ""), worker.frames
-        before = saved_before(worker, base.spec)
-        call(pins, before, "find", entry="FleetTest.observe")
-        assert worker.outcome == "done" and not worker.replayed and worker.candidate() == "2:¬F".encode()
-        before.generation(cache).unlink()
-        call(pins, before, "find", entry="FleetTest.observe")
-        assert worker.outcome == "done" and not worker.replayed and worker.candidate() == "2:¬F".encode()
-        before.generation(cache).unlink()
-        before.published(remote).unlink()
-        call(pins, before, "find", entry="FleetTest.observe")
-        assert worker.outcome == "unavailable" and not worker.replayed, worker.frames
-
+        check_before_restores(call, pins, base, header + location(base, f"before {before_changes}"), cache)
         call(pins, base, "find", selector=header + location(base, f"before {before_after}"),
              entry="FleetTest.observe")
         assert worker.outcome == "failed" and ("refused", b"changes_state") in worker.frames, worker.frames
+        assert not worker.saved, worker.frames
 
         # Skipping proofs leaves the script's initial value intact. The first solver
         # sets it to 100 in its own process, which the second must never observe.
         earlier = source.index(b"Theorem repeated:")
-        def try_first_before() -> None:
+        def try_first_before(wall_s: int | None) -> None:
             call(pins, base, "find", selector=header + location(base, f"before {earlier}"),
-                 entry="FleetTest.observe")
+                 entry="FleetTest.observe", wall_s=wall_s)
 
         check_optional_before_save(root, worker, "0:¬F".encode(), try_first_before)
         check_stalled_membership(
@@ -998,6 +1108,8 @@ def main(
             assert phases.count("name=call-hydrate\t") == 1, phases
             assert phases.count("name=call-start-hol\t") == 2, phases
             assert "name=call-replay-deps\tstatus=fail" in phases, phases
+
+            check_refused_replay(call, pins, install_first, kept, timing)
         finally:
             backup.replace(original_heap)
             index.write_text(index_text)
@@ -1026,60 +1138,8 @@ def main(
         finally:
             entry.write_bytes(original)
 
-    with patch.dict(os.environ, HOLBUILD_CACHE=str(root / "worker-overlap")), closing(
-        CallPins(root / "worker-overlap", worker)
-    ) as pins:
-        checkout = sha256(b"overlap").hexdigest()
-        hole = Point(overlap_spec, (root / "overlap.handles").read_text().strip())
-        source = (root / "project" / "src" / "OverlapScript.sml").read_bytes()
-        boundary = source.index(b"Theorem edited:")
-        selector = location(hole, f"before {boundary}")
-        statement = put_blob(remote / "cas", b"T")
-        selector = f"statement={statement}\n" + selector
-        call(pins, hole, "find", selector=selector, checkout=checkout)
-        assert worker.outcome == "done", worker.frames
-        old_before = saved_before(worker, overlap_spec)
-
-        index, = (root / "worker-overlap" / "checkpoint-store" / "checked-index.lease").glob("checked-*/current")
-        record = index.read_text()
-        try:
-            index.write_text("".join(line for line in record.splitlines(keepends=True)
-                                     if not line.startswith("spec-deps=")))
-            timing.unlink()
-            call(pins, hole, "find", selector=selector, checkout=checkout)
-            assert worker.outcome == "done" and not worker.saved, worker.frames
-            assert "name=call-replay-context\tstatus=ok" in timing.read_text()
-        finally:
-            index.write_text(record)
-        seed = edit_claim(hole, checkout, source.replace(b">> cheat", b">> simp[]"))
-        with closing(CallCoordinator(url)) as solver, closing(CallCoordinator(url)) as editor, closing(
-            CallPins(root / "worker-overlap", solver)
-        ) as solver_pins, closing(CallPins(root / "worker-overlap", editor)) as edit_pins:
-            def run_edit() -> None:
-                assert not run_call(
-                    editor, worker_args, releases, Protection(None, None),
-                    seed, edit_pins, Phases(), time.monotonic(),
-                )
-
-            def open_old_handles() -> None:
-                for point in (hole, old_before):
-                    call(pins, point, "ACCEPT_TAC TRUTH", checkout=checkout)
-                    assert worker.outcome == "done" and not worker.replayed, worker.frames
-                    assert ("checked", b"ACCEPT_TAC TRUTH") in worker.frames
-
-            check_overlapping_edit(
-                solver, editor,
-                lambda: call(solver_pins, old_before, "find", checkout=checkout, coordinator=solver),
-                run_edit, open_old_handles,
-            )
-
-    with closing(CallPins(cache, worker)) as pins:
-        for option in ("scratch", "tool-cache", "extra-input", "extra-output"):
-            name = f"before-{option}"
-            spec = (root / f"{name}.spec").read_text().strip()
-            point = Point(spec, (root / f"{name}.handles").read_text().strip())
-            call(pins, point, "find", selector=location(point, f"before {point.field('decl_start')}"))
-            assert worker.outcome == "done" and not worker.saved, (option, worker.frames)
+    check_handles_during_edit(call, overlap_spec, url, timing)
+    check_excluded_inputs(call, cache)
 
     worker.close()
     assert not (kept / "action").exists()
