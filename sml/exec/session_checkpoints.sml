@@ -1,6 +1,7 @@
 structure HolbuildSessionCheckpoints : sig
   type preload
   val preload : HolbuildToolchain.t -> string -> string -> HolbuildBuildExecBase.theory_action -> string -> preload
+  val is_stored : preload -> bool
   val retain : preload -> unit
   val with_restored_preload : (unit -> unit) -> preload -> HolbuildBuildExecTheoryCache.hol_context ->
     string -> HolbuildBuildExecBase.theory_action ->
@@ -23,6 +24,9 @@ struct
      deps_loaded = Storage.deps_loaded_path (Actions.action_checkpoint_base checkpoint_root action) (#deps_key action),
      base_state = OS.FileSys.fullPath (HolbuildToolchain.base_state tc),
      module_store = Base.module_store tc, deps_key = #deps_key action}
+
+  fun is_stored ({location = {stored = heap, ...}, ...} : preload) =
+    Storage.file_exists heap andalso Storage.file_exists (heap ^ ".modules")
 
   fun locked {store, heap, stored} run =
     Storage.with_store_family_lease store heap
@@ -53,7 +57,7 @@ struct
             end)
       | NONE => ()
 
-  fun with_restored_preload check ({location, deps_loaded, module_store, ...} : preload)
+  fun with_restored_preload check (preload as {location, deps_loaded, module_store, ...} : preload)
       context checkpoint_root action {update_store, rejected} run =
     let
       val {stored, ...} = location
@@ -62,7 +66,7 @@ struct
             [id, digest, file] => {id = id, digest = digest, file = file} : Actions.module_reference
           | _ => raise HolbuildSavedPoint.Unavailable "invalid saved dependency modules"
       fun place () =
-        if not (Storage.file_exists stored andalso Storage.file_exists (stored ^ ".modules")) then NONE
+        if not (is_stored preload) then NONE
         else locked location (fn () =>
           let
             val modules = map reference (KV.lines (Base.read_text (stored ^ ".modules")))

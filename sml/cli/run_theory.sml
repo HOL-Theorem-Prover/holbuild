@@ -646,11 +646,11 @@ local
               if warm then (if isSome confirm then () else loaded (); run check)
               else with_marker marker loaded (fn marker_check => run (fn () => (marker_check (); check ())))
             end
-          val preload = not (forced orelse Proof.checks_only policy orelse Proof.trace_steps policy orelse
-                             Proof.trknl_enabled policy) andalso Proof.checkpoint_enabled policy
+          val keeps_heap = not (Proof.checks_only policy orelse Proof.trace_steps policy orelse
+                                Proof.trknl_enabled policy) andalso Proof.checkpoint_enabled policy
           val dependency_heap = Session.preload tc cache checkpoint_root action session_key
           fun from_deps resume =
-            case if warm orelse preload then
+            case if warm orelse (keeps_heap andalso not forced) then
                    with_dependency_heap report check dependency_heap context checkpoint_root action saves
                      (fn () => execute (SOME Actions.ReplayEdit) [])
                  else NONE of
@@ -676,7 +676,8 @@ local
           fun finish_capture () =
             retain_dependency_heap (fn () => !validated) (fn () => SOME dependency_heap)
           val _ = Actions.capture_deps_heap :=
-            (if not warm andalso preload andalso Proof.saves_progress policy
+            (if not warm andalso keeps_heap andalso Proof.saves_progress policy andalso
+                not (forced andalso Session.is_stored dependency_heap)
              then Actions.CaptureHeap else Actions.NoCapture)
         in
           (build () handle e => (finish_capture (); raise e)) before finish_capture ()
@@ -1271,18 +1272,18 @@ local
         val declaration_ends = map #2 (#spans (#declarations checkpoints))
         val checked = Proof.checked_evidence_enabled policy orelse isSome edit_base
         (* A dependency heap precedes all script effects, including extra outputs. *)
-        val shared_preload =
-          not (pipelined orelse forced orelse check_only orelse Proof.trace_steps policy orelse
+        val keeps_heap =
+          not (pipelined orelse check_only orelse Proof.trace_steps policy orelse
                Proof.trknl_enabled policy orelse Toolchain.kernel_variant_tracing (#kernel_variant tc) orelse
                isSome (Base.cache_only_restriction node)) andalso Proof.checkpoint_enabled policy
         val deps_output_key =
           case cached_key of
               SOME _ => cached_key
-            | NONE => if checked orelse shared_preload
+            | NONE => if checked orelse keeps_heap
                       then Proof.deps_output_key project toolchain_key plan node else NONE
         fun input_key heap = HolbuildHash.string_sha256 (heap ^ "\n" ^ Actions.probe_inputs (Cache.script_inputs ()) tc action)
         val worker_key =
-          if (shared_preload orelse (session andalso checked)) andalso isSome deps_output_key then
+          if (keeps_heap orelse (session andalso checked)) andalso isSome deps_output_key then
             SOME (session_heap_key policy tc action)
           else NONE
         val checked_key =
@@ -1292,7 +1293,7 @@ local
           else NONE
         val checkout = checked_checkout session marked root
         val identity = {package = #package action, relative_path = #relative_path action}
-        val preload_key = if shared_preload then worker_key else NONE
+        val preload_key = if keeps_heap then worker_key else NONE
         val saves = Proof.checkpoint_saves_enabled policy
         fun preload_at directory = Session.preload tc cache directory action
         fun retain_preload () =
@@ -1392,7 +1393,7 @@ local
             fun with_preload () =
               (require_restored ();
                if replay then run checkpoint_root checkpoints
-               else case Option.mapPartial try_preload preload_key of
+               else case if forced then NONE else Option.mapPartial try_preload preload_key of
                    SOME result => result
                  | NONE => run checkpoint_root checkpoints)
           in
@@ -1411,7 +1412,11 @@ local
                   (fn _ => execute (SOME Actions.ReplayEdit))
               end
         val _ = Actions.capture_deps_heap :=
-          (if isSome preload_key andalso Proof.saves_progress policy then Actions.CaptureHeap else Actions.NoCapture)
+          (case preload_key of
+               SOME key => if Proof.saves_progress policy andalso
+                              not (forced andalso Session.is_stored (preload_at checkpoint_root key))
+                           then Actions.CaptureHeap else Actions.NoCapture
+             | NONE => Actions.NoCapture)
         fun set_loads loads = set_load_policy
           {mark_deps_loaded = false, read_only_module_store = false, loads = SOME loads}
         fun reset_load_policy () = set_loads (false, Base.DefaultWrappers)
