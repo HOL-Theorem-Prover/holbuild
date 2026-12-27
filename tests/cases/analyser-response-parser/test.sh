@@ -68,6 +68,11 @@ fun write_text path text =
 fun response_text lines = String.concatWith "\n" lines ^ "\n"
 val response_header = [P.join ["version", P.protocol_version], P.join ["ok"]]
 
+val awkward_fields = ["", "plain", "a b\tc\nd\\e", "\\\\n", "\\s", "  ", "end\\"]
+val _ = assert "escaped fields" (P.join awkward_fields = " plain a\\sb\\tc\\nd\\\\e \\\\\\\\n \\\\s \\s\\s end\\\\")
+val _ = assert "fields survive a round trip" (P.split (P.join awkward_fields) = awkward_fields)
+val _ = assert "unknown and unfinished escapes are kept" (P.split "\\x a\\" = ["\\x", "a\\"])
+
 val response_path = join(tmp, "response.txt")
 val _ =
   write_text response_path
