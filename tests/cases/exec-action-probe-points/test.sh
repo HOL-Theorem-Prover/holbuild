@@ -390,7 +390,10 @@ struct
             else (OS.Process.sleep (Time.fromMilliseconds 20); wait ())
         in wait () end
       val _ = if arguments = "mutate-and-fail" then fail_after_save () else ()
-    in emit {checked = false, text = Int.toString (!observation) ^ ":" ^ Parse.term_to_string term} end
+    in
+      emit {checked = false, text = Int.toString (!observation) ^ ":" ^ Parse.term_to_string term};
+      if arguments = "lock-then-fail" then raise Fail "solver changed the reference" else ()
+    end
   fun needs_dependency ({arguments, emit, ...} : HolbuildCall.input) =
     let
       val _ = List.app (fn name => OS.FileSys.mkDir

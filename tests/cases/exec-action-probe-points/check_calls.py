@@ -6,9 +6,9 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -588,23 +588,45 @@ def check_before_restores(call: CallFixture, pins: CallPins, base: Point, bounda
     before.published(remote).unlink()
     call(pins, before, "find", entry="FleetTest.observe")
     assert worker.outcome == "unavailable" and not worker.replayed, worker.frames
-    check_before_generation_lock(call, pins, base, before, boundary, cache)
+    check_before_generation_lock(call, pins, base, boundary, cache)
 
 
-def check_before_generation_lock(
-    call: CallFixture, pins: CallPins, base: Point, before: Point, boundary: str, cache: Path,
-) -> None:
+def check_before_generation_lock(call: CallFixture, pins: CallPins, base: Point, boundary: str, cache: Path) -> None:
     worker = call.worker
-    generation = before.generation(cache)
-    with generation.with_suffix(".gen.lock").open("a") as lock:
-        fcntl.lockf(lock, fcntl.LOCK_EX)
-        call(pins, base, "mutate-and-fail", selector=boundary, entry="FleetTest.observe", wall_s=15)
-        assert worker.outcome == "failed" and "solver changed the reference" in (worker.detail or ""), worker.frames
-        assert not worker.saved and not generation.exists(), worker.frames
+    expected = "2:¬F".encode()
+    with TemporaryDirectory(prefix="before-lock-", dir=call.root) as scratch, patch.dict(os.environ, TMPDIR=scratch):
+        for argument, wall, outcome in (("lock-then-fail", 15, "failed"), ("find", 8, "done")):
+            with closing_before_lock(scratch, worker, base.spec, cache) as generations:
+                call(pins, base, argument, selector=boundary, entry="FleetTest.observe", wall_s=wall)
+                assert worker.outcome == outcome and worker.candidate() == expected, worker.frames
+                assert not worker.saved and len(generations) == 1 and not generations[0].exists(), worker.frames
+                if outcome == "failed":
+                    assert "solver changed the reference" in (worker.detail or ""), worker.detail
 
-        call(pins, base, "find", selector=boundary, entry="FleetTest.observe", wall_s=8)
-        assert worker.outcome == "done" and worker.candidate() == "2:¬F".encode(), worker.frames
-        assert not worker.saved and not generation.exists(), worker.frames
+
+@contextmanager
+def closing_before_lock(
+    scratch: str, worker: CallCoordinator, spec: str, cache: Path,
+) -> Iterator[list[Path]]:
+    generations: list[Path] = []
+    with ExitStack() as locks:
+        def on_candidate() -> None:
+            until = time.monotonic() + 4
+            while time.monotonic() < until:
+                tickets = list(Path(scratch).glob("holbuild-*/call-*/launch-*/before-0"))
+                if tickets:
+                    ticket, = tickets
+                    _, handle = ticket.read_text().splitlines()
+                    generation = Point(spec, handle).generation(cache)
+                    lock = locks.enter_context(generation.with_suffix(".gen.lock").open("a"))
+                    fcntl.lockf(lock, fcntl.LOCK_EX)
+                    generations.append(generation)
+                    return
+                time.sleep(0.01)
+            raise AssertionError("the before-state writer did not finish")
+
+        with patch.object(worker, "on_candidate", on_candidate):
+            yield generations
 
 
 def check_optional_before_save(

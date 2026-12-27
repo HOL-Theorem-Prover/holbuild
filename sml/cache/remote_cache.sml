@@ -1515,9 +1515,10 @@ fun put_blob_using upload cache {hash, src} =
 
 val put_blob = put_blob_using curl_put_zstd
 
-(* Compression can outlast a caller's deadline before starting any HTTP request. *)
+(* With a short deadline, send the file without waiting for compression
+   or an optional HTTP 100 Continue response. *)
 val put_blob_uncompressed = put_blob_using (fn {urls, src, ...} =>
-  #2 (with_write_urls urls (fn eligible => curl_put_urls_at [] {urls = eligible, src = src})))
+  #2 (with_write_urls urls (fn eligible => curl_put_urls_at ["Expect:"] {urls = eligible, src = src})))
 
 fun publish_blob cache {hash, src} =
   let val sha256 = HolbuildHash.file_sha256 src
