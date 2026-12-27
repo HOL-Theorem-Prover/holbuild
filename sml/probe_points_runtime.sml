@@ -66,6 +66,9 @@ functor HolbuildProbePointsOf
      val file_exists : string -> bool
      val ok_path : string -> string
      val write_text_atomically : string -> string -> unit
+     val save_checkpoint : {label : string, default_share : bool, path : string, ok_text : string, depth : int} -> unit
+     val discard_checkpoint : string -> unit
+     val remove_file : string -> unit
    end) =
 struct
 
@@ -90,7 +93,7 @@ datatype address = ExactPath of string * string | SourceSpan of int * int
 datatype replay_location = Visit of int * address * int * string | Before of int | End
 type replay =
   {locations : replay_location list ref, placeholders : bool, save_points : bool, serving_visit : bool ref,
-   covered : string option ref, solve : saved option -> unit, finish : unit -> unit,
+   covered : string option ref, solve : replay_location -> saved option -> unit, finish : unit -> unit,
    unavailable : unit -> unit, refuse : string -> unit}
 val replay : replay option ref = ref NONE
 
@@ -114,7 +117,7 @@ fun replay_at location state =
                if next = location then
                  (locations := rest;
                   covered := NONE;
-                  solve state;
+                  solve location state;
                   if null rest then finish () else ())
                else ()
            | [] => ())
@@ -634,6 +637,41 @@ fun record_point config (point : point) visit selected {save, continuation_ok, s
     case !deferred_points of
         NONE => persist ()
       | SOME points => points := (line, persist) :: !points
+  end
+
+(* The writer inherits the goal before the solver loads any modules. *)
+fun save_before start statement_hash ticket =
+  let
+    val config = valOf (!config_ref)
+    val {goals, ...} = valOf (!saved_ref)
+    val point = {kind = "before", decl = "", decl_start = start, path = "", span = NONE,
+                 goal_count = length goals, goal = "", note = ""}
+    val id = identity config point 1
+    val bound = case statement_hash of NONE => id
+              | SOME hash => HolbuildSha256.string_hex (id ^ hash)
+    fun save (path, ok_text) = HolbuildCheckpointSaveRuntime.save_checkpoint
+      {label = "probe_point", default_share = false, path = path, ok_text = ok_text,
+       depth = HolbuildRuntime.save_hierarchy_depth ()}
+    val points = #points_dir config
+    fun failed () = HolbuildCheckpointSaveRuntime.write_text_atomically ticket "" handle _ => ()
+    fun save_point persist gen =
+      let
+        val base = OS.Path.concat (points, bound ^ "." ^ gen)
+        fun discard () =
+          (HolbuildCheckpointSaveRuntime.discard_checkpoint (base ^ ".save");
+           HolbuildCheckpointSaveRuntime.remove_file (base ^ ".point"))
+      in
+        (persist ();
+         HolbuildCheckpointSaveRuntime.write_text_atomically ticket
+           (LargeInt.toString (Time.toMicroseconds (Time.now ())) ^ "\n" ^
+            handle_line config (#family config) point 1 bound gen "saved"))
+        handle Thread.Interrupt => raise Thread.Interrupt
+             | _ => (discard (); failed ())
+      end
+  in
+    let val (generation, persist) = prepare_generation config points bound NONE [] (SOME save)
+    in Option.app (save_point persist) generation end
+    handle Thread.Interrupt => raise Thread.Interrupt | _ => failed ()
   end
 
 fun visit_at decl path span kind =

@@ -167,7 +167,7 @@ fun cli_request timeout options url = observe_request url (fn () =>
     val (default_limit, scoped_limit) =
       case HolbuildHttp.deadline () of
           NONE => (["--max-time", Int.toString HolbuildHttp.max_transfer_seconds], [])
-        | SOME _ => ([], ["--max-time",
+        | SOME _ => ([], ["--retry", "0", "--max-time",
                      Time.fmt 3 (Time.fromMilliseconds (Int.toLarge (HolbuildHttp.transfer_timeout_ms ())))])
     fun transfer format =
       run "curl" (["-q", "-sS", "-L", "--connect-timeout", Int.toString HolbuildHttp.connect_timeout_seconds,
@@ -1499,11 +1499,11 @@ fun fetch_run_output cache {hash, dst, size} =
       SOME bytes => fetch_listed_blob NONE cache {hash = hash, dst = dst, size = bytes}
     | NONE => fetch_unlisted_blob_within stall_timeout_seconds cache {hash = hash, dst = dst}
 
-fun put_blob cache {hash, src} =
+fun put_blob_using upload cache {hash, src} =
   let
     val size = Position.toString (FS.fileSize src)
     val result =
-      curl_put_zstd {urls = cas_urls cache hash, src = src, size = size}
+      upload {urls = cas_urls cache hash, src = src, size = size}
   in
     case result of
         HolbuildCacheBackend.Published => (remember_blob cache {sha256 = hash, size = size}; result)
@@ -1512,6 +1512,13 @@ fun put_blob cache {hash, src} =
   end
   handle e as Unavailable _ => raise e
        | e => HolbuildCacheBackend.Conflict (General.exnMessage e)
+
+val put_blob = put_blob_using curl_put_zstd
+
+(* With a short deadline, send the file without waiting for compression
+   or an optional HTTP 100 Continue response. *)
+val put_blob_uncompressed = put_blob_using (fn {urls, src, ...} =>
+  #2 (with_write_urls urls (fn eligible => curl_put_urls_at ["Expect:"] {urls = eligible, src = src})))
 
 fun publish_blob cache {hash, src} =
   let val sha256 = HolbuildHash.file_sha256 src

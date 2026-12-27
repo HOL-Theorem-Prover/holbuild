@@ -140,19 +140,26 @@ fun checked_state_exists path =
 local
   val publish_mutex = Mutex.mutex ()
 in
-fun install_checked_state (paths as {old, new}) =
+fun install_checked_state_using budget (paths as {old, new}) =
   let
+    val wait as {check, deadline} = getOpt (budget, HolbuildFileLock.unbounded_wait)
     fun install () =
-      HolbuildFileLock.with_exclusive_path_wait {path = new ^ ".lock"} (fn () =>
-        if checked_state_exists new then (Base.remove_file old; false) else (FS.rename paths; true))
+      HolbuildFileLock.with_exclusive_path_wait_using wait {path = new ^ ".lock"} (fn () =>
+        (check ();
+         if checked_state_exists new then (Base.remove_file old; false) else (FS.rename paths; true)))
+    fun lock () =
+      if Mutex.trylock publish_mutex then ()
+      else (check (); HolbuildFileLock.sleep_before deadline (Time.fromMilliseconds 20); lock ())
   in
-    Mutex.lock publish_mutex;
+    (case budget of NONE => Mutex.lock publish_mutex | SOME _ => lock ());
     (install () handle e => (Mutex.unlock publish_mutex; raise e))
     before Mutex.unlock publish_mutex
   end
 end
 
-val write_checked_state = write_store_blob_using checked_state_exists install_checked_state false
+fun write_checked_state_using budget =
+  write_store_blob_using checked_state_exists (install_checked_state_using budget) false
+val write_checked_state = write_checked_state_using NONE
 
 fun store_put store heap {sha, src, save} =
   write_store_blob store heap sha (if save then Base.link_or_copy_file src else Base.copy_binary src)
@@ -208,19 +215,26 @@ fun module_file_has_id (id, path) =
     | NONE => Storage.file_exists path
 
 (* The id and SHA-256 of a module file in one of the module stores, through its stamp. *)
-fun stored_module path =
+fun stored_module_using hash path =
   let val {dir, file} = Path.splitDirFile path
   in
     if Path.dir dir = Base.module_stores () andalso heap_module_name file then
       Option.map #2 (HolbuildModuleVerification.inspect_with_stamp
-        {store = dir, read_id = HolbuildModuleVerification.read_id, read_sha256 = HolbuildHash.file_sha256} file)
+        {store = dir, read_id = HolbuildModuleVerification.read_id, read_sha256 = hash} file)
     else NONE
   end
 
-fun module_sha256 path =
-  case stored_module path of
+val stored_module = stored_module_using HolbuildHash.file_sha256
+
+fun module_sha256_using hash path =
+  case stored_module_using hash path of
       SOME {sha256, ...} => sha256
-    | NONE => HolbuildHash.file_sha256 path
+    | NONE => hash path
+
+val module_sha256 = module_sha256_using HolbuildHash.file_sha256
+
+fun checked_digest check source =
+  HolbuildFileUtil.checked_regular_sha256 check {source = source, copy_to = NONE}
 
 fun module_id_hex id =
   String.concat (map (fn c => StringCvt.padLeft #"0" 2 (Int.fmt StringCvt.HEX (ord c))) (explode id))
@@ -304,23 +318,40 @@ fun session_state_check failure probe_inputs plumbing =
 fun native_checkpoint_load_rejected leaf message =
   String.isSubstring ("Couldn't load HOL base-state " ^ leaf ^ ":") message
 
-fun checkpoint_publisher store family base =
+fun checkpoint_publisher_using budget store family base =
   let
+    val {check, ...} = getOpt (budget, HolbuildFileLock.unbounded_wait)
+    val hash = case budget of NONE => HolbuildHash.file_sha256 | SOME _ => checked_digest check
+    fun copy source destination =
+      case budget of
+          NONE => Base.copy_binary source destination
+        | SOME _ => ignore (HolbuildFileUtil.checked_regular_sha256 check
+            {source = source, copy_to = SOME destination})
+    fun link_or_copy source destination =
+      Posix.FileSys.link {old = source, new = destination}
+      handle OS.SysErr _ => copy source destination
+    fun copy_new source destination =
+      case budget of
+          NONE => Base.link_or_copy_file source destination
+        | SOME _ => if HolbuildActionSandbox.active () then copy source destination
+                    else link_or_copy source destination
+    val write_checked_state = write_checked_state_using budget
     val saved = ref (Binarymap.mkDict String.compare)
     fun retain paths store path installed parent =
       let
+        val _ = check ()
         val directory = #family paths
         val real = FS.fullPath path
         val retained = Path.dir (Path.dir real) = store andalso HolbuildHash.valid_sha256 (Path.file real)
         fun install content write =
-          let val sha = HolbuildHash.file_sha256 content
+          let val sha = hash content
           in ignore (write_checked_state store family sha write); Path.concat (directory, sha) end
-        val immutable = copy_immutable_state real
+        val immutable = case budget of NONE => copy_immutable_state real | SOME _ => link_or_copy real
         fun link () =
           if retained then
             let val sha = Path.file real
             in ignore (write_checked_state store family sha immutable); Path.concat (directory, sha) end
-          else install path (Base.link_or_copy_file real)
+          else install path (copy_new real)
         fun keep_installed pin =
           let
             val scanned = Time.toNanoseconds (Time.now ())
@@ -328,23 +359,23 @@ fun checkpoint_publisher store family base =
             val settled = Option.mapPartial (Option.filter (not o HolbuildStatCache.racy_at scanned)) stamp
             val from_install = Storage.same_state (pin, real)
             val from_store = retained andalso not from_install
-            val sha = if from_store then Path.file real else HolbuildHash.file_sha256 real
+            val sha = if from_store then Path.file real else hash real
             val target = Path.concat (directory, sha)
             fun matches file ident = Storage.matches_toolchain_binding scanned file pin ident
             val inherited = from_store andalso getOpt (Option.map (matches real) settled, false)
             fun verify invalid file =
-              if isSome (Storage.state_ident file) andalso HolbuildHash.file_sha256 file = sha then ()
+              if isSome (Storage.state_ident file) andalso hash file = sha then ()
               else raise invalid ("invalid installed checkpoint copy: " ^ sha)
-            fun copy dst =
-              (if from_store then immutable dst else Base.copy_binary real dst;
+            fun copy_state dst =
+              (if from_store then immutable dst else copy real dst;
                if from_install andalso not (getOpt (Option.map (Storage.same_state_ident pin) stamp, false))
                then raise Base.Error "the installed HOL state changed while saving the checkpoint" else ();
                if from_install andalso isSome settled then ()
                else verify (if from_store then Storage.UnusableState else Base.Error) dst)
-            val _ = if write_checked_state store family sha copy then () else verify Base.Error target
+            val _ = if write_checked_state store family sha copy_state then () else verify Base.Error target
             fun bind ident =
               if not (matches target ident) andalso
-                 (from_install orelse inherited orelse HolbuildHash.file_sha256 pin = sha) andalso
+                 (from_install orelse inherited orelse hash pin = sha) andalso
                  Storage.same_state_ident pin ident
               then Storage.bind_toolchain_state target pin ident else ()
             val _ = Option.app bind settled
@@ -352,12 +383,13 @@ fun checkpoint_publisher store family base =
         fun reparent parent =
           let
             val tmp = store_temp (Path.concat (directory, "state"))
-            fun copy () =
-              (Base.copy_binary path tmp;
+            fun copy_and_install () =
+              (copy path tmp;
+               check ();
                PolyML.SaveState.renameParent {child = tmp, newParent = parent};
                install tmp (fn dst => FS.rename {old = tmp, new = dst}))
           in
-            (copy () before Base.remove_file tmp) handle e => (Base.remove_file tmp; raise e)
+            (copy_and_install () before Base.remove_file tmp) handle e => (Base.remove_file tmp; raise e)
           end
         val stored =
           case (installed, parent) of
@@ -388,6 +420,8 @@ fun checkpoint_publisher store family base =
                   in keep (if null installed then [] else tl installed) rest (stored :: acc) end
           in keep toolchain (rev chain) [] end
   in publish end
+
+val checkpoint_publisher = checkpoint_publisher_using NONE
 
 type module_reference = {id : string, digest : string, file : string}
 
@@ -582,13 +616,12 @@ fun probe_generation_reference fields =
         else raise Base.Error "invalid probe generation reference"
     | _ => raise Base.Error "missing point or gen in probe handle"
 
-fun publish_probe_generation generation before_install contents =
+fun publish_probe_generation wait generation before_install contents =
   if FS.access (generation, []) then false
   else
     let
       val path = generation ^ ".lock"
       val _ = Base.ensure_parent path
-      val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = path}
       fun publish () =
         if FS.access (generation, []) then false
         else
@@ -604,40 +637,46 @@ fun publish_probe_generation generation before_install contents =
             handle e => (Base.remove_file (probe_deps_path generation); raise e)
           end
     in
-      (publish () handle e => (HolbuildFileLock.release lock; raise e))
-      before HolbuildFileLock.release lock
+      HolbuildFileLock.with_exclusive_path_wait_using wait {path = path} publish
     end
 
-fun publish_probe_point store family publish_chain before_install {restored, deps_heap} sidecar metadata =
+fun publish_probe_point store family publish_chain {budget, before_install} {restored, deps_heap} sidecar metadata =
   let
+    val wait as {check, ...} = getOpt (budget, HolbuildFileLock.unbounded_wait)
     val base = Base.drop_suffix ".point" sidecar
     val generation = probe_generation_path store family (Path.file base)
     fun contents () =
       let
+        val _ = check ()
         val chain = saved_chain restored (base ^ ".save")
         val shas = map Path.file (publish_chain chain)
         val deps_heap = Option.map FS.fullPath (case deps_heap of
             SOME heap => SOME heap | NONE => deps_heap_from_chain chain)
         val role = Option.map #2
           (List.find (identifies_deps_heap deps_heap o #1) (ListPair.zipEq (chain, shas)))
+        val module_digest = case budget of NONE => module_sha256
+                          | SOME _ => module_sha256_using (checked_digest check)
         val modules =
           Redblackset.listItems
             (Redblackset.addList (Redblackset.empty String.compare,
                map (fn {id, digest, file} => String.concatWith " " ["module", id, digest, file])
-                   (referenced_modules module_sha256 chain)))
+                   (referenced_modules module_digest chain)))
       in (map (fn sha => "state " ^ sha) shas @ modules @ metadata, role) end
   in
     (* A generation, once recorded, names its states for good: a handle already
        printed for it must keep resolving to them.  Of two builds that record
        it at once, one holds its lock and stores the states, and the other
        finds it recorded. *)
-    ignore (publish_probe_generation generation before_install contents);
+    ignore (publish_probe_generation wait generation before_install contents);
     Base.remove_checkpoint (base ^ ".save");
     Base.remove_file sidecar
   end handle Storage.UnusableState msg => raise Base.Error msg
 
-fun publish_probe_reference store family publish_chain ancestry points_dir name {announce, before_install} =
-  let val sidecar = Path.concat (points_dir, name ^ ".point")
+fun publish_probe_reference_using budget store family publish_chain ancestry points_dir name {announce, before_install} =
+  let
+    val sidecar = Path.concat (points_dir, name ^ ".point")
+    val wait as {check, ...} = getOpt (budget, HolbuildFileLock.unbounded_wait)
+    val _ = check ()
   in
     case Base.read_probe_sidecar_if_present sidecar Base.probe_metadata_limit
            "probe point metadata exceeds 16 MiB" of
@@ -649,15 +688,18 @@ fun publish_probe_reference store family publish_chain ancestry points_dir name 
                 KV.lines (Base.drop_suffix "complete\n" text)
               else raise Base.Error ("incomplete probe point metadata: " ^ Path.file sidecar)
             val _ = ignore (parse_probe_metadata sidecar (List.filter (not o scan_binding) metadata))
-            val lock = HolbuildFileLock.acquire_shared_path_wait
+            val lock = HolbuildFileLock.acquire_shared_path_wait_using wait
               {path = probe_pending_path (probe_generation_path store family name)}
             fun release () = HolbuildFileLock.release lock
           in
-            ((announce (); publish_probe_point store family publish_chain before_install ancestry sidecar metadata)
+            ((announce (); publish_probe_point store family publish_chain
+                {budget = budget, before_install = before_install} ancestry sidecar metadata)
              handle e => (release (); raise e))
             before release ()
           end
   end
+
+val publish_probe_reference = publish_probe_reference_using NONE
 
 fun publish_probe_handle store family publish_chain ancestry points_dir line =
   let
@@ -725,7 +767,7 @@ fun carry_probe_generation store previous family publish_chain reference =
         val deps_heap = Option.map Path.file (restored_probe_deps_heap old (store_path store previous) states)
         val role = Option.map #2 (List.find (fn (sha, _) => SOME sha = deps_heap) (ListPair.zipEq (states, shas)))
       in (map (fn sha => "state " ^ sha) shas @ metadata, role) end
-    val published = publish_probe_generation generation (fn () => ()) contents
+    val published = publish_probe_generation HolbuildFileLock.unbounded_wait generation (fn () => ()) contents
     val {states, ...} = probe_generation store family reference
     val _ = if published then () else List.app (ignore o Storage.state_parent o store_path store family) states
   in states end
