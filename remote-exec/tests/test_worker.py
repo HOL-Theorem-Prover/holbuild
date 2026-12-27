@@ -1075,13 +1075,16 @@ def test_a_stalled_upload_is_stopped_at_the_post_result_bound_and_reported_faile
     assert server.published == [("t1", False, 0)]
 
 
-@pytest.mark.parametrize("status", [200, 409])
-def test_a_pending_result_first_read_after_exec_action_exited_still_reports_its_upload_end(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, status: int,
+@pytest.mark.parametrize("status,applied", [(200, True), (200, False), (200, None), (409, None)])
+@pytest.mark.parametrize("late_result", [False, True])
+def test_a_pending_result_reports_its_upload_end_and_prepares_only_after_application(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    status: int, applied: bool | None, late_result: bool,
 ) -> None:
     stage_release(tmp_path, server, "0.15.41")
     server.complete_status = status
-    source = PreparationSource("1" * 64, "A" * 16, SPEC)
+    server.complete_applied = applied
+    source = PreparationSource("1" * 64, "A" * 16, SPEC, "1" * 24)
     record = PENDING_RECORD + f"{LOG}\nproof-source={source.file} {'2' * 64}\nproof-attempt={source.attempt}\n"
     monkeypatch.setenv("HOLBUILD_FAKE_RECORD", record)
     monkeypatch.setenv("HOLBUILD_FAKE_PREPARE", json.dumps(asdict(source)))
@@ -1099,17 +1102,18 @@ def test_a_pending_result_first_read_after_exec_action_exited_still_reports_its_
         withheld |= read_result(path) == record
         return None
 
-    monkeypatch.setattr(runner, "read_result", after_exit)
+    if late_result:
+        monkeypatch.setattr(runner, "read_result", after_exit)
     preparation = Mock(spec=PreparationQueue)
     action = replace(claim(), lease_s=30)
     args = worker_args(tmp_path, server, "--max-heap", "4096")
     run_one(Coordinator(server.url, "w"), args, releases(tmp_path, server),
             Protection(None, None), action, Phases(), preparations=preparation)
-    assert withheld
+    assert withheld == late_result
     assert server.completed == ([record] if status == 200 else [])
     assert server.published == [("t1", True, 0)]
     assert [post for post in server.lease_posts if post != "heartbeat"] == ["complete", "published"]
-    if status == 200:
+    if applied is True:
         preparation.offer_build.assert_called_once_with(action, source, 4096)
     else:
         preparation.offer_build.assert_not_called()

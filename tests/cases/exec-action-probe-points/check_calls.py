@@ -516,7 +516,7 @@ def check_replay_module_eviction(
 def main(
     binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str,
     retained_spec: str, passing_spec: str, install_first_spec: str,
-    prepare_spec: str, prepare_lease: str, output_spec: str, output_lease: str,
+    prepare_spec: str, prepare_lease: str, output_spec: str, output_lease: str, config_spec: str, config_lease: str,
 ) -> None:
     cache = Path(os.environ["HOLBUILD_CACHE"])
     remote = root / "remote"
@@ -558,7 +558,9 @@ def main(
             Protection(None, None), claim, pins, Phases(), time.monotonic(),
         )
 
-    def check_before_build_result(name: str, theory: str, spec: str, lease: str, *, prepare: bool) -> None:
+    def check_before_build_result(
+        name: str, theory: str, spec: str, lease: str, *, prepare: bool, staged_inputs: bool = False,
+    ) -> None:
         result = root / f"{name}.result"
         receipt = parse_result(result.read_text())
         assert receipt.proof_source is not None and receipt.proof_attempt is not None
@@ -566,10 +568,12 @@ def main(
         saved = Point(spec, f"\tfile={file}\tdeps={deps}\tlease={lease}")
         kept_cache = root / f"worker-{name}"
         heaps = list((kept_cache / "checkpoint-store").glob("probe-deps-*/deps_loaded.save"))
-        assert bool(heaps) == prepare, heaps
+        assert bool(heaps) == (prepare or staged_inputs), heaps
         if prepare:
             offer = PreparationSource.from_result(str(result))
-            assert offer == PreparationSource(file, receipt.proof_attempt, spec), offer
+            index, = (kept_cache / "checkpoint-store" / "checked-index.lease").glob("checked-*/current")
+            generation, = (row.removeprefix("run=") for row in index.read_text().splitlines() if row.startswith("run="))
+            assert offer == PreparationSource(file, receipt.proof_attempt, spec, generation), offer
             with TemporaryDirectory(dir=root) as directory:
                 work = Path(directory)
                 (work / "request").write_text(offer.file)
@@ -603,6 +607,7 @@ def main(
 
     check_before_build_result("prepare", "Prepare", prepare_spec, prepare_lease, prepare=True)
     check_before_build_result("with-output", "WithOutput", output_spec, output_lease, prepare=False)
+    check_before_build_result("config", "Config", config_spec, config_lease, prepare=False, staged_inputs=True)
 
     generation = point.generation(cache)
     assert generation.parent != unrelated.generation(cache).parent
@@ -933,7 +938,8 @@ def main(
 
 if __name__ == "__main__":
     (binary, url, root, spec, handle, other_spec, other_handle, replay_spec, changed_spec,
-     retained_spec, passing_spec, install_first_spec, prepare_spec, prepare_lease, output_spec, output_lease) = sys.argv[1:]
+     retained_spec, passing_spec, install_first_spec, prepare_spec, prepare_lease, output_spec, output_lease,
+     config_spec, config_lease) = sys.argv[1:]
     main(binary, url, Path(root), Point(spec, handle), Point(other_spec, other_handle),
          replay_spec, changed_spec, retained_spec, passing_spec, install_first_spec,
-         prepare_spec, prepare_lease, output_spec, output_lease)
+         prepare_spec, prepare_lease, output_spec, output_lease, config_spec, config_lease)

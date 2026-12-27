@@ -68,32 +68,38 @@ def test_only_one_idle_ordinary_loop_prepares_and_a_new_edit_can_stop_it(
     assert h.lease_free()
 
 
-def test_completed_build_supersedes_queued_edit_and_prepares_without_receipts(
+@pytest.mark.parametrize("build_is_newer", [False, True])
+def test_build_offer_from_a_check_worker_matches_the_checked_index_order(
     preparation_host: PreparationHost,
+    build_is_newer: bool,
 ) -> None:
     h = preparation_host
-    loop = h.queue("preparing")
+    producer = h.queue("check", checks_only=True)
+    consumer = h.queue("ordinary")
     edit = h.edit()
-    h.enqueue(loop, edit)
+    h.enqueue(producer, edit)
     trace = edit.trace
-    assert trace is not None and trace.file is not None
-    now = trace.leased_us + 1
+    assert trace is not None and trace.file is not None and trace.created_us is not None
+    # The build was ready first. Its checked-index stamp can still be newer than the edit's.
+    driver_started = trace.created_us * 1000 + (1 if build_is_newer else -1)
     build = Claim(
         attempt_token=str(uuid4()),
         spec_sha256=h.spec,
         input_key="6" * 64,
         theory=trace.file,
         lease_s=60,
-        trace=replace(trace, file=None, created_us=None, ready_us=now, leased_us=now),
+        trace=replace(trace, file=None, created_us=None, ready_us=trace.created_us - 1),
     )
-    loop.offer_build(build, PreparationSource(SOURCE, "accepted", h.spec), 3072)
-    assert h.terminal(edit)["reason"] == "newer_request"
-    assert not list(loop.pending.iterdir())
-    loop.start(h.releases)
+    producer.offer_build(build, PreparationSource(SOURCE, "accepted", h.spec, f"{driver_started:024d}"), 3072)
+    assert (not list(consumer.pending.iterdir())) == build_is_newer
+    producer.start(h.releases)
+    assert not h.started.exists()
+    consumer.start(h.releases)
     wait_for_file(h.started)
-    loop.stop_for_claim(None)
-    loop.close()
+    consumer.stop_for_claim(None)
+    consumer.close()
     assert h.lease_free()
+    assert h.terminal(edit)["reason"] == ("newer_request" if build_is_newer else "foreground")
     assert {invocation for invocation, _ in h.sink.preparations} == {str(edit.call_id)}
 
 
@@ -114,7 +120,7 @@ def test_edit_preparation_goes_before_build_preparation(
         lease_s=60,
         trace=replace(edit.trace, file=None, created_us=None),
     )
-    first.offer_build(build, PreparationSource(SOURCE, "accepted", h.spec), 3072)
+    first.offer_build(build, PreparationSource(SOURCE, "accepted", h.spec, "1" * 24), 3072)
     if build_started:
         first.start(h.releases)
         wait_for_file(h.started)
@@ -163,7 +169,7 @@ def test_unclaimed_build_offer_expires_on_its_own(
         lease_s=60,
         trace=replace(trace, file=None, created_us=None),
     )
-    loop.offer_build(build, PreparationSource(SOURCE, "accepted", h.spec), 3072)
+    loop.offer_build(build, PreparationSource(SOURCE, "accepted", h.spec, "1" * 24), 3072)
     assert scanned.wait(5)
     advance.set()
     assert removed.wait(5)

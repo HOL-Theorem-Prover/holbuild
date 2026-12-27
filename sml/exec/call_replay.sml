@@ -44,7 +44,7 @@ type launch = {directory : string, state : string, chain : string list,
                  environment : string list, script : string, setup : string,
                  publish : unit -> string list}
 
-fun with_dependencies check tc ({checkpoints, store, action, ...} : Replay.staged) heap_key run =
+fun with_dependencies check tc spec ({checkpoints, store, action, ...} : Replay.staged) heap_key run =
   let
     val path = Storage.deps_loaded_path (Actions.action_checkpoint_base checkpoints action) (#deps_key action)
     val location = Local.host_heap_location store (Shared.checked_preload_family heap_key)
@@ -52,7 +52,9 @@ fun with_dependencies check tc ({checkpoints, store, action, ...} : Replay.stage
     val module_store = Base.module_store tc
   in
     HolbuildCache.with_module_store_pin module_store check (fn () =>
-      run {heap = Option.map (fn _ => path) (Local.restore_local_heap ignore location base checkpoints action),
+      run {heap = if Inputs.can_share_checked_preload spec
+                  then Option.map (fn _ => path) (Local.restore_local_heap ignore location base checkpoints action)
+                  else NONE,
            modules = [module_store]})
   end
 
@@ -189,7 +191,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
     val root = Path.concat (dir, "action")
     val scratch = Path.concat (dir, "scratch")
     val tools = Path.concat (dir, "tools")
-    val {ready, install, ...} =
+    val {ready, install, spec} =
       stage_source check remote tc {spec = text, file = file, deps = SOME deps, parents = parents}
         dir root (HolbuildActionResident.empty ())
         {scratch_path = fn sha => Path.concat (scratch, sha), scratch_ready = ignore,
@@ -209,7 +211,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
                 {cache = cache, checkout = checkout, heap_key = heap_key, module_store = NONE, parents_match = Option.getOpt (Option.map #parents_match validation, fn _ => true),
                  accepted = fn (record : Checked.record) =>
                    if #source_hash record = file then SOME (#deps_output_key cone) else NONE,
-                 with_dependencies = with_dependencies check tc staged heap_key})
+                 with_dependencies = with_dependencies check tc spec staged heap_key})
                 (Shared.replay_heap_key tc cache action)
           in if allow_kept then Option.mapPartial from_cone cutoff else NONE end
         fun run {chain, script, setup, points, restored, deps_heap, modules} =
@@ -307,7 +309,7 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
                {probe_inputs = attempt, plumbing = [], probe_attempt = attempt, lease = ""}
                {cache = cache, checkout = checkout, heap_key = heap_key, module_store = NONE, accepted = accepted,
                 parents_match = Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec),
-                with_dependencies = with_dependencies (fn () => ()) tc staged heap_key}
+                with_dependencies = with_dependencies (fn () => ()) tc spec staged heap_key}
                {from_start = true, oom_score = SOME Cache.theory_child_oom_score, lease = lease, retain = retain} of
             Replay.Finished => "finished"
           | Replay.Unused => "unused"

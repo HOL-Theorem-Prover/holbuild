@@ -630,7 +630,11 @@ class Coordinator:
         except COORDINATOR_ERRORS as error:
             return f"complete failed: {error}"
         if reply.status == 200:
-            return True
+            match reply.body:
+                case {"applied": True}:
+                    return True
+                case _:
+                    return False
         if reply.status == 409:
             print(f"result dropped as stale: {reply.body}", file=sys.stderr)
             return False
@@ -647,6 +651,7 @@ class Coordinator:
         *,
         start_sample: StartSample | None = None,
     ) -> bool:
+        """Report a completion and return whether the coordinator applied the result."""
         # Retry outages only while the lease and drain deadlines permit it.
         deadline = time.monotonic() + retry_s
         delays = itertools.chain(COMPLETE_RETRY_DELAYS, itertools.repeat(COMPLETE_RETRY_DELAYS[-1]))

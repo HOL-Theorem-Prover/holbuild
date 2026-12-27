@@ -427,13 +427,62 @@ HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 HOLBUILD_PROBE_LEASE=$lease_output \
 expect_exec_action with-output 0 "status=built"
 [[ ! -e $tmpdir/with-output.result.prepare ]]
 
+# A marked check and its follow-up call must use their own staged inputs.
+cat > "$project/src/ConfigLib.sig" <<'SML'
+signature ConfigLib = sig val staged : bool end
+SML
+cat > "$project/src/ConfigLib.sml" <<'SML'
+structure ConfigLib :> ConfigLib =
+struct
+  val staged = OS.FileSys.access ("config.txt", [])
+end
+SML
+cat > "$project/src/ConfigScript.sml" <<'SML'
+Theory Config
+Ancestors bool
+Libs ConfigLib
+
+val _ = print ("config staged: " ^ Bool.toString ConfigLib.staged ^ "\n");
+val _ = if ConfigLib.staged = OS.FileSys.access ("config.txt", []) then ()
+        else raise Fail "dependency heap saw different staged inputs";
+
+Theorem target:
+  T
+Proof
+  simp[]
+QED
+SML
+exec_action_client action-spec --upload --probes-may-follow --checkpoint-seconds 3600 \
+  ConfigTheory > "$tmpdir/no-config.batch"
+config_cache=$tmpdir/worker-config
+config_cwd=$tmpdir/cwd-config
+link_hol_toolchain_cache "$config_cache"
+mkdir -p "$config_cwd"
+HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 run_exec_action_worker no-config "$config_cache" \
+  "$(action_field "$tmpdir/no-config.batch" marked:ConfigTheory 4)" "$config_cwd" --checkout kept
+expect_exec_action no-config 0 "status=built"
+require_grep '^config staged: false$' <(log_of no-config)
+compgen -G "$config_cache/checkpoint-store/probe-deps-*/deps_loaded.save" > /dev/null
+
+printf '%s\n' '[actions.ConfigTheory]' 'extra_inputs = ["src/config.txt"]' >> "$project/holproject.toml"
+touch "$project/src/config.txt"
+exec_action_client action-spec --upload --check-only --probes-may-follow --checkpoint-seconds 3600 \
+  ConfigTheory > "$tmpdir/config.batch"
+spec_config=$(action_field "$tmpdir/config.batch" marked:ConfigTheory 4)
+lease_config=61fae0b5-7beb-4730-a417-65d837036cac
+HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 HOLBUILD_PROBE_LEASE=$lease_config \
+  run_exec_action_worker config "$config_cache" "$spec_config" "$config_cwd" --checkout kept
+expect_exec_action config 0 "status=built"
+require_grep '^config staged: true$' <(log_of config)
+
 use_call_cache=$tmpdir/call-worker
 link_hol_toolchain_cache "$use_call_cache"
 time PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
   timeout 300 python3 "$SCRIPT_DIR/check_calls.py" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$remote_url" "$tmpdir" \
     "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" "$spec_retained" "$spec_passing" \
-    "$spec_install_first" "$spec_prepare" "$lease_prepare" "$spec_output" "$lease_output"
-discard_workers replay passing retained changed replaced-parent prepare with-output
+    "$spec_install_first" "$spec_prepare" "$lease_prepare" "$spec_output" "$lease_output" "$spec_config" "$lease_config"
+discard_workers replay passing retained changed replaced-parent prepare with-output config
+
 cleanup_temp_dir "$use_call_cache" 0
 cleanup_temp_dir "$tmpdir/local-replay" 0
 

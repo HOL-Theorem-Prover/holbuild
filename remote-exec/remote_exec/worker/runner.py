@@ -1293,16 +1293,16 @@ def run_one(
         report_busy_drain=lambda: coordinator.report([args.tier, *args.also_claim], args.name, idle=False),
     ).held(phases) as lease:
         completed = False
-        accepted = False
+        applied = False
 
         def report(record: str) -> None:
             # Keep the heartbeat alive through completion retries.
-            nonlocal completed, accepted
+            nonlocal completed, applied
             completed = True
             lease.completing.set()
             try:
                 with phases.timed("complete"):
-                    accepted = coordinator.complete(
+                    applied = coordinator.complete(
                         token,
                         with_claim_fields(
                             record, lease.spec_head, effective_max_heap(args, claim.max_heap_mb), lease.memory,
@@ -1327,7 +1327,7 @@ def run_one(
         if record is not None and not completed:
             record = given_back(record)
             report(record)
-        if accepted and preparations is not None and execution.preparation is not None:
+        if applied and preparations is not None and execution.preparation is not None:
             preparations.offer_build(
                 claim, execution.preparation, effective_max_heap(args, claim.max_heap_mb),
             )

@@ -20,11 +20,6 @@ structure Stats = HolbuildCacheRequestStats
   structure KV = HolbuildKVCodec
   structure Json = HolbuildStatus
 
-  (* The shared heap key omits these files, which a dependency load can capture. *)
-  fun can_prepare_build (spec : Inputs.action_spec) =
-    null (#inputs spec) andalso null (#scratch_inputs spec) andalso
-    not (isSome (#tool_cache spec)) andalso null (#extra_outputs spec)
-
   fun deps_heap_phases {captured, captured_missing : unit -> int option, restored_missing,
                        discarded, preloaded, deps_loaded}
                        ({heap, entry, ...} : Shared.shared_restore) =
@@ -1534,7 +1529,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                     in
                       Option.app (fn deps =>
                         if !cancelled orelse not (Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec) parents) then ()
-                        else if (#check_only spec orelse can_prepare_build spec) andalso Checkpoints.file_exists stored then
+                        else if Inputs.can_share_checked_preload spec andalso Checkpoints.file_exists stored then
                           Checkpoints.with_store_family_lease store heap
                             (fn () => publish deps (if Checkpoints.file_exists stored then SOME heap else NONE))
                         else publish deps NONE) (#deps checkpoints)
@@ -1865,13 +1860,15 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
             val marked = ProofSetup.probe_points_enabled policy
             val marked_check_only = ProofSetup.checks_only policy andalso marked
             val retains_checked = marked andalso isSome cutoff andalso not (isSome ahead)
-            val prepare_build = not (isSome edit) andalso can_prepare_build spec
+            val share_preload = Inputs.can_share_checked_preload spec
+            val prepare_build = not (isSome edit) andalso share_preload
             fun checked_heap_key () =
               case shared of SOME ctx => #heap_key ctx | NONE => Shared.shared_heap_key tc root action
             val base_context = Cache.toolchain_base_context tc
             val deps_loaded = Checkpoints.deps_loaded_path (Actions.action_checkpoint_base checkpoint_root action) (#deps_key action)
             val local_heap =
-              if retains_checked andalso (marked_check_only orelse prepare_build) andalso ProofSetup.saves_progress policy then
+              if retains_checked andalso share_preload andalso (marked_check_only orelse prepare_build) andalso
+                 ProofSetup.saves_progress policy then
                 SOME (LocalBuild.host_heap_location (Checkpoints.share_store cache)
                         (Shared.checked_preload_family (checked_heap_key ())))
               else NONE
@@ -2161,7 +2158,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                   if not (prepare_build andalso ProofSetup.context_checkpoints_enabled policy andalso
                           Actions.checkpoint_source_reusable policy action) then ()
                   else Option.app (fn result =>
-                    Shared.Checked.offer_preparation slot {attempt = attempt_id, spec = spec_sha256} (fn offer =>
+                    Shared.Checked.offer_preparation slot
+                      {attempt = attempt_id, spec = spec_sha256, generation = checked_generation} (fn offer =>
                       case HolbuildCache.publish_blob cache
                              {hash = spec_sha256, src = OS.Path.concat (root, ".holbuild/action-spec")} of
                           HolbuildCacheBackend.Published => HolbuildFileUtil.write_text_atomic (result ^ ".prepare") offer

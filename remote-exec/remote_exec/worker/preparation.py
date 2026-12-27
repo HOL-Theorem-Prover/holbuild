@@ -4,6 +4,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -56,26 +57,39 @@ class PreparationSource:
     file: str
     attempt: str
     spec: str
+    generation: str | None = None
 
     @classmethod
     def parse(cls, frame: bytes) -> "PreparationSource":
         match cast(JsonValue, json.loads(frame)):
-            case {"file": str(file), "attempt": str(attempt), "spec": str(spec)} if SHA256.fullmatch(
+            case {"file": str(file), "attempt": str(attempt), "spec": str(spec), **extra} if SHA256.fullmatch(
                 file
             ) and SHA256.fullmatch(spec):
-                return cls(file, attempt, spec)
+                match extra:
+                    case {"generation": str(generation)} if re.fullmatch(r"[0-9]{24}", generation):
+                        return cls(file, attempt, spec, generation)
+                    case {"generation": _}:
+                        raise FormatError("invalid build preparation generation")
+                    case _:
+                        return cls(file, attempt, spec)
             case _:
                 raise FormatError("invalid preparation source")
 
     @classmethod
     def from_result(cls, result: str) -> "PreparationSource | None":
         try:
-            return cls.parse(Path(f"{result}.prepare").read_bytes())
+            source = cls.parse(Path(f"{result}.prepare").read_bytes())
+            return source if source.generation is not None else None
         except FileNotFoundError:
             return None
         except (OSError, ValueError) as error:
             print(f"could not read the build's preparation offer: {error}", file=sys.stderr)
         return None
+
+
+def _edit_generation(created_us: int, leased_us: int) -> str:
+    # Match the checked index's two fixed-width nanosecond stamps.
+    return f"{created_us * 1000:024d}.{leased_us * 1000:024d}"
 
 
 @dataclass(frozen=True)
@@ -90,8 +104,7 @@ class _Job:
     heap: int
     worker: str
     deadline_us: int | None
-    created_us: int
-    leased_us: int
+    generation: str
 
     @classmethod
     def read(cls, path: Path) -> "_Job":
@@ -107,10 +120,16 @@ class _Job:
                 "heap": int(heap),
                 "worker": str(worker),
                 "deadline_us": deadline,
-                "created_us": int(created),
-                "leased_us": int(leased),
+                **order,
             } if (checkout is None or isinstance(checkout, str)) and (deadline is None or isinstance(deadline, int)):
-                return cls(key, call, token, file, attempt, spec, checkout, heap, worker, deadline, created, leased)
+                match order:
+                    case {"generation": str(generation)}:
+                        pass
+                    case {"created_us": int(created), "leased_us": int(leased)}:
+                        generation = _edit_generation(created, leased)
+                    case _:
+                        raise FormatError("invalid queued preparation order")
+                return cls(key, call, token, file, attempt, spec, checkout, heap, worker, deadline, generation)
             case _:
                 raise FormatError("invalid queued preparation")
 
@@ -253,9 +272,11 @@ class PreparationQueue:
         return None if claim.previous_source is None or file is None else sha256(file.encode()).hexdigest()
 
     @staticmethod
-    def _order(claim: CallClaim) -> tuple[int, int] | None:
+    def _order(claim: CallClaim) -> str | None:
         trace = claim.trace
-        return None if trace is None or trace.created_us is None else (trace.created_us, trace.leased_us)
+        if trace is None or trace.created_us is None:
+            return None
+        return _edit_generation(trace.created_us, trace.leased_us)
 
     def begin(self, claim: CallClaim) -> None:
         if (key := self._key(claim)) is None or (order := self._order(claim)) is None:
@@ -265,12 +286,20 @@ class PreparationQueue:
             self._advance(key, order, str(claim.attempt_token))
         self._reports.wake()
 
-    def _advance(self, key: str, order: tuple[int, int], token: str) -> bool:
+    def _advance(self, key: str, generation: str, token: str) -> bool:
         latest = self.latest / key
-        if latest.exists() and tuple(map(int, latest.read_text().split()[:-1])) > order:
-            return False
+        if latest.exists():
+            match latest.read_text().split():
+                case [prior, _]:
+                    pass
+                case [created, leased, _]:
+                    prior = _edit_generation(int(created), int(leased))
+                case _:
+                    raise FormatError("invalid latest preparation order")
+            if prior > generation:
+                return False
         try:
-            write_spool(latest, f"{order[0]} {order[1]} {token}\n")
+            write_spool(latest, f"{generation} {token}\n")
         except OSError:
             latest.unlink(missing_ok=True)
             raise
@@ -294,12 +323,10 @@ class PreparationQueue:
             print(f"could not offer preparation for {claim.theory}: {error}", file=sys.stderr)
 
     def _enqueue_build(self, claim: Claim, source: PreparationSource, heap: int) -> None:
-        trace = claim.trace
-        if self._cooperate is None or trace is None or self.coordinator.drain.stop.is_set():
+        generation = source.generation
+        if generation is None or self.coordinator.drain.stop.is_set():
             return
         key = sha256(theory_key(claim.theory, claim.checkout).encode()).hexdigest()
-        requested = trace.created_us or trace.ready_us or trace.leased_us
-        order = (requested, trace.leased_us)
         job = _Job(
             key,
             None,
@@ -311,11 +338,11 @@ class PreparationQueue:
             heap,
             self._worker,
             now_us() + _BUILD_PREPARATION_TTL_US,
-            *order,
+            generation,
         )
         self._make_directories()
         with lock_file(self._index_lock):
-            if self._advance(key, order, job.token):
+            if self._advance(key, job.generation, job.token):
                 self._write_job(job)
         self._reports.wake()
 
@@ -337,7 +364,7 @@ class PreparationQueue:
             heap,
             self._worker,
             claim.edit_deadline_us(now_us()),
-            *order,
+            order,
         )
         with lock_file(self._index_lock):
             reason = None
@@ -421,7 +448,7 @@ class PreparationQueue:
             reason = "foreground"
             if call is not None and self._key(call) == active.job.key:
                 order = self._order(call)
-                if order is not None and order > (active.job.created_us, active.job.leased_us):
+                if order is not None and order > active.job.generation:
                     reason = "newer_request"
             active.stop(reason)
 
