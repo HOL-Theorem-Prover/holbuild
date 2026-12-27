@@ -285,7 +285,8 @@ exec_action_client action-spec --upload --probes-may-follow --checkpoint-seconds
   OverlapTheory > "$tmpdir/overlap.batch"
 spec_overlap=$(action_field "$tmpdir/overlap.batch" marked:OverlapTheory 4)
 overlap_checkout=$(printf overlap | sha256sum | cut -d' ' -f1)
-HOLBUILD_PROBE_LEASE=87135b47-294b-48b0-9ccd-4fd840ed499e worker overlap "$spec_overlap" --checkout "$overlap_checkout"
+HOLBUILD_PROBE_LEASE=87135b47-294b-48b0-9ccd-4fd840ed499e \
+  worker overlap "$spec_overlap" --checkout "$overlap_checkout" --cone-records
 expect_exec_action overlap 0 "status=built"
 block_of overlap > "$tmpdir/overlap.handles"
 
