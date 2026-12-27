@@ -167,6 +167,33 @@ def call(point: dict) -> None:
     assert frames[-1][0] == b"status" and frames[-1][1].startswith(b"completed"), frames
 
 
+def batch_status(batch_id: str) -> dict:
+    return json.loads(
+        subprocess.check_output(
+            [
+                "curl",
+                "-q",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--config",
+                os.environ["HOLBUILD_REMOTE_EXEC_CURL_CONFIG"],
+                f"{fleet}/v1/batches/{batch_id}",
+            ],
+            text=True,
+            timeout=5,
+        )
+    )
+
+
+def check_point_toolchains(events: list[dict]) -> None:
+    points = [row for row in events if row["event"] == "point_ready"]
+    [batch_id] = {row["batch_id"] for row in points}
+    finished = {row["input_key"]: row["toolchain_exact"] for row in batch_status(batch_id)["actions"]}
+    for point in points:
+        assert point["toolchain_exact"] == finished[point["input_key"]], (point, finished)
+
+
 def scan(remote: bool) -> list[dict]:
     env = dict(os.environ)
     options = ["--probes-may-follow", "--scan-failures", "40"]
@@ -197,21 +224,8 @@ def scan(remote: bool) -> list[dict]:
                     call(event)
                     call_finished = time.time_ns() // 1000
                     assert process.poll() is None, events
-                    status = subprocess.check_output(
-                        [
-                            "curl",
-                            "-q",
-                            "--fail",
-                            "--silent",
-                            "--show-error",
-                            "--config",
-                            os.environ["HOLBUILD_REMOTE_EXEC_CURL_CONFIG"],
-                            f"{fleet}/v1/batches/{event['batch_id']}",
-                        ],
-                        text=True,
-                        timeout=5,
-                    )
-                    assert json.loads(status)["state"] == "running", status
+                    status = batch_status(event["batch_id"])
+                    assert status["state"] == "running", status
                     print("call at second failure returned while the build was running", flush=True)
             assert process.wait(timeout=10) == 1, events
         finally:
@@ -221,6 +235,7 @@ def scan(remote: bool) -> list[dict]:
     if remote:
         [third] = [row for row in events if row["event"] == "proof_failure" and row["theorem"] == "third"]
         assert call_finished is not None and call_finished < third["timestamp_us"], events
+        check_point_toolchains(events)
     assert not list(project.glob("**/ATheory.dat"))
     return events
 
@@ -321,25 +336,6 @@ def gated_build(record: Path, change: list[str]) -> tuple[str, str]:
         finally:
             if process.poll() is None:
                 process.kill()
-
-
-def batch_status(batch_id: str) -> dict:
-    return json.loads(
-        subprocess.check_output(
-            [
-                "curl",
-                "-q",
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--config",
-                os.environ["HOLBUILD_REMOTE_EXEC_CURL_CONFIG"],
-                f"{fleet}/v1/batches/{batch_id}",
-            ],
-            text=True,
-            timeout=5,
-        )
-    )
 
 
 record = root / "race-command.json"

@@ -213,6 +213,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
     val marked_checkout = ref (NONE : {package : string, relative_path : string} option)
     val marked_spec = ref ""
     val marked_toolchain = ref NONE
+    fun marked_toolchain_key () = Option.map Base.exact_toolchain_key (!marked_toolchain)
+    (* A caller compiles a live point's modules before the result is written. *)
+    fun point_fields fields = Json.json_optional_string_field "toolchain_exact" (marked_toolchain_key ()) @ fields
     val fallback = ref NONE
     (* The records of the dependencies a light hydrate didn't install,
        until they are. *)
@@ -738,7 +741,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
            ("finished", Time.toMilliseconds finished)] @
           (if !theory_action then [("rebuilt", if status = "built" then 1 else 0)] else [])
         val proof = if status = "cached" orelse isSome log then !Base.proof_source else NONE
-        val toolchain_exact = if isSome proof then Option.map Base.exact_toolchain_key (!marked_toolchain) else NONE
+        val toolchain_exact = if isSome proof then marked_toolchain_key () else NONE
         val text =
           Diagnostics.result_text (spec_sha256, !input_key)
             {status = status, failure = failure, memory_cause = !Diagnostics.memory_cause, wall_ms = wall_ms, phases = phases,
@@ -1016,8 +1019,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                              "\"outputs\":" ^ valOf (!outputs),
                              Json.json_string_field "proof_attempt" attempt_id,
                              Json.json_string_field "proof_deps" (#2 (valOf (!Base.proof_source)))] @
-                            Json.json_optional_string_field "toolchain_exact"
-                              (Option.map Base.exact_toolchain_key (!marked_toolchain)) @
+                            Json.json_optional_string_field "toolchain_exact" (marked_toolchain_key ()) @
                             Json.json_optional_string_field "heap_key" (!result_heap_key) @
                             Json.json_optional_string_field "log" (Option.map #1 (!published_log))
             in
@@ -2343,7 +2345,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                                Base.warn ("could not ready the edited spec: " ^ General.exnMessage e);
                                false)
                 val fields = if stored then Json.json_bool_field "local_spec" true :: fields else fields
-              in emit "edit-point-ready" (Json.json_fields fields) end
+              in emit "edit-point-ready" (Json.json_fields (point_fields fields)) end
             val scan_observer =
               if not (isSome edit) andalso isSome (ProofSetup.scan_failures policy) then
                 let
@@ -2353,7 +2355,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                     replay_until = NONE, scan_report = SOME (emit "edit-failure"), proof_failure = NONE,
                     scan_log = SOME {row_limit = SOME (Base.fleet_scan_row_limit (#probe_points spec)),
                                      ready = fn bounds => scan_log_bounds := bounds},
-                    point_ready = SOME (fn fields => emit "edit-point-ready" (Json.json_bool_field "local_spec" true :: fields))}
+                    point_ready = SOME (fn fields =>
+                      emit "edit-point-ready" (point_fields (Json.json_bool_field "local_spec" true :: fields)))}
                 end
               else NONE
             fun execute retrying resume =
