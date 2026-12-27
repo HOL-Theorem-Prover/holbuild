@@ -17,9 +17,11 @@ from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from remote_exec.call_work import CallClaim, FinishOutcome, FrameKind, PreparationUpdate
+from remote_exec.formats import parse_result
 from remote_exec.worker.call_pins import CallPins
 from remote_exec.worker.calls import run_call
 from remote_exec.worker.client import Coordinator
+from remote_exec.worker.preparation import PreparationSource
 from remote_exec.worker.protection import Protection
 from remote_exec.worker.releases import Releases
 from remote_exec.worker.telemetry import Phases
@@ -514,6 +516,7 @@ def check_replay_module_eviction(
 def main(
     binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str,
     retained_spec: str, passing_spec: str, install_first_spec: str,
+    prepare_spec: str, prepare_lease: str, output_spec: str, output_lease: str,
 ) -> None:
     cache = Path(os.environ["HOLBUILD_CACHE"])
     remote = root / "remote"
@@ -554,6 +557,52 @@ def main(
             worker, worker_args, releases,
             Protection(None, None), claim, pins, Phases(), time.monotonic(),
         )
+
+    def check_before_build_result(name: str, theory: str, spec: str, lease: str, *, prepare: bool) -> None:
+        result = root / f"{name}.result"
+        receipt = parse_result(result.read_text())
+        assert receipt.proof_source is not None and receipt.proof_attempt is not None
+        file, deps = receipt.proof_source.file, receipt.proof_source.deps
+        saved = Point(spec, f"\tfile={file}\tdeps={deps}\tlease={lease}")
+        kept_cache = root / f"worker-{name}"
+        heaps = list((kept_cache / "checkpoint-store").glob("probe-deps-*/deps_loaded.save"))
+        assert bool(heaps) == prepare, heaps
+        if prepare:
+            offer = PreparationSource.from_result(str(result))
+            assert offer == PreparationSource(file, receipt.proof_attempt, spec), offer
+            with TemporaryDirectory(dir=root) as directory:
+                work = Path(directory)
+                (work / "request").write_text(offer.file)
+                (work / "checkout").write_text("kept")
+                shutil.copyfile(kept_cache / "blobs" / spec, work / "spec")
+                cooperate = work / "memory"
+                cooperate.mkdir()
+                subprocess.run(
+                    [binary, "--remote-cache", url, "--cooperate-dir", str(cooperate), "--machine-max-mem", "128",
+                     "--child-charge", "64", "exec-call", spec, offer.attempt, "--prepare-edit", "64"],
+                    cwd=work, env={**os.environ, "HOLBUILD_CACHE": str(kept_cache)}, check=True, timeout=40,
+                )
+                evidence = (work / "preparation-results").read_text().splitlines()
+                assert evidence[-1] == "finished" and any(row.startswith("retained ") for row in evidence), evidence
+        source = (root / "project" / "src" / f"{theory}Script.sml").read_bytes()
+        boundary = source.index(b"Theorem target:")
+        statement = put_blob(remote / "cas", b"T")
+        selector = (
+            f"checked-file={file}\nchecked-deps={deps}\naction={receipt.input_key}\n"
+            f"attempt={receipt.proof_attempt}\nlocation=before {boundary}\nstatement={statement}\n"
+        )
+        timing_log = root / f"{name}-before.timing"
+        with (patch.dict(os.environ, HOLBUILD_CACHE=str(kept_cache), HOLBUILD_TIMING_LOG=str(timing_log)),
+              closing(CallPins(kept_cache, worker)) as pins):
+            for _ in range(2):
+                timing_log.unlink(missing_ok=True)
+                call(pins, saved, "find", selector=selector, entry="FleetTest.describe", checkout="kept")
+                assert worker.outcome == "done" and worker.candidate() == b"1:T", worker.frames
+                if prepare:
+                    assert "name=call-replay-context\tstatus=ok" in timing_log.read_text()
+
+    check_before_build_result("prepare", "Prepare", prepare_spec, prepare_lease, prepare=True)
+    check_before_build_result("with-output", "WithOutput", output_spec, output_lease, prepare=False)
 
     generation = point.generation(cache)
     assert generation.parent != unrelated.generation(cache).parent
@@ -884,6 +933,7 @@ def main(
 
 if __name__ == "__main__":
     (binary, url, root, spec, handle, other_spec, other_handle, replay_spec, changed_spec,
-     retained_spec, passing_spec, install_first_spec) = sys.argv[1:]
+     retained_spec, passing_spec, install_first_spec, prepare_spec, prepare_lease, output_spec, output_lease) = sys.argv[1:]
     main(binary, url, Path(root), Point(spec, handle), Point(other_spec, other_handle),
-         replay_spec, changed_spec, retained_spec, passing_spec, install_first_spec)
+         replay_spec, changed_spec, retained_spec, passing_spec, install_first_spec,
+         prepare_spec, prepare_lease, output_spec, output_lease)

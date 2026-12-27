@@ -368,13 +368,72 @@ expect_exec_action compile-call 0 "status=built"
 exec_action_client run-action --fetch-only --outputs-dir "$tmpdir/compiled" "${producer[@]}" > "$tmpdir/compile-call.fetch"
 require_grep "^HOL:boolTheory $module_key cached$" "$tmpdir/compile-call.fetch"
 cp "$tmpdir/compiled/HOL/boolTheory/FleetTest.pmo" "$tmpdir/FleetTest.pmo"
+
+cat > "$project/src/PrepareScript.sml" <<'SML'
+Theory Prepare
+Ancestors bool
+
+Theorem slow:
+  T
+Proof
+  (fn goal => (OS.Process.sleep (Time.fromMilliseconds 300); ALL_TAC goal)) >> simp[]
+QED
+
+Theorem target:
+  T
+Proof
+  simp[]
+QED
+SML
+cat > "$project/src/WithOutputLib.sig" <<'SML'
+signature WithOutputLib = sig val source : string end
+SML
+cat > "$project/src/WithOutputLib.sml" <<'SML'
+structure WithOutputLib :> WithOutputLib =
+struct
+  val source = OS.Path.concat (Posix.FileSys.getcwd (), "WithOutputScript.sml")
+end
+SML
+cat > "$project/src/WithOutputScript.sml" <<'SML'
+Theory WithOutput
+Ancestors bool
+Libs WithOutputLib
+
+fun holbuild_extra_outputs (_ : string list) = ();
+val _ = holbuild_extra_outputs ["replayed.csv"];
+val _ =
+  let val input = TextIO.openIn WithOutputLib.source
+      val text = TextIO.inputAll input before TextIO.closeIn input
+      val out = TextIO.openOut "replayed.csv"
+  in TextIO.output (out, text); TextIO.closeOut out end;
+
+Theorem target:
+  T
+Proof
+  simp[]
+QED
+SML
+exec_action_client action-spec --upload --probes-may-follow --checkpoint-seconds 3600 \
+  PrepareTheory WithOutputTheory > "$tmpdir/preparation.batch"
+spec_prepare=$(action_field "$tmpdir/preparation.batch" marked:PrepareTheory 4)
+spec_output=$(action_field "$tmpdir/preparation.batch" marked:WithOutputTheory 4)
+lease_prepare=41fae0b5-7beb-4730-a417-65d837036cac
+lease_output=51fae0b5-7beb-4730-a417-65d837036cac
+HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 HOLBUILD_PROBE_LEASE=$lease_prepare \
+  worker prepare "$spec_prepare" --checkout kept
+expect_exec_action prepare 0 "status=built"
+HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 HOLBUILD_PROBE_LEASE=$lease_output \
+  worker with-output "$spec_output" --checkout kept
+expect_exec_action with-output 0 "status=built"
+[[ ! -e $tmpdir/with-output.result.prepare ]]
+
 use_call_cache=$tmpdir/call-worker
 link_hol_toolchain_cache "$use_call_cache"
 time PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
   timeout 300 python3 "$SCRIPT_DIR/check_calls.py" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$remote_url" "$tmpdir" \
     "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" "$spec_retained" "$spec_passing" \
-    "$spec_install_first"
-discard_workers replay passing retained changed replaced-parent
+    "$spec_install_first" "$spec_prepare" "$lease_prepare" "$spec_output" "$lease_output"
+discard_workers replay passing retained changed replaced-parent prepare with-output
 cleanup_temp_dir "$use_call_cache" 0
 cleanup_temp_dir "$tmpdir/local-replay" 0
 

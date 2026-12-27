@@ -26,8 +26,8 @@ from helpers import (
 )
 from remote_exec import coordinator as coordinator_module
 from remote_exec.app import ClaimRequest
+from remote_exec.call_work import theory_key
 from remote_exec.coordinator import Claim, Coordinator, HostReport, holds as holds_module
-from remote_exec.coordinator.locality import theory_key
 from remote_exec.formats import FormatError, parse_result
 
 pytestmark = pytest.mark.usefixtures("fresh_rankings")
