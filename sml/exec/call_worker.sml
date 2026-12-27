@@ -617,7 +617,8 @@ fun start tc request {stop, deadline, begin_before} remote before_admit deliver 
                              | SOME NONE => gather rest lines)
                     fun publish emit =
                       HolbuildToolchain.time_phase "call-publish-before" (fn () =>
-                        HolbuildHttp.with_deadline until (fn () => save check emit (gather tickets [])))
+                        HolbuildHttp.with_deadline until
+                          (fn () => save {check = check, deadline = until} emit (gather tickets [])))
                       handle Thread.Interrupt => raise Thread.Interrupt
                            | Ended Cancelled => ()
                            | Ended Interrupted => ()

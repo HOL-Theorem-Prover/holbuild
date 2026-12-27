@@ -6,7 +6,7 @@ structure HolbuildCallReplay : sig
   type launch = {directory : string, state : string, chain : string list,
                  environment : string list, script : string, setup : string,
                  publish : unit -> string list,
-                 publish_before : ((unit -> unit) -> (string -> unit) -> string list -> unit) option}
+                 publish_before : (HolbuildFileLock.wait_budget -> (string -> unit) -> string list -> unit) option}
   val statement_file : HolbuildRemoteCache.t option -> string -> string option -> string option
   val with_source : (unit -> unit) -> HolbuildRemoteCache.t option -> HolbuildToolchain.t ->
     {spec : string, attempt : string, checkout : string option, file : string, deps : string,
@@ -45,7 +45,7 @@ exception NeedFull of retry
 type launch = {directory : string, state : string, chain : string list,
                  environment : string list, script : string, setup : string,
                  publish : unit -> string list,
-                 publish_before : ((unit -> unit) -> (string -> unit) -> string list -> unit) option}
+                 publish_before : (HolbuildFileLock.wait_budget -> (string -> unit) -> string list -> unit) option}
 
 fun with_dependencies check tc ({checkpoints, store, action, ...} : Replay.staged) heap_key run =
   let
@@ -246,14 +246,14 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
                   val _ = Option.app (fn cache => HolbuildRemoteCallState.publish_for_attempt cache tc modules
                     {store = store, family = family, handles = lines, stop = check} attempt) remote
                 in lines end
-            fun publish_before check emit lines =
+            fun publish_before (budget as {check, ...} : HolbuildFileLock.wait_budget) emit lines =
               let
-                val publish_chain = Actions.checkpoint_publisher_using (SOME check) store family (TC.base_state tc)
+                val publish_chain = Actions.checkpoint_publisher_using (SOME budget) store family (TC.base_state tc)
                 fun publish line =
                   let
                     val reference = Actions.probe_generation_reference (String.fields (fn c => c = #"\t") line)
                     val _ = check ()
-                    val _ = Actions.publish_probe_reference_using (SOME check) store family publish_chain ancestry points reference
+                    val _ = Actions.publish_probe_reference_using (SOME budget) store family publish_chain ancestry points reference
                       {announce = fn () => (), before_install = check}
                     val _ =
                       case remote of
