@@ -720,6 +720,27 @@ def check_overlapping_edit(
     assert solver.outcome == editor.outcome == "done", (solver.frames, editor.frames)
 
 
+def check_starting_record(
+    call: CallFixture, pins: CallPins, hole: Point, index: Path, timing: Path, checkout: str, phase: str,
+) -> None:
+    worker = call.worker
+    statement = put_blob(call.root / "remote" / "cas", b"T")
+    selector = f"statement={statement}\n" + location(hole, f"before {hole.field('decl_start')}")
+    record = index.read_text()
+    without_inputs = "".join(line for line in record.splitlines(keepends=True)
+                             if not line.startswith("spec-deps="))
+    with_tool_cache = record.replace("spec-option ", "spec-option option\\stool-cache=old-tools\nspec-option ", 1)
+    try:
+        for text in (without_inputs, with_tool_cache):
+            index.write_text(text)
+            timing.unlink()
+            call(pins, hole, "find", selector=selector, checkout=checkout)
+            assert f"name=call-replay-{phase}\tstatus=ok" in timing.read_text()
+            assert worker.outcome == "done" and not worker.saved, worker.frames
+    finally:
+        index.write_text(record)
+
+
 def check_handles_during_edit(call: CallFixture, overlap_spec: str, url: str, timing: Path) -> None:
     root, worker = call.root, call.worker
     worker_args, releases = call.worker_args, call.releases
@@ -739,22 +760,7 @@ def check_handles_during_edit(call: CallFixture, overlap_spec: str, url: str, ti
         old_before = saved_before(worker, overlap_spec)
 
         index, = (root / "worker-overlap" / "checkpoint-store" / "checked-index.lease").glob("checked-*/current")
-        record = index.read_text()
-        without_inputs = "".join(line for line in record.splitlines(keepends=True)
-                                 if not line.startswith("spec-deps="))
-        with_tool_cache = record.replace("spec-option ", "spec-option option\\stool-cache=old-tools\nspec-option ", 1)
-        try:
-            for starting_record in (without_inputs, with_tool_cache):
-                heap_only = "".join(line for line in starting_record.splitlines(keepends=True)
-                                    if not line.startswith("context-ref "))
-                for text, phase in ((starting_record, "context"), (heap_only, "deps")):
-                    index.write_text(text)
-                    timing.unlink()
-                    call(pins, hole, "find", selector=selector, checkout=checkout)
-                    assert worker.outcome == "done" and not worker.saved, worker.frames
-                    assert f"name=call-replay-{phase}\tstatus=ok" in timing.read_text()
-        finally:
-            index.write_text(record)
+        check_starting_record(call, pins, hole, index, timing, checkout, "context")
         seed = edit_claim(hole, checkout, source.replace(b"ALL_TAC >> cheat", b"simp[]"))
         with closing(CallCoordinator(url)) as solver, closing(CallCoordinator(url)) as editor, closing(
             CallPins(root / "worker-overlap", solver)
@@ -1083,6 +1089,7 @@ def main(
         phases = replay_retained("end", "done")
         assert "name=call-replay-context\tstatus=fail" in phases, phases
         assert "name=call-replay-deps\tstatus=ok" in phases, phases
+        check_starting_record(call, pins, retained, index, timing, "kept", "deps")
 
         # A loadable deps heap with stale parents saves a hole before the
         # end-of-script call rejects it. Only the retry may publish handles.
