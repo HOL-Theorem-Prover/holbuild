@@ -327,6 +327,13 @@ struct
 
   fun readable path = OS.FileSys.access(path, [OS.FileSys.A_READ])
 
+  fun read_text path =
+    let val input = TextIO.openIn path
+    in
+      (TextIO.inputAll input before TextIO.closeIn input)
+      handle e => (TextIO.closeIn input; PolyML.Exception.reraise e)
+    end
+
   fun write_text path text =
     let
       val out = TextIO.openOut path
@@ -418,6 +425,7 @@ struct
     structure PolyML = PolyML
     structure String = String
     structure StringCvt = StringCvt
+    structure TextIO = TextIO
     structure Word8 = Word8
     structure Word8Vector = Word8Vector
     val op ^ = op ^
@@ -439,7 +447,7 @@ struct
         ("local open HolbuildRuntime.PolicyBasis infixr 6 ^ infix 3 o infix 7 * infix 6 + " ^
          alias ^ " in " ^ code ^ " end;")
   in
-    val compile_module_policy = compile_policy ""
+    val compile_child_policy = compile_policy ""
 
     fun apply_module_policy name values code =
       if name = "TheoryModules" then
@@ -461,7 +469,7 @@ struct
           val meta = valOf (#lookupStruct (PolyML.NameSpace.Structures.contents basis) name)
         in
           if List.all (Option.isSome o #lookupVal (PolyML.NameSpace.Structures.contents meta)) values
-          then compile_module_policy code else ()
+          then compile_child_policy code else ()
         end
   end
 
@@ -785,9 +793,6 @@ struct
       val stem = OS.Path.base sig_path
       val dat_path = stem ^ ".dat"
       val sml_path = stem ^ ".sml"
-      fun read_text path =
-        let val input = TextIO.openIn path
-        in TextIO.inputAll input before TextIO.closeIn input end
       val text = read_text dat_path
       val prefix = "(theory"
       fun skip_space i =

@@ -127,6 +127,12 @@ fun save_runtime_prerequisites () =
 
 val uses = map Checkpoints.use_runtime_source
 
+fun staged_termination_runtime () =
+  "HolbuildRuntime.unless_structure_bound \"HolbuildTerminationCheckpointRuntime\" (fn () => " ^
+  "HolbuildRuntime.when_structure_has \"TotalDefn\" [\"complete_definition\"] " ^
+  TC.sml_string ("val _ = " ^ Checkpoints.use_runtime_source "sml/termination_checkpoint_runtime.sml" ^ ";") ^
+  " (fn () => ()))"
+
 fun proof_runtime_prelude tc =
   let
     val (sources, module) =
@@ -137,7 +143,7 @@ fun proof_runtime_prelude tc =
   in
     prelude
       {structure_name = "HolbuildProofRuntime", functor_name = "HolbuildProofRuntimeOf",
-       prerequisites = save_runtime_prerequisites (), sources = sources,
+       prerequisites = save_runtime_prerequisites () @ [staged_termination_runtime ()], sources = sources,
        application =
          "structure HolbuildProofRuntime = HolbuildProofRuntimeOf \
          \(structure HolbuildRuntime = HolbuildRuntime \

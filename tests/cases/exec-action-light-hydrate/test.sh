@@ -205,8 +205,28 @@ c_manifest_read_once() {
   require_file "$worker_cache/actions/$c_key/manifest"
 }
 
+# A prefix from a full install lacks missing-load reporting. The next
+# worker must still catch the quiet load and retry with C installed.
+cp -a "$tmpdir/remote" "$tmpdir/before-qload"
+write_toml "install_dependencies_first = true"
+write_t 'ALL_TAC >> ALL_TAC >> FAIL_TAC "save a prefix"'
+worker qload-full-prefix
+expect_exec_action qload-full-prefix 1 "status=failed" "failure=proof"
+hydrated qload-full-prefix full 2
+write_toml
+write_t "ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH" "$(printf '\n%s\n%s\n' \
+  'val c_loaded = (qload ("../../../obj/src/C" ^ "Theory"); true) handle _ => false;' \
+  'val _ = save_thm (if c_loaded then "c_loaded" else "c_missing", TRUTH);')"
+worker qload-resumed
+expect_exec_action qload-resumed 0 "status=built"
+require_grep 'from: failed-prefix checkpoint' "$tmpdir/qload-resumed.log"
+reran qload-resumed
+rm -rf "$tmpdir/remote"/*
+cp -a "$tmpdir/before-qload"/. "$tmpdir/remote"/
+
 # A failing target, with no checkpoint to resume from, starts from a fresh
 # preload: its dependencies are installed first.  It shares its prefix.
+write_t 'FAIL_TAC "first failure"'
 worker first
 expect_exec_action first 1 "status=failed" "failure=proof"
 asks_dependencies_first && { echo "a named target's spec asks for the dependencies first" >&2; exit 1; }

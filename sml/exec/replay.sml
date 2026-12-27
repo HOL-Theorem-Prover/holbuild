@@ -113,8 +113,7 @@ fun opened_point statement =
       case statement of
           NONE => ("boolSyntax.T", "[]", 0)
         | SOME path =>
-            ("let val input = TextIO.openIn " ^ TC.sml_string path ^
-             " val text = TextIO.inputAll input before TextIO.closeIn input in Parse.Term [QUOTE text] end",
+            ("Parse.Term [QUOTE (HolbuildRuntime.read_text " ^ TC.sml_string path ^ ")]",
              "[statement]", 1)
   in
     "fn () => (HolbuildProbePoints.replay := NONE; HolbuildProbePoints.saved_ref := " ^
@@ -300,8 +299,12 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
         val _ = Base.remove_file evidence
         val _ = Base.remove_file timing
         val _ = Base.remove_file restored_ok
+        (* A prepared declaration state can precede the first theorem, or be
+           used by a later run that asks for proof steps. Bind the proof
+           runtime before that state can contain project opens. *)
+        val runtime = if before_byte = 0 then HolbuildProofRuntimeModule.proof_runtime_prelude tc else ""
         val _ = Base.write_text generated
-              (Setup.instrumented_source tc NONE policy NONE false (SOME timeout) (#source_name action)
+              (runtime ^ Setup.instrumented_source tc NONE policy NONE false (SOME timeout) (#source_name action)
             (String.substring (source, 0, boundary)) before_byte
             (List.filter (fn cp => #boundary cp <= boundary) theorem_checkpoints) []
             (List.filter (fn t => #boundary t <= boundary) termination_diagnostics)
