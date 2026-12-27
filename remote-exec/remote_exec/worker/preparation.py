@@ -93,6 +93,12 @@ def _edit_generation(created_us: int, leased_us: int) -> str:
 
 
 @dataclass(frozen=True)
+class _Marker:
+    generation: str
+    token: str
+
+
+@dataclass(frozen=True)
 class _Job:
     key: str
     call: str | None
@@ -104,7 +110,16 @@ class _Job:
     heap: int
     worker: str
     deadline_us: int | None
-    generation: str
+    created_us: int | None = None
+    leased_us: int | None = None
+    build_generation: str | None = None
+
+    @property
+    def generation(self) -> str:
+        if self.build_generation is not None:
+            return self.build_generation
+        assert self.created_us is not None and self.leased_us is not None
+        return _edit_generation(self.created_us, self.leased_us)
 
     @classmethod
     def read(cls, path: Path) -> "_Job":
@@ -122,14 +137,16 @@ class _Job:
                 "deadline_us": deadline,
                 **order,
             } if (checkout is None or isinstance(checkout, str)) and (deadline is None or isinstance(deadline, int)):
-                match order:
-                    case {"generation": str(generation)}:
-                        pass
-                    case {"created_us": int(created), "leased_us": int(leased)}:
-                        generation = _edit_generation(created, leased)
+                match call, order:
+                    case str(), {"created_us": int(created), "leased_us": int(leased)}:
+                        generation = None
+                    case None, {"build_generation": str(generation)}:
+                        created = leased = None
                     case _:
                         raise FormatError("invalid queued preparation order")
-                return cls(key, call, token, file, attempt, spec, checkout, heap, worker, deadline, generation)
+                return cls(
+                    key, call, token, file, attempt, spec, checkout, heap, worker, deadline, created, leased, generation
+                )
             case _:
                 raise FormatError("invalid queued preparation")
 
@@ -234,7 +251,9 @@ class PreparationQueue:
         self.directory = preparation_directory(self.cache)
         self.pending = self.directory / "pending"
         self._build_pending = self.directory / "build-pending"
+        # Workers from the previous release still read and write the edit marker.
         self.latest = self.directory / "latest"
+        self._build_latest = self.directory / "build-latest"
         self.updates = self.directory / "updates"
         # The action-lock collector sweeps shard contents using lockf.
         self._index_lock = self.directory.parent / "edit-preparation-index.lock"
@@ -254,7 +273,7 @@ class PreparationQueue:
         self._charge = child_charge(max_heap) // MIB
 
     def _make_directories(self) -> None:
-        for path in (self.pending, self._build_pending, self.latest, self.updates):
+        for path in (self.pending, self._build_pending, self.latest, self._build_latest, self.updates):
             path.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
@@ -272,34 +291,45 @@ class PreparationQueue:
         return None if claim.previous_source is None or file is None else sha256(file.encode()).hexdigest()
 
     @staticmethod
-    def _order(claim: CallClaim) -> str | None:
+    def _order(claim: CallClaim) -> tuple[int, int] | None:
         trace = claim.trace
         if trace is None or trace.created_us is None:
             return None
-        return _edit_generation(trace.created_us, trace.leased_us)
+        return trace.created_us, trace.leased_us
 
     def begin(self, claim: CallClaim) -> None:
         if (key := self._key(claim)) is None or (order := self._order(claim)) is None:
             return
         self._make_directories()
         with lock_file(self._index_lock):
-            self._advance(key, order, str(claim.attempt_token))
+            self._advance(key, _Marker(_edit_generation(*order), str(claim.attempt_token)), edit_order=order)
         self._reports.wake()
 
-    def _advance(self, key: str, generation: str, token: str) -> bool:
-        latest = self.latest / key
-        if latest.exists():
-            match latest.read_text().split():
-                case [prior, _]:
-                    pass
-                case [created, leased, _]:
-                    prior = _edit_generation(int(created), int(leased))
-                case _:
-                    raise FormatError("invalid latest preparation order")
-            if prior > generation:
-                return False
+    def _current_marker(self, key: str) -> _Marker | None:
+        edit = build = None
+        with contextlib.suppress(FileNotFoundError):
+            created, leased, token = (self.latest / key).read_text().split()
+            edit = _Marker(_edit_generation(int(created), int(leased)), token)
+        with contextlib.suppress(FileNotFoundError):
+            generation, token = (self._build_latest / key).read_text().split()
+            build = _Marker(generation, token)
+        if edit is not None and (build is None or edit.generation > build.generation):
+            return edit
+        return build
+
+    def _advance(self, key: str, marker: _Marker, *, edit_order: tuple[int, int] | None = None) -> bool:
+        prior = self._current_marker(key)
+        if prior is not None and prior.generation > marker.generation:
+            return False
+        if edit_order is None:
+            latest = self._build_latest / key
+            content = f"{marker.generation} {marker.token}\n"
+        else:
+            latest = self.latest / key
+            created, leased = edit_order
+            content = f"{created} {leased} {marker.token}\n"
         try:
-            write_spool(latest, f"{generation} {token}\n")
+            write_spool(latest, content)
         except OSError:
             latest.unlink(missing_ok=True)
             raise
@@ -338,11 +368,11 @@ class PreparationQueue:
             heap,
             self._worker,
             now_us() + _BUILD_PREPARATION_TTL_US,
-            generation,
+            build_generation=generation,
         )
         self._make_directories()
         with lock_file(self._index_lock):
-            if self._advance(key, job.generation, job.token):
+            if self._advance(key, _Marker(generation, job.token)):
                 self._write_job(job)
         self._reports.wake()
 
@@ -364,7 +394,7 @@ class PreparationQueue:
             heap,
             self._worker,
             claim.edit_deadline_us(now_us()),
-            order,
+            *order,
         )
         with lock_file(self._index_lock):
             reason = None
@@ -448,7 +478,7 @@ class PreparationQueue:
             reason = "foreground"
             if call is not None and self._key(call) == active.job.key:
                 order = self._order(call)
-                if order is not None and order > active.job.generation:
+                if order is not None and _edit_generation(*order) > active.job.generation:
                     reason = "newer_request"
             active.stop(reason)
 
@@ -561,9 +591,8 @@ class PreparationQueue:
         return next_poll
 
     def _current(self, job: _Job) -> bool:
-        with contextlib.suppress(FileNotFoundError):
-            return (self.latest / job.key).read_text().split()[-1] == job.token
-        return False
+        marker = self._current_marker(job.key)
+        return marker is not None and marker.token == job.token
 
     def _record(
         self,

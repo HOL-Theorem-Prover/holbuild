@@ -103,6 +103,55 @@ def test_build_offer_from_a_check_worker_matches_the_checked_index_order(
     assert {invocation for invocation, _ in h.sink.preparations} == {str(edit.call_id)}
 
 
+def test_edit_preparation_spool_remains_usable_by_the_previous_release(preparation_host: PreparationHost) -> None:
+    h = preparation_host
+    producer = h.queue("check", checks_only=True)
+    consumer = h.queue("ordinary")
+    edit = h.edit()
+    h.enqueue(producer, edit)
+    (job,) = producer.pending.iterdir()
+    marker = producer.latest / job.name
+    trace = edit.trace
+    assert trace is not None and trace.file is not None and trace.created_us is not None
+
+    # The previous release parses these marker columns as integers and requires both JSON fields.
+    columns = marker.read_text().split()
+    assert tuple(map(int, columns[:-1])) == (trace.created_us, trace.leased_us)
+    assert columns[-1] == str(edit.attempt_token)
+    saved = json.loads(job.read_text())
+    assert (saved["created_us"], saved["leased_us"]) == (trace.created_us, trace.leased_us)
+
+    build = Claim(attempt_token=str(uuid4()), spec_sha256=h.spec, input_key="6" * 64, theory=trace.file, lease_s=60)
+    generation = f"{trace.created_us * 1000 + 1:024d}"
+    producer.offer_build(build, PreparationSource(SOURCE, "accepted", h.spec, generation), 3072)
+    assert marker.read_text().split() == columns
+    assert not job.exists()
+
+    # Simulate the previous worker accepting an edit and leaving its original disk format behind.
+    replacement = h.edit()
+    later = replacement.trace
+    assert later is not None and later.created_us is not None and later.created_us > trace.created_us
+    saved.pop("build_generation", None)
+    saved.update(
+        call=str(replacement.call_id),
+        token=str(replacement.attempt_token),
+        created_us=later.created_us,
+        leased_us=later.leased_us,
+    )
+    staged = marker.with_name(".old-worker")
+    staged.write_text(f"{later.created_us} {later.leased_us} {replacement.attempt_token}\n")
+    staged.replace(marker)
+    staged = job.with_name(".old-worker")
+    staged.write_text(json.dumps(saved))
+    staged.replace(job)
+
+    consumer.start(h.releases)
+    wait_for_file(h.started)
+    consumer.stop_for_claim(None)
+    assert h.terminal(replacement)["reason"] == "foreground"
+    assert h.lease_free()
+
+
 @pytest.mark.parametrize("build_started", [False, True])
 def test_edit_preparation_goes_before_build_preparation(
     preparation_host: PreparationHost,
