@@ -68,6 +68,65 @@ def test_only_one_idle_ordinary_loop_prepares_and_a_new_edit_can_stop_it(
     assert h.lease_free()
 
 
+@pytest.mark.parametrize("running", [False, True])
+def test_failed_edit_marker_invalidates_a_build_offer(
+    preparation_host: PreparationHost,
+    capsys: pytest.CaptureFixture[str],
+    running: bool,
+) -> None:
+    h = preparation_host
+    producer, consumer = h.queue("check", checks_only=True), h.queue("ordinary")
+    edit = h.edit()
+    trace = edit.trace
+    assert trace is not None and trace.file is not None and trace.created_us is not None
+    build = Claim(attempt_token=str(uuid4()), spec_sha256=h.spec, input_key="6" * 64, theory=trace.file, lease_s=60)
+    source = PreparationSource(SOURCE, "accepted", h.spec, f"{trace.created_us * 1000 - 1:024d}")
+    producer.offer_build(build, source, 3072)
+    if running:
+        consumer.start(h.releases)
+        wait_for_file(h.started)
+
+    with (
+        patch("tempfile.NamedTemporaryFile", side_effect=OSError(errno.ENOSPC, "disk full")),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        producer.begin(edit)
+
+    if running:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if '"reason": "newer_request"' in capsys.readouterr().err:
+                break
+            time.sleep(0.005)
+        else:
+            pytest.fail("the superseded build preparation kept running")
+        assert h.lease_free()
+    else:
+        consumer.start(h.releases)
+        with preparation_running_lock(consumer.directory).open("r") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert not h.started.exists()
+
+
+def test_failed_build_marker_stops_a_running_edit(preparation_host: PreparationHost) -> None:
+    h = preparation_host
+    producer, consumer = h.queue("check", checks_only=True), h.queue("ordinary")
+    edit = h.edit()
+    trace = edit.trace
+    assert trace is not None and trace.file is not None and trace.created_us is not None
+    h.enqueue(producer, edit)
+    consumer.start(h.releases)
+    wait_for_file(h.started)
+    build = Claim(attempt_token=str(uuid4()), spec_sha256=h.spec, input_key="6" * 64, theory=trace.file, lease_s=60)
+    source = PreparationSource(SOURCE, "accepted", h.spec, f"{trace.created_us * 1000 + 1:024d}")
+
+    with patch("tempfile.NamedTemporaryFile", side_effect=OSError(errno.ENOSPC, "disk full")):
+        producer.offer_build(build, source, 3072)
+
+    assert h.terminal(edit)["reason"] == "newer_request"
+    assert h.lease_free()
+
+
 @pytest.mark.parametrize("build_is_newer", [False, True])
 def test_build_offer_from_a_check_worker_matches_the_checked_index_order(
     preparation_host: PreparationHost,

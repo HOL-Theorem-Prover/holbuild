@@ -331,7 +331,8 @@ class PreparationQueue:
         try:
             write_spool(latest, content)
         except OSError:
-            latest.unlink(missing_ok=True)
+            (self.latest / key).unlink(missing_ok=True)
+            (self._build_latest / key).unlink(missing_ok=True)
             raise
         for queued in self._pending_paths(key):
             prior = _Job.read(queued)
