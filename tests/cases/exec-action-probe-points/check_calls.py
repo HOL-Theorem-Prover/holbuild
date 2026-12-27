@@ -588,6 +588,23 @@ def check_before_restores(call: CallFixture, pins: CallPins, base: Point, bounda
     before.published(remote).unlink()
     call(pins, before, "find", entry="FleetTest.observe")
     assert worker.outcome == "unavailable" and not worker.replayed, worker.frames
+    check_before_generation_lock(call, pins, base, before, boundary, cache)
+
+
+def check_before_generation_lock(
+    call: CallFixture, pins: CallPins, base: Point, before: Point, boundary: str, cache: Path,
+) -> None:
+    worker = call.worker
+    generation = before.generation(cache)
+    with generation.with_suffix(".gen.lock").open("a") as lock:
+        fcntl.lockf(lock, fcntl.LOCK_EX)
+        call(pins, base, "mutate-and-fail", selector=boundary, entry="FleetTest.observe", wall_s=15)
+        assert worker.outcome == "failed" and "solver changed the reference" in (worker.detail or ""), worker.frames
+        assert not worker.saved and not generation.exists(), worker.frames
+
+        call(pins, base, "find", selector=boundary, entry="FleetTest.observe", wall_s=8)
+        assert worker.outcome == "done" and worker.candidate() == "2:¬F".encode(), worker.frames
+        assert not worker.saved and not generation.exists(), worker.frames
 
 
 def check_optional_before_save(

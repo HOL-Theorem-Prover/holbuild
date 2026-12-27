@@ -3394,7 +3394,7 @@ with path.open("a+") as lock, socket.socket(socket.AF_UNIX) as bridge:
         assert bridge.recv(1) == ack
 
     invocation = next(line.removeprefix("invocation=") for line in request.splitlines() if line.startswith("invocation="))
-    if invocation in {"before-wall", "strict-wall", "before-pin-refused", "before-expired", "before-partial", "before-ready"}:
+    if invocation in {"before-wall", "strict-wall", "before-pin-refused", "before-expired", "before-partial", "before-relay-stalled", "before-ready"}:
         assert os.environ["HOLBUILD_CALL_BEFORE_SAVES"] == "1"
         def after_wall(*_):
             if invocation == "strict-wall":
@@ -3413,7 +3413,8 @@ with path.open("a+") as lock, socket.socket(socket.AF_UNIX) as bridge:
         if invocation == "before-partial":
             bridge.sendall(b"optional-before 400\\n-\\n")
             sys.exit(0)
-        deadline = b"-" if invocation != "before-expired" else str(time.time_ns() // 1_000 - 1).encode()
+        budget_us = {"before-expired": -1, "before-relay-stalled": 1_500_000}.get(invocation)
+        deadline = b"-" if budget_us is None else str(time.time_ns() // 1_000 + budget_us).encode()
         handle = next(line.removeprefix("handle=") for line in request.splitlines() if line.startswith("handle="))
         emit("optional-before", deadline + b"\\n" + family.encode() + b"\\n" + handle.encode(),
              b"A" if invocation == "before-ready" else b"S")
@@ -3578,6 +3579,60 @@ async def test_optional_before_tail_preserves_only_an_accepted_terminal_result(
     finally:
         await asyncio.to_thread(pins.close)
         worker.close()
+
+
+async def test_optional_before_relay_timeout_keeps_the_result_and_pin(
+    http: httpx.AsyncClient,
+    replica: httpx.AsyncClient,
+    point: Point,
+    proof_call_driver: Releases,
+    server: Server,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request = point.request("before-relay-stalled")
+    claim = await worker_claim(http, server, request)
+    coordinator = WorkerCoordinator(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
+    pins = CallPins(tmp_path, coordinator)
+    release = asyncio.Event()
+    posts: list[bytes] = []
+
+    async def stall(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            posts.append(await reader.readuntil(b"\r\n\r\n"))
+            await release.wait()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    with socket.create_server(("127.0.0.1", 0)) as sock:
+        listener = await asyncio.start_server(stall, sock=sock)
+        relay = WorkerCoordinator(f"http://127.0.0.1:{sock.getsockname()[1]}", WORKER_TOKEN)
+        monkeypatch.setattr(coordinator, "call_optional_frame", relay.call_optional_frame)
+        try:
+            await asyncio.to_thread(
+                run_call,
+                coordinator,
+                argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0),
+                proof_call_driver,
+                Protection(None, None),
+                claim,
+                pins,
+                Phases(),
+                time.monotonic(),
+            )
+            *frames, tail = await follow(http, str(claim.call_id))
+            assert tail["outcome"] == "on_host"
+            assert [row["frame"]["kind"] for row in frames] == ["candidate"]
+            assert len(posts) == 1 and b"/frames/1 HTTP/1.1" in posts[0]
+            assert not sweep_can_lock(named_family_lease(tmp_path, request))
+        finally:
+            release.set()
+            listener.close()
+            await listener.wait_closed()
+            await asyncio.to_thread(pins.close)
+            relay.close()
+            coordinator.close()
 
 
 @pytest.mark.parametrize(
