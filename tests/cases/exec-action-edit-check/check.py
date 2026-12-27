@@ -1216,14 +1216,6 @@ SCRIPT.write_bytes(scan_source + additional)
 scan_spec = action_specs("--probes-may-follow", "--scan-failures", "5", "--goal-differences", "BTheory")["editcheck:BTheory"]
 assert scan["registered"] == {"input_key": scan_spec.action, "spec_sha256": scan_spec.spec}
 
-# A scanning build's ready points name the toolchain its result record does.
-scan_result = ROOT / "marked-scan.result"
-build(scan_spec, "scan", expected=1, options=("--scan-frames", "--result", str(scan_result)))
-receipt = dict(line.split("=", 1) for line in scan_result.read_text().splitlines()[1:])
-frames = [path.read_text().split("\t", 3) for path in ROOT.glob("marked-scan.result.scan-*")]
-ready = [json.loads(body) for kind, _, _, body in frames if kind == "edit-point-ready"]
-assert ready and all(point["toolchain_exact"] == receipt["toolchain-exact"] for point in ready), (ready, receipt)
-
 ordinary_source = (scan_source + additional).replace(
     b'FAIL_TAC "first scanned failure"', b"(fn goal => (first_checked := true; simp[] goal))",
 ).replace(
@@ -1238,6 +1230,16 @@ ordinary_edit = edit(ordinary_source, scan_spec, "scan", previous=scan_source + 
 assert ordinary_edit["registered"] == {"input_key": ordinary_spec.action, "spec_sha256": ordinary_spec.spec}
 SCRIPT.write_bytes(ORIGINAL)
 assert ordinary_edit["verdict"] == "failed" and "ordinary second failure" in ordinary_edit["detail"], ordinary_edit
+
+# A scanning build's ready points name the toolchain its result record does.
+# Its own cache keeps the edits' saved states as they were.
+scan_result = ROOT / "marked-scan.result"
+build(scan_spec, "marked-scan", expected=1, options=("--scan-frames", "--result", str(scan_result)))
+receipt = dict(line.split("=", 1) for line in scan_result.read_text().splitlines()[1:])
+frames = [path.read_text().split("\t", 3) for path in ROOT.glob("marked-scan.result.scan-*")]
+ready = [json.loads(body) for kind, _, _, body in frames if kind == "edit-point-ready"]
+assert ready and all(point["toolchain_exact"] == receipt["toolchain-exact"] for point in ready), (ready, receipt)
+discard_worker_caches("marked-scan")
 
 diagnostic = f'\nval _ = print "Cannot find file {scan_objects}/CTheory.ui\\n";\n'.encode()
 after_failure_reports = []
