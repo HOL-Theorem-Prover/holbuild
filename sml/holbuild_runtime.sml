@@ -354,6 +354,60 @@ struct
   fun write_parent_report path =
     write_lines path (Listsort.sort String.compare (Theory.parents "-"))
 
+  (* The theory exporter runs after project code has changed the ML namespace. *)
+  fun write_edit_parent_report path =
+    write_lines path (List.map (fn thy => thy ^ " " ^ Theory.hash thy) (Theory.parents "-"))
+
+  fun when_structure_has name values code otherwise =
+    case #lookupStruct PolyML.globalNameSpace name of
+        NONE => otherwise ()
+      | SOME found =>
+          let val lookup = #lookupVal (PolyML.NameSpace.Structures.contents found)
+          in
+            if List.all (Option.isSome o lookup) values then CompilerSpecific.quietbind code
+            else otherwise ()
+          end
+
+  local
+    fun mark_phase append name =
+      let val row = name ^ "=" ^ LargeInt.toString (Time.toMilliseconds (Time.now ()))
+      in
+        append row;
+        TextIO.output (TextIO.stdErr, "\nholbuild hol-phases " ^ row ^ "\n");
+        TextIO.flushOut TextIO.stdErr
+      end
+    fun append_phase path row =
+      (if OS.FileSys.access (path, []) then
+         let val out = TextIO.openAppend path
+         in
+           (TextIO.output (out, row ^ "\n") handle e => (TextIO.closeOut out; raise e));
+           TextIO.closeOut out
+         end
+       else ())
+      handle IO.Io _ => () | OS.SysErr _ => ()
+  in
+    val mark_theory_phase = mark_phase (fn _ => ())
+    fun mark_local_theory_phase path = mark_phase (append_phase path)
+  end
+
+  fun wait_for_verdict ready =
+    (TextIO.flushOut TextIO.stdErr;
+     TextIO.closeOut (TextIO.openOut ready);
+     while OS.FileSys.access (ready, []) do OS.Process.sleep (Time.fromMilliseconds 1))
+
+  fun write_peak_rss path =
+    let
+      fun find input =
+        case TextIO.inputLine input of
+            NONE => ""
+          | SOME line => if String.isPrefix "VmHWM:" line then line else find input
+      val input = TextIO.openIn "/proc/self/status"
+      val row = find input before TextIO.closeIn input
+    in
+      write_text path row
+    end
+    handle IO.Io _ => () | OS.SysErr _ => ()
+
   fun write_mldeps_report path = write_lines path (Theory.current_ML_deps())
 
   fun string_byte_reader text (offset, requested) =

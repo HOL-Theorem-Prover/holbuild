@@ -10,6 +10,11 @@ from theory_session import Project, Session, answer
 work = Path(sys.argv[2])
 project = Project(os.environ.get("REAL_HOLBUILD_BIN", sys.argv[1]), work, sys.argv[3], "Steps")
 script = project.script
+
+# This session needs the exporter's parent report with no proof runtime loaded.
+shadowed = Session(project, "shadowed", "--skip-proof-steps", "--skip-checkpoints")
+assert shadowed.check(Path(__file__).with_name("shadowed-export.sml").read_text())["ok"]
+
 HEADER = """Theory Steps
 Ancestors bool
 

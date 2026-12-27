@@ -1224,7 +1224,7 @@ fun prepare_theory_stage_with_verdict verdict_ready edit_parents scan record_scr
        input staged at the same path. *)
     List.app stage_input (#inputs action);
     Base.write_child_policy_with
-      {module_cache = not speculative orelse Base.reads_module_store (), pipelined = speculative} tc child_policy;
+      {module_cache = not speculative orelse Base.reads_module_store ()} tc child_policy;
     Base.write_theory_script_start speculative scan edit_parents time_declarations record_script_error
       script_start (#source_file action);
     Base.write_theory_exporter

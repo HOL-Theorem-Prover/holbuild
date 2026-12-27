@@ -307,12 +307,8 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
             {spans = List.filter (fn (_, stop) => stop <= boundary) (#spans declarations),
              line_pragmas = List.filter (fn {offset, ...} => offset <= boundary) (#line_pragmas declarations)} ^
            "\nval _ = HolbuildProbePoints.finish_declarations ();\n" ^
-           "val _ = let val began = Time.now () in\n" ^
-           "HolbuildCheckpointSaveRuntime.save_checkpoint {label = \"prepared_context\", default_share = false, " ^
-           "path = " ^ TC.sml_string save ^ ", ok_text = \"holbuild-prepared-context-v1\\n\", " ^
-           "depth = HolbuildRuntime.save_hierarchy_depth ()};\n" ^
-           "HolbuildRuntime.write_lines " ^ TC.sml_string timing ^
-           " [LargeInt.toString (Time.toMicroseconds (Time.- (Time.now (), began)))] end;\n")
+           "val _ = HolbuildCheckpointSaveRuntime.save_prepared_context " ^
+           TC.sml_string save ^ " " ^ TC.sml_string timing ^ ";\n")
         val load_failure = "could not load checked state"
         fun run direct =
           let

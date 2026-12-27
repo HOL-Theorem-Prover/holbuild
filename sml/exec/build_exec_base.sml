@@ -921,15 +921,20 @@ fun module_store tc =
 
 (* Older HOL installations lack some of what a child uses.  Compile [code]
    only after checking that [name] has the optional [values]. *)
-fun with_structure_values name values code fallback =
+fun if_structure_has name values code =
   "val _ = case #lookupStruct PolyML.globalNameSpace " ^ HolbuildToolchain.sml_string name ^ " of " ^
-  "NONE => " ^ fallback ^ " | SOME found => " ^
+  "NONE => () | SOME found => " ^
   "if List.all (Option.isSome o #lookupVal (PolyML.NameSpace.Structures.contents found)) " ^
   HolbuildToolchain.sml_list values ^ " then " ^
-  "CompilerSpecific.quietbind " ^ HolbuildToolchain.sml_string code ^ " else " ^ fallback ^ ";"
+  "CompilerSpecific.quietbind " ^ HolbuildToolchain.sml_string code ^ " else ();"
 
-fun if_structure_has name values code =
-  with_structure_values name values code "()"
+fun runtime_when_structure_has name values code otherwise =
+  "HolbuildRuntime.when_structure_has " ^ HolbuildToolchain.sml_string name ^ " " ^
+  HolbuildToolchain.sml_list values ^ " " ^ HolbuildToolchain.sml_string code ^
+  " (fn () => " ^ otherwise ^ ")"
+
+fun runtime_if_structure_has name values code =
+  "val _ = " ^ runtime_when_structure_has name values code "()" ^ ";"
 
 (* The ids, in hex, of the modules HOL refused that the loader below
    couldn't release (unreleased_modules_line), which a deps heap saved
@@ -1142,16 +1147,7 @@ fun reads_module_store () = !read_only_module_store orelse HolbuildActionSandbox
 
 val local_phase_log = ".hol/holbuild-local-phases"
 
-(* The exporter runs in the theory script's namespace. Bind the sidecar
-   writer before project code can shadow the Basis structures. *)
-val local_phase_writer =
-  "fun HolbuildAppendLocalPhase row = " ^
-  "(if OS.FileSys.access (" ^ HolbuildToolchain.sml_string local_phase_log ^ ", []) then " ^
-  "let val out = TextIO.openAppend " ^ HolbuildToolchain.sml_string local_phase_log ^
-  " in (TextIO.output (out, row ^ \"\\n\") handle e => (TextIO.closeOut out; raise e)); " ^
-  "TextIO.closeOut out end else ()) handle IO.Io _ => () | OS.SysErr _ => ();\n"
-
-fun write_child_policy_with {module_cache = use_module_cache, pipelined} tc path =
+fun write_child_policy_with {module_cache = use_module_cache} tc path =
   let
     val store = module_store tc
     val module_cache =
@@ -1169,7 +1165,6 @@ fun write_child_policy_with {module_cache = use_module_cache, pipelined} tc path
        String.concat
          (map (fn trace => trace_line ("set_trace " ^ HolbuildToolchain.sml_string trace ^ " 0") ^ "\n")
               child_policy_traces) ^ (if use_module_cache then module_cache else "") ^ "\n" ^
-       (if pipelined then local_phase_writer else "") ^
        statement_error_line ^ missing_load_policy () ^
        (if timing_source_loads () then start_source_load_report_line else ""))
   end
@@ -1203,14 +1198,6 @@ fun generated_metadata_report_lines {parents_report, mldeps_report} =
    itself, where it can, for a remote worker's result record. *)
 val peak_rss_report_name = "holbuild-peak-rss.txt"
 
-fun peak_rss_report_line path =
-  String.concat
-    ["val _ = let fun find s = case TextIO.inputLine s of NONE => \"\" ",
-     "| SOME l => if String.isPrefix \"VmHWM:\" l then l else find s; ",
-     "val s = TextIO.openIn \"/proc/self/status\"; val l = find s before TextIO.closeIn s; ",
-     "val out = TextIO.openOut ", HolbuildToolchain.sml_string path, " ",
-     "in TextIO.output (out, l); TextIO.closeOut out end handle _ => ();"]
-
 fun stage_outline_dir stage = Path.concat(stage, "holbuild-outline")
 
 (* The file a pipelined theory child in STAGE writes once it has rewritten
@@ -1235,10 +1222,10 @@ val script_end_mark = "holscriptend"
 val export_end_mark = "holexportend"
 
 fun phase_mark_expression copy_local name =
-  "(let val row = \"" ^ name ^ "=\" ^ LargeInt.toString (Time.toMilliseconds (Time.now ())); " ^
-  (if copy_local then "val _ = HolbuildAppendLocalPhase row; " else "") ^
-  "in TextIO.output (TextIO.stdErr, \"\\nholbuild hol-phases \" ^ row ^ \"\\n\"); " ^
-  "TextIO.flushOut TextIO.stdErr end)"
+  (if copy_local then "HolbuildRuntime.mark_local_theory_phase " ^
+                       HolbuildToolchain.sml_string local_phase_log
+   else "HolbuildRuntime.mark_theory_phase") ^
+  " " ^ HolbuildToolchain.sml_string name
 
 fun phase_mark_line copy_local name = "val _ = " ^ phase_mark_expression copy_local name ^ ";"
 
@@ -1256,13 +1243,12 @@ fun edit_parent_writer path =
   "HolbuildRuntime.write_lines " ^ HolbuildToolchain.sml_string path
 
 fun edit_parent_event path =
-  edit_parent_writer path ^
-  " (map (fn thy => thy ^ \" \" ^ Theory.hash thy) (Theory.parents \"-\"))"
+  "HolbuildRuntime.write_edit_parent_report " ^ HolbuildToolchain.sml_string path
 
 fun edit_failure_parent_event path =
-  "let " ^ with_structure_values "HolbuildProbePoints" ["failure_parents"]
+  runtime_when_structure_has "HolbuildProbePoints" ["failure_parents"]
     ("val _ = " ^ edit_parent_writer path ^ " (HolbuildProbePoints.failure_parents ());")
-    (edit_parent_event path) ^ " in () end"
+    (edit_parent_event path)
 
 val edit_failure_event = "(!HolbuildRuntime.on_edit_script_failure) ()"
 
@@ -1395,31 +1381,33 @@ fun write_theory_script_start pipelined scan edit_parents time_declarations reco
 fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipelined, check_only,
                            verdict_ready, edit_parents, scan} =
   let
-    val script_end = phase_mark_line pipelined script_end_mark
-    val finish_declarations = if_structure_has "HolbuildProbePoints" ["finish_declarations"]
-      "val _ = HolbuildProbePoints.finish_declarations ();"
+    val mark_end = phase_mark_expression pipelined script_end_mark
+    val script_end = "val _ = " ^ mark_end ^ ";"
+    val finish_declarations =
+      runtime_when_structure_has "HolbuildProbePoints" ["finish_declarations"]
+        "val _ = HolbuildProbePoints.finish_declarations ();" "()"
     fun finish_edit path =
-      [if_structure_has "HolbuildProofRuntime" ["discard_edit_failure"]
+      [runtime_if_structure_has "HolbuildProofRuntime" ["discard_edit_failure"]
          "val _ = HolbuildProofRuntime.discard_edit_failure ();",
-       with_structure_values "HolbuildProbePoints" ["finish_edit_declarations"]
+       "val _ = " ^ runtime_when_structure_has "HolbuildProbePoints" ["finish_edit_declarations"]
          ("val _ = HolbuildProbePoints.finish_edit_declarations (" ^
-          edit_parent_writer path ^ ") (fn () => " ^ phase_mark_expression pipelined script_end_mark ^ ");")
-         ("let val _ = " ^ edit_parent_event path ^ ";\n" ^ script_end ^ "\n" ^
-          finish_declarations ^ "\nin () end")]
+          edit_parent_writer path ^ ") (fn () => " ^ mark_end ^ ");")
+         ("(" ^ edit_parent_event path ^ "; " ^ mark_end ^ "; " ^ finish_declarations ^ ")") ^ ";"]
     val barrier =
       case verdict_ready of
           NONE => [script_end]
         | SOME ready =>
-            (case edit_parents of SOME file => finish_edit file | NONE => [script_end, finish_declarations]) @
-            [if_structure_has "HolbuildProofRuntime" ["print_hol_phases"]
-               "val _ = (HolbuildProofRuntime.print_hol_phases true; TextIO.flushOut TextIO.stdErr);",
-             "val _ = let val ready = " ^ HolbuildToolchain.sml_string ready ^
-             " in TextIO.closeOut (TextIO.openOut ready); " ^
-             "while OS.FileSys.access (ready, []) do OS.Process.sleep (Time.fromMilliseconds 1) end;"]
-    val peak_rss = peak_rss_report_line (Path.concat(Path.dir path, peak_rss_report_name))
+            (case edit_parents of
+                 SOME file => finish_edit file
+               | NONE => [script_end, "val _ = " ^ finish_declarations ^ ";"]) @
+            [runtime_if_structure_has "HolbuildProofRuntime" ["print_hol_phases"]
+               "val _ = HolbuildProofRuntime.print_hol_phases true;",
+             "val _ = HolbuildRuntime.wait_for_verdict " ^ HolbuildToolchain.sml_string ready ^ ";"]
+    val peak_rss = "val _ = HolbuildRuntime.write_peak_rss " ^
+                   HolbuildToolchain.sml_string (Path.concat(Path.dir path, peak_rss_report_name)) ^ ";"
     val export = "HolbuildRuntime.export_theory_if_needed " ^ HolbuildToolchain.sml_string sig_path
     val lines =
-      (if scan then [if_structure_has "HolbuildProofRuntime" ["finish_scan"]
+      (if scan then [runtime_if_structure_has "HolbuildProofRuntime" ["finish_scan"]
                        "val _ = HolbuildProofRuntime.finish_scan ();"] else []) @
       barrier @
       (if check_only then [peak_rss] else

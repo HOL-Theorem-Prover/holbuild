@@ -232,6 +232,17 @@ fun save_with (save_child, with_modules) ({label, default_share, path, ok_text, 
 
 fun save_checkpoint args = save_with (PolyML.SaveState.saveChild, false) args
 
+fun save_prepared_context path timing =
+  let
+    val began = Time.now ()
+    val _ = save_checkpoint
+      {label = "prepared_context", default_share = false, path = path,
+       ok_text = "holbuild-prepared-context-v1\n", depth = HolbuildRuntime.save_hierarchy_depth ()}
+  in
+    HolbuildRuntime.write_lines timing
+      [LargeInt.toString (Time.toMicroseconds (Time.- (Time.now (), began)))]
+  end
+
 (* The deps heap.  Once the dependencies loaded a theory module from its
    file, it is saved with saveChildWithModules and needs no
    shareCommonData pass: the modules, most of what the dependencies
