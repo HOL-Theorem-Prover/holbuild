@@ -349,6 +349,18 @@ grep -E '^holbuild: worker cache sweep \(ms\): (wait=[0-9]+ )?walk=[0-9]+ famili
   "$tmpdir/heaps-first.log" > /dev/null ||
   { echo "the sweep read the cache entries to evict a heap" >&2; cat "$tmpdir/heaps-first.log" >&2; exit 1; }
 
+# A store alias inside the actions tree changes both measured roots.
+overlap_cache=$tmpdir/overlap-cache
+mkdir -p "$overlap_cache/actions/store/family"
+truncate -s 768M "$overlap_cache/actions/store/family/heap"
+ln -s actions/store "$overlap_cache/checkpoint-store"
+HOLBUILD_CACHE=$overlap_cache "$HOLBUILD_BIN" exec-action --sweep-only \
+  --cache-limit-gb 32 --cache-reserve-gb 31 --cache-min-free-gb 0 > "$tmpdir/overlap.log" 2>&1
+evicted "$overlap_cache/actions/store/family" "the store family within the actions tree"
+require_no_grep 'local_families=' "$tmpdir/overlap.log"
+require_grep 'rewalk=[0-9]*; evicted (families/apparent bytes): store=1/[0-9]*; resident (apparent bytes): store=0 toolchain=0 actions=0 blobs=0 modules=0 action_entries=1 blob_entries=0$' \
+  "$tmpdir/overlap.log"
+
 # A prune takes unmarked entries before those a cone marked within a day
 # depends on, and keeps the cone's bundle; a mark older than a day goes.
 cache12=$tmpdir/cache12

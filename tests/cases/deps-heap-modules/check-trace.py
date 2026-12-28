@@ -2,8 +2,57 @@ from pathlib import Path
 import re
 import sys
 
-prefix, path, modules, checkpoints = sys.argv[1:]
+def directory_reads(run: Path, root: Path) -> tuple[int, int]:
+    calls = total = 0
+    for trace in run.parent.glob(f"{run.name}.trace.*"):
+        with trace.open() as log:
+            for line in log:
+                match = re.search(r"getdents64\(\d+<([^>]+)>.* = (\d+)$", line)
+                if match and Path(match[1]).is_relative_to(root):
+                    calls += 1
+                    total += int(match[2])
+    return calls, total
+
+
+def sweep_line(run: Path) -> str:
+    lines = Path(f"{run}.log").read_text().splitlines()
+    (line,) = [line for line in lines if line.startswith("holbuild: worker cache sweep (ms):")]
+    return line
+
+
+def resident(line: str) -> dict[str, int]:
+    return {name: int(value) for name, value in re.findall(
+        r" (\w+)=([0-9]+)", line.split("; resident (apparent bytes):")[1]
+    )}
+
+
+def check_store_only(run: Path, baseline: Path, cache: Path) -> None:
+    before, after = sweep_line(baseline), sweep_line(run)
+    assert "rewalk=" not in before and "evicted (" not in before, before
+    assert "rewalk=" in after and "local_families=" not in after, after
+    assert re.search(r"; evicted \(families/apparent bytes\): store=1/\d+;", after), after
+    initial, final = resident(before), resident(after)
+    assert initial["store"] == 2 * 1024**3 and final["store"] == 0, (initial, final)
+    state = (cache / "locks/worker-cache-cap-dedicated-v3.state").read_text().split()
+    assert list(map(int, state[4::2])) == [final[name] for name in ("store", "toolchain", "actions", "blobs", "modules")]
+    for root, entries in [("actions", "action_entries"), ("blobs", "blob_entries")]:
+        assert initial[root] == final[root] > 0, (initial, final)
+        assert initial[entries] == final[entries] == len(list((cache / root).iterdir())) > 0
+        first_calls, first_bytes = directory_reads(baseline, cache / root)
+        sweep_calls, sweep_bytes = directory_reads(run, cache / root)
+        print(f"{run.name}: {root} first walk {first_calls} getdents calls, {first_bytes} bytes; "
+              f"extra after store eviction {sweep_calls - first_calls} calls, {sweep_bytes - first_bytes} bytes", flush=True)
+        assert first_calls > 0 and first_bytes > 0
+        assert (sweep_calls, sweep_bytes) == (first_calls, first_bytes), f"{root} was re-listed during store-only eviction"
+
+
+prefix, path, *paths = sys.argv[1:]
 run = Path(prefix).resolve()
+if path == "store-only":
+    baseline, cache = map(lambda p: Path(p).resolve(), paths)
+    check_store_only(run, baseline, cache)
+    sys.exit(0)
+modules, checkpoints = paths
 result = Path(f"{run}.result")
 module_store = Path(modules).resolve()
 checkpoint_store = Path(checkpoints).resolve()
