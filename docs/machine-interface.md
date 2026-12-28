@@ -553,7 +553,7 @@ A second call that uses the same results file fails.
 These options work only for local calls:
 
 - `--results-fd N`, instead of `--results`, writes the frames to the open descriptor
-  `N`, 3 or above, and makes it non-blocking. After `status` comes a last frame
+  `N`, 3 or above, and makes it non-blocking. After `status` comes a frame
   `phases`, a JSON list like `client_phases` in a [command record](#command-records).
   The call writes a command record only if `HOLBUILD_COMMAND_RECORD` asks for one.
 - With `--results-fd`, `emit` returns once the result is written whole, so a slow reader
@@ -579,8 +579,21 @@ The descriptor must come from a plan with `--probes-may-follow`. The request nam
 with `location`, and has no `action` or `attempt`. Its `file` and `deps`, and
 `checked-file` and `checked-deps`, are those of `proof_source` in the verdict of the run
 that checked the script. Give the same `--tool-cache-dir` and `--scratch-input` as in that
-run, and the same environment: a saved state keeps what the script has read from it. The
-call saves no states on the way.
+run, and the same environment: a saved state keeps what the script has read from it.
+
+After the answer, the call saves the state before each `before` place in `DIR`, for
+later calls there:
+
+- Its handle comes in a `saved` frame after `phases`. `status` and `phases` don't wait
+  for it, so the results are complete once you have read them. The process ends when the
+  states are saved, at most ten seconds later, or at the `wall` limit. If a state can't be
+  saved, its frame is missing and nothing else changes.
+- Use it with [`holbuild call`](#from-a-program-that-starts-calls) and
+  `--session-checkpoints DIR`. That call replays nothing. Its function can't open the
+  script by its absolute path.
+- There is no such frame with `placeholders`, or for a script with extra inputs or
+  outputs, a tool cache or scratch inputs. There is none either if `DIR` has no states of
+  a check of this theory with the same inputs.
 
 With `--deps-output-key` or `--cone-index`, the run has only the script and its declared
 inputs. If that isn't enough, it writes no results, and the status is `fallback` with

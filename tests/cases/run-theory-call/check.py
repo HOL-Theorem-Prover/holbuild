@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import json
 import os
@@ -5,26 +6,47 @@ import re
 import shutil
 import subprocess
 import sys
+import time
+from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from call_frames import point_fields, read_frames
+from call_frames import iter_frames, point_fields, read_frames
 from machine_plan import load_plan
 
 binary, work, holdir = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
 cache = work / "cache"
 project = Path.cwd()
-session = work / "session"
 cones = work / "cones"
-source = Path("src/TargetScript.sml")
 descriptor = work / "descriptor"
 request = work / "request"
 results = work / "results"
 env = {name: value for name, value in os.environ.items() if name != "HOLBUILD_TEST_LATE_FILE"}
 Frames = list[tuple[str, str]]
-command = [binary, "run-theory", "--holdir", holdir, "--session-checkpoints", str(session),
-           "--tool-cache-dir", str(work / "tool"), "--scratch-input", str(work / "scratch"),
-           "--descriptor", str(descriptor)]
+tools = ("--tool-cache-dir", str(work / "tool"), "--scratch-input", str(work / "scratch"))
+
+
+@dataclass(frozen=True)
+class Script:
+    """A script, the inputs its runs get, and the directory that keeps their states."""
+
+    theory: str
+    inputs: tuple[str, ...]
+    session: Path
+
+    @property
+    def path(self) -> Path:
+        return Path(f"src/{self.theory}Script.sml")
+
+    @property
+    def command(self) -> list[str]:
+        return [binary, "run-theory", "--holdir", holdir, "--session-checkpoints", str(self.session), *self.inputs,
+                "--descriptor", str(descriptor)]
+
+
+target = Script("Target", tools, work / "session")
+source, session = target.path, target.session
 
 
 def sha256(text: str) -> str:
@@ -46,6 +68,7 @@ module = put_blob((work / "ProbeTest.pmo").read_bytes())
 class Run:
     """How one checked version of the script is run again."""
 
+    script: Script
     text: str
     descriptor: str
     source: dict[str, str]
@@ -56,22 +79,22 @@ class Run:
     cached: bool
 
 
-def run_theory(run_descriptor: str, *args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+def run_theory(run_descriptor: str, *args: str, cwd: Path, script: Script = target) -> subprocess.CompletedProcess[str]:
     descriptor.write_text(run_descriptor)
     return subprocess.run(
-        [*command, *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=60)
+        [*script.command, *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=60)
 
 
 def events(result: subprocess.CompletedProcess[str]) -> list[dict]:
     return [json.loads(line) for line in result.stdout.splitlines()]
 
 
-def planned(text: str, *flags: str) -> tuple[str, list[str]]:
+def planned(text: str, *flags: str, script: Script = target) -> tuple[str, list[str]]:
     """The descriptor of a version of the script, and the options its cold run needs."""
-    source.write_text(text)
+    script.path.write_text(text)
     table, loads = work / "plan-deps", work / "loads"
     plan = load_plan(subprocess.check_output(
-        [binary, "plan", "--json", *flags, "--plan-deps-out", str(table), "--load-index-out", str(loads), "TargetTheory"],
+        [binary, "plan", "--json", *flags, "--plan-deps-out", str(table), "--load-index-out", str(loads), f"{script.theory}Theory"],
         env=env))
     node = next(node for node in plan["nodes"] if node["target"])
     return node["descriptor"], [
@@ -79,14 +102,16 @@ def planned(text: str, *flags: str) -> tuple[str, list[str]]:
         "--plan-deps", str(table), "--load-index", str(loads)]
 
 
-def check(text: str, *flags: str) -> Run:
-    node_descriptor, cold = planned(text, *flags)
-    done = run_theory(node_descriptor, *flags, "--event-fd", "1", "--write-cone-index", str(cones), cwd=project)
+def check(text: str, *flags: str, script: Script = target) -> Run:
+    node_descriptor, cold = planned(text, *flags, script=script)
+    done = run_theory(node_descriptor, *flags, "--event-fd", "1", "--write-cone-index", str(cones), cwd=project,
+                      script=script)
     seen = events(done)
     assert {"verdict", "cone_index"} <= {event["type"] for event in seen}, done
     verdict, = [event for event in seen if event["type"] == "verdict"]
     receipt, = [event for event in seen if event["type"] == "cone_index"]
     return Run(
+        script=script,
         text=text,
         descriptor=node_descriptor,
         source=verdict["proof_source"],
@@ -112,22 +137,37 @@ def write_request(run: Run, *lines: str, arguments: str = "", entry: str = "Prob
         "invocation=test", *fields, ""]))
 
 
+def call_command(run: Run, where: str, fd: int) -> list[str]:
+    (work / where / run.script.path).write_text(run.text)
+    descriptor.write_text(run.descriptor)
+    return [*run.script.command, *(run.warm if where == "warm" else run.cold), "--call", str(request), "--results-fd", str(fd)]
+
+
+def answer(frames: Frames, status: str) -> Frames:
+    """The frames between the invocation and the status, which starts with STATUS. Only states saved for later follow it."""
+    tags = [tag for tag, _ in frames]
+    end = tags.index("status")
+    assert frames[0] == ("invocation", "test") and frames[end][1].startswith(status), frames
+    assert tags[end + 1:] == ["phases", *["saved"] * (len(tags) - end - 2)], frames
+    return frames[1:end]
+
+
 def call(run: Run, where: str, status: str) -> Frames:
-    """The frames between the invocation and the status, which starts with STATUS."""
-    root = work / where
-    (root / source).write_text(run.text)
     with results.open("wb") as stream:
         fd = stream.fileno()
-        descriptor.write_text(run.descriptor)
-        done = subprocess.run(
-            [*command, *(run.warm if where == "warm" else run.cold), "--call", str(request), "--results-fd", str(fd)],
-            cwd=root, env=env, pass_fds=(fd,), capture_output=True, text=True, timeout=60)
-    with results.open("rb") as stream:
-        frames = read_frames(stream)
-    assert [frames[0], frames[-2][0], frames[-1][0]] == [("invocation", "test"), "status", "phases"], (frames, done)
-    assert frames[-2][1].startswith(status), (frames, done)
+        done = subprocess.run(call_command(run, where, fd), cwd=work / where, env=env, pass_fds=(fd,),
+                              capture_output=True, text=True, timeout=60)
     assert done.returncode == (0 if status == "completed" else 1) and not done.stdout, done
-    return frames[1:-2]
+    return answer(frames_written(), status)
+
+
+def frames_written() -> Frames:
+    with results.open("rb") as stream:
+        return read_frames(stream)
+
+
+def saved() -> list[str]:
+    return [text for tag, text in frames_written() if tag == "saved"]
 
 
 def records(frames: Frames) -> list[str]:
@@ -136,12 +176,11 @@ def records(frames: Frames) -> list[str]:
 
 
 def phases() -> set[str]:
-    with results.open("rb") as stream:
-        return {phase["name"] for phase in json.loads(read_frames(stream)[-1][1])}
+    return {phase["name"] for tag, text in frames_written() if tag == "phases" for phase in json.loads(text)}
 
 
-def states() -> set[Path]:
-    return {path for path in session.rglob("*") if path.is_file() and path.suffix in (".gen", ".save")}
+def states(directory: Path = session) -> set[Path]:
+    return {path for path in directory.rglob("*") if path.is_file() and path.suffix in (".gen", ".save")}
 
 
 # A warm run has only the script. A cold run restores the dependencies itself.
@@ -173,6 +212,97 @@ for where in ("warm", "cold"):
     assert records(call(seed, where, "completed")) == ["T | ", "T | "]
     # The last replay passed two holes. It kept no state of them.
     assert states() == kept
+
+# Before a declaration of a script with no such inputs, the call answers and then saves
+# the state. A later call opens it without a replay.
+plain_script = Script("Plain", (), work / "plain-session")
+plain = check(plain_script.path.read_text(), marked, script=plain_script)
+
+
+def reopen(point: str) -> Frames:
+    fields = point_fields(point)
+    request.write_text("\n".join([
+        "holbuild-call-request-v1", f"handle={point}", f"file={fields['file']}", f"deps={fields['deps']}",
+        "entry=ProbeTest.entry", f"arguments={put_blob(b'')}", f"module={module} ProbeTest.pmo", "invocation=test", ""]))
+    with results.open("wb") as stream:
+        fd = stream.fileno()
+        subprocess.run([binary, "--holdir", holdir, "call", "--request", str(request), "--results-fd", str(fd),
+                        "--session-checkpoints", str(plain_script.session)],
+                       cwd=work, env=env, pass_fds=(fd,), check=True, capture_output=True, timeout=60)
+    return answer(frames_written(), "completed")
+
+
+for where in ("warm", "cold"):
+    write_request(plain, *before(plain, "second"), statement)
+    assert records(call(plain, where, "completed")) == ["T ⇒ T | T ⇒ T"]
+    point, = saved()
+    assert point_fields(point)["kind"] == "before" and plain.source.items() <= point_fields(point).items(), point
+    assert reopen(point) == [("candidate", "T ⇒ T | T ⇒ T")]
+    write_request(plain, *before(plain, "first", "second"))
+    assert records(call(plain, where, "completed")) == ["T | ", "T | "]
+    assert [f"location=before {point_fields(point)['decl_start']}" for point in saved()] == before(plain, "first", "second")
+    for point in saved():
+        assert reopen(point) == [("candidate", "T | ")]
+
+# Nothing is kept after skipped proofs, in a directory that no check has used, or when
+# this run or the one that left the states had inputs of its own.
+tooled_script = replace(plain_script, inputs=tools, session=work / "tooled-session")
+tooled = check(plain.text + "\n(* checked with a tool cache *)\n", marked, script=tooled_script)
+fresh = replace(plain, script=replace(plain_script, session=work / "fresh-session"))
+for run, where, options in (
+    (plain, "warm", ["placeholders=true"]),
+    (fresh, "cold", []),
+    (tooled, "warm", []),
+    (replace(tooled, script=replace(tooled_script, inputs=())), "cold", []),
+):
+    kept = states(run.script.session)
+    write_request(run, *before(run, "second"), *options)
+    assert records(call(run, where, "completed")) == ["T | "]
+    assert saved() == [] and {path for path in states(run.script.session) - kept if path.suffix == ".gen"} == set()
+
+
+def spoil_save(run: Run, spoil: Callable[[Path, Path], None]) -> tuple[Frames, bool]:
+    """The frames of a call whose state is spoiled before it is published, and whether the call outlived its answer."""
+    scratch, resume = work / "spoiled", work / "resume"
+    scratch.mkdir()
+    write_request(run, *before(run, "second"), arguments=f"await {resume}")
+    reader, writer = os.pipe()
+    with open(reader, "rb") as stream, subprocess.Popen(
+            call_command(run, "warm", writer), cwd=work / "warm", env=env | {"TMPDIR": str(scratch)},
+            pass_fds=(writer,), stderr=subprocess.DEVNULL) as process:
+        os.close(writer)
+        incoming = iter_frames(stream)
+        frames, outlived = [], False
+        for frame in incoming:
+            frames.append(frame)
+            if frame[0] == "candidate":
+                until = time.monotonic() + 30
+                while not (tickets := list(scratch.glob("holbuild-*/call-*/launch-*/before-0"))):
+                    assert time.monotonic() < until, "the state was not written"
+                    time.sleep(0.01)
+                point = point_fields(tickets[0].read_text().splitlines()[1])
+                name = f"{point['point']}.{point['gen']}"
+                saves = list(scratch.rglob(f"{name}.save"))
+                assert len(saves) == 1, saves
+                spoil(saves[0], run.script.session / "checkpoint-store" / point["family"] / f"{name}.gen.lock")
+                resume.touch()
+            elif frame[0] == "phases":
+                outlived = process.poll() is None
+        assert process.wait(30) == 0
+    resume.unlink()
+    shutil.rmtree(scratch)
+    return frames, outlived
+
+
+# A state that can't be published, or not in time, leaves the answer alone.
+with ExitStack() as locks:
+    def hold_lock(_: Path, lock: Path) -> None:
+        fcntl.lockf(locks.enter_context(lock.open("a")), fcntl.LOCK_EX)
+
+    for spoil in (lambda save, _: save.unlink(), hold_lock):
+        frames, outlived = spoil_save(plain, spoil)
+        assert records(answer(frames, "completed")) == ["T | "] and frames[-1][0] == "phases", frames
+    assert outlived, "the answer waited for the state"
 
 # The caller's own errors are final, whatever the run could restore.
 write_request(seed, *before(seed, "second"), f"statement={put_blob(b'T /' + b'\\')}")
@@ -244,8 +374,8 @@ write_request(handled, *before(handled, "first", "third"))
 assert records(call(handled, "warm", "failed ")) == ["T | "]
 
 # Only a run that keeps proof points names the source they belong to.
-plain = check(original)
-assert plain.passed and plain.source is None and plain.points == [], plain
+unmarked = check(original)
+assert unmarked.passed and unmarked.source is None and unmarked.points == [], unmarked
 
 # Requests that don't belong to a call fail before anything runs.
 write_request(seed, *before(seed, "second"))
@@ -255,7 +385,7 @@ for extra in (["--control-fd", "0"], ["--first-changed-byte", "1"], ["--edit-bas
     assert refused.returncode == 4 and extra[0].split("=")[0] in refused.stderr, refused
 for args in ([*seed.warm, "--call", str(request)], ["--call", str(request), "--results-fd", "3"]):
     assert run_theory(seed.descriptor, *args, cwd=work / "warm").returncode == 4, args
-refused = run_theory(plain.descriptor, *plain.warm, "--call", str(request), "--results-fd", "3", cwd=work / "warm")
+refused = run_theory(unmarked.descriptor, *unmarked.warm, "--call", str(request), "--results-fd", "3", cwd=work / "warm")
 assert refused.returncode == 4 and "--probes-may-follow" in refused.stderr, refused
 
 # What a warm run lacks, it says. A cold run has nothing to fall back to.

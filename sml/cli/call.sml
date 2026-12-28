@@ -1,7 +1,8 @@
 structure HolbuildCliCall : sig
   val selects : string list -> bool
-  (* Runs the request in a file, with the results on a descriptor. *)
-  val run_to_descriptor : (HolbuildCallRequest.t -> HolbuildCallResults.results -> HolbuildCallWorker.ending) ->
+  (* Runs the request in a file, with the results on a descriptor. The runner
+     can send the phases itself, before work that the caller needn't wait for. *)
+  val run_to_descriptor : ((unit -> unit) -> HolbuildCallRequest.t -> HolbuildCallResults.results -> HolbuildCallWorker.ending) ->
     string option -> string -> int -> HolbuildCallWorker.ending
   val run : bool -> ((unit -> unit) -> HolbuildToolchain.t) -> string option -> string list -> unit
 end =
@@ -77,11 +78,11 @@ fun run_to_descriptor run_local override request_path fd =
     val _ = HolbuildCommandSummary.command_kind := SOME "call"
     val _ = HolbuildCommandSummary.destination := override
     val results = HolbuildCallResults.descriptor results_fd
-    val ending = run_local (#2 (read_request request_path)) results
-  in
-    HolbuildCallResults.write results "phases" (HolbuildCommandSummary.phases ());
-    ending
-  end
+    val sent = ref false
+    fun send_phases () =
+      if !sent then ()
+      else (sent := true; HolbuildCallResults.write results "phases" (HolbuildCommandSummary.phases ()))
+  in run_local send_phases (#2 (read_request request_path)) results before send_phases () end
 
 fun run_to_file run_local override request_path results_path {url, build_record} =
   let
@@ -168,7 +169,7 @@ fun run names_toolchain toolchain override args =
           run_to_file run_local override request results {url = !url, build_record = !build_record}
       | (SOME request, NONE, SOME fd, []) =>
           require_completed
-            (run_to_descriptor run_local override request (HolbuildMachineOutput.parse_fd "--results-fd" fd))
+            (run_to_descriptor (fn _ => run_local) override request (HolbuildMachineOutput.parse_fd "--results-fd" fd))
       | _ => raise Error "usage: holbuild call --request FILE (--results FILE | --results-fd N) [--session-checkpoints DIR] [--trknl] [--remote-exec URL] [--build-record FILE]"
   end
 

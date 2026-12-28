@@ -32,11 +32,14 @@ structure HolbuildReplay : sig
     {chain : string list, script : string, setup : string, points : string,
      restored : string list, deps_heap : string option, modules : string list}
   (* [statement] names the file with the goal before a declaration.
-     [save_points] keeps the states of the points on the way. *)
+     [save_points] keeps the states of the points on the way. [may_save] says
+     whether the record the replay starts from, or NONE at the script's
+     beginning, allows [save_before]. *)
   val to_locations : (unit -> unit) -> HolbuildToolchain.t -> staged -> identity ->
     {directory : string, locations : HolbuildCallRequest.location list, placeholders : bool,
      statement : unit -> string option, save_points : bool,
-     save_before : {statement_hash : string option} option, from_start : bool,
+     save_before : {statement_hash : string option} option,
+     may_save : HolbuildBuildExecSharedCheckpoints.Checked.record option -> bool, from_start : bool,
      kept : unit -> 'a kept option} ->
     (launch -> 'a) -> 'a
   type saved = {replay_us : LargeInt.int, save_us : LargeInt.int}
@@ -185,7 +188,7 @@ fun from_dependencies ({with_dependencies, ...} : 'a kept) run start =
 fun from_script_start modules = {boundary = 0, restored = [], deps_heap = NONE, modules = modules}
 
 fun to_locations check tc (staged as {stage, store, action, policy, source, source_hash, analysis, ...} : staged) identity
-      {directory, locations, placeholders, statement, save_points, save_before, from_start, kept} launch =
+      {directory, locations, placeholders, statement, save_points, save_before, may_save, from_start, kept} launch =
   let
     val {theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, ...} = analysis
     val _ = List.app (fn place =>
@@ -239,28 +242,15 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
                 restored = restored, deps_heap = deps_heap, modules = modules}
         handle RestoreFailed => (HolbuildRemoveTree.remove_untrusted_strict points; raise RestoreFailed)
       end
-    fun start modules =
-      if from_start then run save_before (from_script_start modules)
+    fun saved_from record = if may_save record then save_before else NONE
+    fun start before_save modules =
+      if from_start then run (if isSome before_save then before_save else saved_from NONE) (from_script_start modules)
       else raise NoState "no saved state is usable before the requested place"
     fun from_kept (kept as {heap_key, accepted, parents_match, ...}) =
       let
-        fun saved_from (record : Checked.record) =
-          let
-            fun eligible inputs =
-              let
-                val {spec, ...} = Checked.assemble inputs
-                  {source_hash = #source_hash record, source_size = Position.fromInt (size source)}
-                val header = #1 (Substring.position "\naction-text\n" (Substring.full spec))
-                fun excluded line = List.exists (fn prefix => String.isPrefix prefix line)
-                  ["option scratch-input=", "option tool-cache=", "file input ", "output extra "]
-              in not (List.exists excluded (HolbuildKVCodec.lines (Substring.string header))) end
-          in
-            Option.mapPartial (fn save => if Option.getOpt (Option.map eligible (#inputs record), false)
-                                          then SOME save else NONE) save_before
-          end
         fun retained slot (record : Checked.record) =
           let
-            val before_save = saved_from record
+            val before_save = saved_from (SOME record)
             val result = Option.mapPartial (fn deps_output_key =>
               from_contexts check kept store (#family record)
                 (List.filter (parents_match o #parents)
@@ -269,7 +259,7 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
               (accepted record)
           in (result, before_save) end
         fun from_deps before_save =
-          from_dependencies kept (fn from => TC.time_phase "call-replay-deps" (fn () => run before_save from)) start
+          from_dependencies kept (fn from => TC.time_phase "call-replay-deps" (fn () => run before_save from)) (start before_save)
       in
         if placeholders then from_deps NONE
         else with_slot kept action (fn slot =>
@@ -281,7 +271,7 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
   in
     Storage.with_store_family_lease store (Actions.probe_family (#deps_key action) source_hash) (fn () =>
       case kept () of
-          NONE => start []
+          NONE => start NONE []
         | SOME kept => from_kept kept)
   end
 

@@ -15,8 +15,9 @@ structure HolbuildCallWorker : sig
   type arrival = {log : string, parents : (string * string) list}
   (* Replays in a stage that the caller prepares. [refusal] says why a place
      can't be used. With [fallback], that, or HOL failing, ends as Fallback
-     before the first requested place, and as Failed after it. *)
-  val run_replay : {fallback : bool} ->
+     before the first requested place, and as Failed after it. [answered] runs
+     once the status is out, before a state is saved for later calls. *)
+  val run_replay : {fallback : bool, answered : unit -> unit} ->
     ((unit -> unit) -> HolbuildCallRequest.replay ->
      (HolbuildToolchain.t -> (arrival -> (fallback * string) option) -> (string -> (HolbuildCallReplay.launch -> ending) -> ending) -> ending) -> ending) ->
     HolbuildCallRequest.t -> HolbuildCallResults.results -> ending
@@ -62,6 +63,7 @@ fun ending_text Completed = "completed"
       "fallback " ^ (case kind of Cone => "cone " | State => "state " | Replay => "replay ") ^ why
 
 val stop_grace = HolbuildCallResults.stop_grace
+val publish_grace = Time.fromSeconds 10
 val poll = Time.fromMilliseconds 20
 fun earlier (a, b) = if Time.< (a, b) then a else b
 
@@ -591,7 +593,7 @@ fun start tc request {stop, deadline, begin_before} remote before_admit deliver 
                     val grace_end = Time.+ (cutoff, stop_grace)
                     fun cap at = case deadline of NONE => at | SOME wall => earlier (at, wall)
                     val until =
-                      if ending = Completed then deadline
+                      if ending = Completed then SOME (Option.getOpt (deadline, Time.+ (cutoff, publish_grace)))
                       else SOME (case deadline of NONE => grace_end
                         | SOME wall => earlier (grace_end, Time.+ (wall, stop_grace)))
                     val wait_until = cap (Time.+ (Time.now (), stop_grace))
@@ -848,20 +850,26 @@ fun requested toolchain spec (request : Request.t) (fleet : fleet option) {check
       end
   in case #target request of Request.Saved point => saved point | Request.Replay location => replay location end
 
-fun execute_local request results =
+fun execute_local request results bridge =
   let fun connect stop = (HolbuildCallResults.stop_when results stop; HolbuildCallResults.write results)
-  in execute request NONE (fn () => false) connect (fn () => HolbuildCallResults.can_write results) NONE end
+  in execute request NONE (fn () => false) connect (fn () => HolbuildCallResults.can_write results) bridge end
 
-fun run toolchain request results = execute_local request results (requested toolchain NONE request NONE)
+fun run toolchain request results = execute_local request results NONE (requested toolchain NONE request NONE)
 
-fun run_replay {fallback} with_stage request results =
-  execute_local request results (fn {check, stop, deadline, deliver, report, report_error, begin_before} =>
-    case #target request of
-        Request.Saved _ => raise Ended (Failed "the request names a saved state, not a place to replay to")
-      | Request.Replay (replay as {locations, ...}) =>
-          with_stage check replay (fn tc => fn refusal => fn prepare =>
-            start tc request {stop = stop, deadline = deadline, begin_before = begin_before} NONE ignore deliver report report_error
-              (fn dir => fn run => prepare dir (run_launch {fallback = fallback, refusal = refusal} NONE locations run))))
+fun run_replay {fallback, answered} with_stage request results =
+  let
+    fun write tag text = (HolbuildCallResults.write results tag text; true)
+    fun terminal _ text = write "status" text before answered ()
+  in
+    execute_local request results (SOME {terminal = terminal, saved = fn _ => write "saved"})
+      (fn {check, stop, deadline, deliver, report, report_error, begin_before} =>
+        case #target request of
+            Request.Saved _ => raise Ended (Failed "the request names a saved state, not a place to replay to")
+          | Request.Replay (replay as {locations, ...}) =>
+              with_stage check replay (fn tc => fn refusal => fn prepare =>
+                start tc request {stop = stop, deadline = deadline, begin_before = begin_before} NONE ignore deliver report report_error
+                  (fn dir => fn run => prepare dir (run_launch {fallback = fallback, refusal = refusal} NONE locations run))))
+  end
 
 fun run_fleet toolchain spec request (fleet : fleet) =
   execute request
