@@ -43,6 +43,13 @@ cleanup_temp_dir() {
   find "$dir" -type d ! -perm -0700 -exec chmod u+rwx {} \; -o \
     -type f -links 1 ! -perm -0600 -exec chmod u+rw {} + 2>/dev/null || true
   if [[ "$keep" == all || ( "$status" != 0 && -n "$keep" && "$keep" != 0 && "$keep" != false ) ]]; then
+    if [[ "$keep" != all ]]; then
+      find "$dir" -mindepth 1 -type d \( -name checkpoint-store -o \
+        \( -name cas -exec sh -c '
+          marker=${1%/*}/.holbuild-test-remote-cache
+          [ ! -L "$marker" ] && [ -d "$marker" ]
+        ' sh {} \; \) \) -prune -exec rm -rf {} + || true
+    fi
     echo "keeping holbuild test temp dir: $dir" >&2
   else
     rm -rf "$dir"

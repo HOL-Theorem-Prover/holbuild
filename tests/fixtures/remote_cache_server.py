@@ -488,5 +488,7 @@ class Server(http.server.ThreadingHTTPServer):
 
 
 server = Server(("127.0.0.1", port), Handler)
+# A store reset removes object files while this server is still running.
+(root / ".holbuild-test-remote-cache").mkdir(parents=True, exist_ok=True)
 port_file.write_text(str(server.server_address[1]), encoding="utf-8")
 server.serve_forever()
