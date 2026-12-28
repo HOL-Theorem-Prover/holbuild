@@ -177,6 +177,13 @@ fun load_state base =
     (!read_only_modules) ()
   end
 
+fun cloexec_pipe () =
+  let val pipe as {infd, outfd} = Posix.IO.pipe ()
+  in
+    List.app (fn fd => Posix.IO.setfd (fd, Posix.IO.FD.cloexec)) [infd, outfd];
+    pipe
+  end
+
 fun run () =
   let
     val dir = Option.getOpt (OS.Process.getEnv "HOLBUILD_CALL_DIR", ".")
@@ -219,11 +226,7 @@ fun run () =
     val _ = Signal.signal (Posix.Signal.int, Signal.SIG_HANDLE (fn _ => Thread.interrupt owner))
     val lifetime =
       if OS.Process.getEnv "HOLBUILD_CALL_SAVE_BEFORE" = SOME "1" then
-        let val pipe as {infd, outfd} = Posix.IO.pipe ()
-        in
-          List.app (fn fd => Posix.IO.setfd (fd, Posix.IO.FD.cloexec)) [infd, outfd];
-          SOME pipe
-        end
+        SOME (cloexec_pipe ())
       else NONE
     fun exit_replay status =
       let
@@ -244,7 +247,7 @@ fun run () =
       (String.tokens (fn c => c = #"\n") (read_file (OS.Path.concat (dir, list))))
     val modules = staged_files "modules"
     val read_only = staged_files "read-only"
-    fun invoke cwd =
+    fun invoke loaded cwd =
       let
         fun input name = OS.Path.concat (cwd, name)
         fun staged name = input (OS.Path.concat ("files", name))
@@ -258,6 +261,7 @@ fun run () =
           (reading [file] (fn () => ignore (PolyML.SaveState.loadModule (staged name))); check file)
         fun solve () =
           (List.app load_module modules;
+           loaded ();
            List.app check read_only;
            send_frame "loaded" "";
            bind (valOf (OS.Process.getEnv "HOLBUILD_CALL_ENTRY"));
@@ -294,20 +298,27 @@ fun run () =
             val () = redirect err FS.stderr
             fun close fd = if fd = FS.stdout orelse fd = FS.stderr then () else Posix.IO.close fd
           in close null; if err = null then () else close err end
+        (* Saving beside the module loads would delay the solver, so the writer
+           waits until the returned function is called or the solver exits. *)
         fun start_writer index save =
           let
             val ticket = Int.toString index
-            val forked = SOME (Posix.Process.fork ()) handle OS.SysErr _ => NONE
+            val forked = SOME (cloexec_pipe (), Posix.Process.fork ()) handle OS.SysErr _ => NONE
           in
             case forked of
-                SOME NONE =>
+                SOME ({infd, outfd}, NONE) =>
                   ((ignore (Signal.signal (Posix.Signal.int, Signal.SIG_IGN));
                     close_writer_socket sock fd;
+                    Posix.IO.close outfd;
+                    ignore (Posix.IO.readVec (infd, 1));
                     save (OS.Path.concat (dir, "before-" ^ ticket));
                     Posix.Process.exit 0w0)
                    handle _ => Posix.Process.exit 0w1)
-              | SOME (SOME _) => ignore (accepted "before-saving" ticket)
-              | NONE => ()
+              | SOME ({infd, outfd}, SOME _) =>
+                  (Posix.IO.close infd;
+                   ignore (accepted "before-saving" ticket);
+                   fn () => Posix.IO.close outfd)
+              | NONE => ignore
           end
         fun fork_solver prepare save =
           let
@@ -320,8 +331,8 @@ fun run () =
                 ((Option.app (Posix.IO.close o #infd) lifetime;
                   quiet_output ();
                   prepare ();
-                  Option.app (start_writer index) save;
-                  in_dir cwd (fn () => invoke cwd);
+                  let val loaded = getOpt (Option.map (start_writer index) save, ignore)
+                  in in_dir cwd (fn () => invoke loaded cwd) end;
                   Posix.Process.exit 0w0)
                  handle Thread.Interrupt => Posix.Process.exit 0w2
                       | FileUnavailable msg => (finish "unavailable" msg; Posix.Process.exit 0w1)
@@ -347,7 +358,7 @@ fun run () =
     fun run_entry () =
       case replay of
           SOME script => run_replay script
-        | NONE => (load_state false; send_frame "hello" ""; invoke (OS.FileSys.getDir ()); finish "done" "")
+        | NONE => (load_state false; send_frame "hello" ""; invoke ignore (OS.FileSys.getDir ()); finish "done" "")
 
   in
     (run_entry ()
