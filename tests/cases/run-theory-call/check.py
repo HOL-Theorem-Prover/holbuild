@@ -263,10 +263,10 @@ for run, where, options in (
 
 
 def spoil_save(run: Run, spoil: Callable[[Path, Path], None],
-               stall: Callable[[BinaryIO], None] | None = None) -> tuple[Frames, bool]:
+               stall: Callable[[BinaryIO], bytes] | None = None) -> tuple[Frames, bool]:
     """The frames of a call whose state is spoiled before it is published, and whether the call outlived its answer.
 
-    With `stall`, nothing is read after the answer.
+    With `stall`, nothing is read after the answer until the call has ended. Only what `stall` returns may follow then.
     """
     scratch, resume = work / "spoiled", work / "resume"
     scratch.mkdir()
@@ -278,7 +278,7 @@ def spoil_save(run: Run, spoil: Callable[[Path, Path], None],
             pass_fds=(writer,), stderr=subprocess.DEVNULL) as process, open(reader, "rb") as stream:
         os.close(writer)
         incoming = iter_frames(stream)
-        frames, outlived = [], False
+        frames, outlived, unread = [], False, b""
         for frame in incoming:
             frames.append(frame)
             if frame[0] == "candidate":
@@ -295,9 +295,9 @@ def spoil_save(run: Run, spoil: Callable[[Path, Path], None],
             elif frame[0] == "phases":
                 outlived = process.poll() is None
                 if stall:
-                    stall(stream)
+                    unread = stall(stream)
                     break
-        assert process.wait(30) == 0
+        assert process.wait(30) == 0 and stream.read() == unread
     resume.unlink()
     shutil.rmtree(scratch)
     return frames, outlived
@@ -313,17 +313,18 @@ with ExitStack() as locks:
         assert records(answer(frames, "completed")) == ["T | "] and frames[-1][0] == "phases", frames
     assert outlived, "the answer waited for the state"
 
-    # The call ends though nobody reads the frame of the state it has saved.
-    def fill_results(stream: BinaryIO) -> None:
-        with open(f"/proc/self/fd/{stream.fileno()}", "wb", buffering=0) as pipe:
-            os.set_blocking(pipe.fileno(), False)
-            while pipe.write(b"x" * 4096):
-                pass
+    # The call ends though nobody reads the frame of the state it has saved. The pipe has room for the frame's
+    # header only, and doesn't get it alone.
+    def fill_results(stream: BinaryIO) -> bytes:
+        filler = b"x" * (fcntl.fcntl(stream, fcntl.F_SETPIPE_SZ, 4096) - 20)
+        Path(f"/proc/self/fd/{stream.fileno()}").write_bytes(filler)
         locks.close()
+        return filler
 
-    kept = states(plain_script.session)
-    spoil_save(plain, hold_lock, fill_results)
-    assert any(path.suffix == ".gen" for path in states(plain_script.session) - kept), "no state was saved"
+    if sys.platform == "linux":
+        kept = states(plain_script.session)
+        spoil_save(plain, hold_lock, fill_results)
+        assert any(path.suffix == ".gen" for path in states(plain_script.session) - kept), "no state was saved"
 
 # The caller's own errors are final, whatever the run could restore.
 write_request(seed, *before(seed, "second"), f"statement={put_blob(b'T /' + b'\\')}")

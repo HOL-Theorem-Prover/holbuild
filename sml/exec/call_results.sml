@@ -52,7 +52,8 @@ fun put fd wait text =
   in write_slice (Word8VectorSlice.full (Byte.stringToBytes text)) end
 
 fun write_until results limit tag text =
-  let val header = HolbuildCallChannel.header tag text
+  (* A pipe takes a single write of up to PIPE_BUF bytes whole or not at all, so a short frame is never cut. *)
+  let val frame = HolbuildCallChannel.header tag text ^ text
   in
     case results of
         File {fd, offset} =>
@@ -60,8 +61,8 @@ fun write_until results limit tag text =
             val start = valOf (!offset)
             val put = put fd (fn () => raise Fail "could not write call results")
           in
-            (put header; put text; Posix.IO.fsync fd;
-             offset := SOME (Position.+ (start, Position.fromInt (size header + size text))))
+            (put frame; Posix.IO.fsync fd;
+             offset := SOME (Position.+ (start, Position.fromInt (size frame))))
             handle e =>
               (offset := NONE;
                Posix.FileSys.ftruncate (fd, start);
@@ -70,8 +71,7 @@ fun write_until results limit tag text =
                raise e)
           end
       | Descriptor {fd, live, stopped} =>
-          let val put = put fd (await_reader fd stopped limit)
-          in (put header; put text) handle e => (live := false; raise e) end
+          put fd (await_reader fd stopped limit) frame handle e => (live := false; raise e)
   end
 
 fun write results = write_until results NONE

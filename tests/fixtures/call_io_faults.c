@@ -46,19 +46,16 @@ ssize_t write(int fd, const void *buf, size_t size)
 {
     ssize_t (*write_file)(int, const void *, size_t) = dlsym(RTLD_NEXT, "write");
     static _Thread_local int checked_fd = -1;
-    static _Thread_local int shortened;
     if (fd == checked_fd) {
-        if (!shortened) {
-            shortened = 1;
-            return write_file(fd, buf, size / 2);
-        }
         checked_fd = -1;
         unsetenv("HOLBUILD_TEST_CALL_SHORT_WRITE");
         errno = ENOSPC;
         return -1;
     }
     if (getenv("HOLBUILD_TEST_CALL_SHORT_WRITE") && size > 8 &&
-        memcmp(buf, "checked ", 8) == 0)
+        memcmp(buf, "checked ", 8) == 0) {
         checked_fd = fd;
+        return write_file(fd, buf, size / 2);
+    }
     return write_file(fd, buf, size);
 }
