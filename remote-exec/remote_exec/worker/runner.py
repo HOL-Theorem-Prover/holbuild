@@ -30,7 +30,7 @@ from remote_exec.formats import (
 from remote_exec.memory_shadow import StartSample
 
 from . import lifecycle, telemetry
-from .admission import AdmissionWait
+from .admission import AdmissionShadow, AdmissionWait
 from .client import COMPLETE_RETRY_DELAYS, COORDINATOR_ERRORS, Claim, Coordinator
 from .directory_watch import IN_CREATE, IN_MOVED_TO, DirectoryWatch
 from .lifecycle import Drain, DrainStopped, stop_group
@@ -91,6 +91,7 @@ class Lease:
         self.finished = threading.Event()
         self.refused = False  # ECS refused to protect the task for the action: it is being scaled in or replaced
         self.memory: ActionMemory | None = None  # exec-action's, once it started
+        self.admission: AdmissionShadow | None = None
         self.start_sample: StartSample | None = None
         self.spec_head: SpecHead | None = None
         self.enabled = threading.Event()  # the enable at the lease's start has its answer: ``refused`` is final
@@ -107,6 +108,9 @@ class Lease:
         finally:
             self.finished.set()
             self.stop_renewing()
+            if self.admission is not None:
+                self.admission.lost = self.lost.is_set()
+                self.admission.emit()
             with phases.timed("lease"):
                 deadline = self.coordinator.drain.deadline
                 self.thread.join(timeout=None if deadline is None else max(
@@ -789,6 +793,7 @@ def _start_action(
             yield None
             if admission is not None:
                 admission.spawned(time.monotonic())
+                lease.admission = admission.shadow
 
     process = LEGACY_MANIFESTS.spawn(
         version,
@@ -1300,17 +1305,21 @@ def run_one(
             nonlocal completed, applied
             completed = True
             lease.completing.set()
+            outcome: bool | None = None
+            payload = None
             try:
                 with phases.timed("complete"):
-                    applied = coordinator.complete(
-                        token,
-                        with_claim_fields(
-                            record, lease.spec_head, effective_max_heap(args, claim.max_heap_mb), lease.memory,
-                        ),
-                        claim.lease_s, start_sample=lease.start_sample,
+                    payload = with_claim_fields(
+                        record, lease.spec_head, effective_max_heap(args, claim.max_heap_mb), lease.memory,
                     )
+                    if lease.admission is not None:
+                        lease.admission.report_us = now_us()
+                    outcome = coordinator.complete(token, payload, claim.lease_s, start_sample=lease.start_sample)
+                    applied = outcome
             finally:
                 lease.stop_renewing()
+                if lease.admission is not None and payload is not None:
+                    lease.admission.reported(payload, outcome)
 
         def given_back(record: str) -> str:
             # A protection refusal takes precedence for any result before launch.
