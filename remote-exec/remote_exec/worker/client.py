@@ -14,6 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from base64 import b64encode
+from collections.abc import Callable
 from dataclasses import dataclass
 from email.message import Message
 from typing import IO, cast, override
@@ -656,7 +657,7 @@ class Coordinator:
         drain = self.drain.deadline
         return deadline if drain is None else min(deadline, drain + self.drain.publish_seconds + 7)
 
-    def _complete_once(self, token: str, payload: str, timeout: float) -> bool | str:
+    def _complete_once(self, token: str, payload: str, timeout: float, *, retried: bool) -> bool | str | None:
         try:
             reply = self._post(
                 f"/v1/work/{token}/complete",
@@ -671,11 +672,14 @@ class Coordinator:
             match reply.body:
                 case {"applied": True}:
                     return True
-                case _:
+                case {"applied": False}:
                     return False
+                case _:
+                    return None
         if reply.status == 409:
             print(f"result dropped as stale: {reply.body}", file=sys.stderr)
-            return False
+            # The first post may have committed before its response failed.
+            return None if retried else False
         failure = f"complete answered {reply.status}: {reply.body}"
         if reply.status < 500:
             raise RuntimeError(failure)
@@ -688,16 +692,21 @@ class Coordinator:
         retry_s: float,
         *,
         start_sample: StartSample | None = None,
+        on_acknowledged: Callable[[bool], None] | None = None,
     ) -> bool:
         """Report a completion and return whether the coordinator applied the result."""
         # Retry outages only while the lease and drain deadlines permit it.
         deadline = time.monotonic() + retry_s
         delays = itertools.chain(COMPLETE_RETRY_DELAYS, itertools.repeat(COMPLETE_RETRY_DELAYS[-1]))
-        for delay in delays:
+        for attempt, delay in enumerate(delays):
             payload = record if start_sample is None else start_sample.report(record, time.monotonic())
             timeout = min(REQUEST_TIMEOUT_S, max(0.1, self._completion_deadline(deadline) - time.monotonic()))
-            outcome = self._complete_once(token, payload, timeout)
+            outcome = self._complete_once(token, payload, timeout, retried=attempt > 0)
+            if outcome is None:
+                return False
             if isinstance(outcome, bool):
+                if on_acknowledged is not None:
+                    on_acknowledged(outcome)
                 return outcome
             if time.monotonic() + delay > self._completion_deadline(deadline):
                 raise RuntimeError(outcome)

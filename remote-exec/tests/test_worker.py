@@ -26,6 +26,7 @@ from unittest.mock import Mock
 
 import pytest
 import httpx
+import sqlalchemy as sa
 import uvicorn
 from starlette.types import Receive, Scope, Send
 
@@ -33,8 +34,10 @@ from remote_exec.app import create_app
 from remote_exec.auth import cache_discovery_token
 from remote_exec.call_work import CallClaim, theory_key
 from remote_exec.coordinator import Coordinator as FleetCoordinator
+from remote_exec.coordinator import sql
 from remote_exec.formats import DISK_FLOOR, AheadParent, InlineBlob, parse_result
-from remote_exec.worker import cli, client, lifecycle, runner
+from remote_exec.worker import admission, cli, client, lifecycle, runner
+from remote_exec.worker.admission import AdmissionShadow
 from remote_exec.worker.directory_watch import DirectoryWatch
 from remote_exec.worker.cli import parse_args
 from remote_exec.worker.client import Claim, ClaimResult, Coordinator
@@ -649,46 +652,61 @@ def test_eight_check_workers_start_only_four_actions_under_memory_pressure(
             action.result(timeout=10)
 
 
+def admission_events(stderr: str) -> list[AdmissionShadow]:
+    prefix = "holbuild-admission-shadow-v1 "
+    return [AdmissionShadow(**json.loads(line.removeprefix(prefix))) for line in stderr.splitlines()
+            if line.startswith(prefix)]
+
+
 @pytest.mark.parametrize(
-    ("case", "release_at"),
+    ("case", "release_at", "shadow_at"),
     [
-        ("short-at-spawn", 120),
-        ("short-after-spawn", 130),
-        ("healthy-blip", 166),
-        ("busy-lock", 122),
-        ("lease-during-sample", None),
-        ("watch-moved", None),
-        ("watch-overflow", None),
-        ("watch-unavailable", None),
-        ("checks-only", None),
-        ("no-cooperate-dir", None),
-        ("protection-refused", None),
+        ("short-at-spawn", 120, 120),
+        ("short-after-spawn", 130, 130),
+        ("healthy-blip", 166, 122),
+        ("busy-lock", 122, 122),
+        ("unreadable", 166, 166),
+        ("missing-field", 166, 166),
+        ("gap-before-lease", None, None),
+        ("unknown-at-spawn", 121, 121),
+        ("lease-during-sample", None, None),
+        ("watch-moved", None, None),
+        ("watch-overflow", None, None),
+        ("watch-unavailable", None, None),
+        ("lease-lost", None, None),
+        ("checks-only", None, None),
+        ("no-cooperate-dir", None, None),
+        ("protection-refused", None, None),
     ],
 )
 def test_ordinary_worker_releases_only_after_sustained_shortage_before_the_first_lease(
     tmp_path: Path, server: Server, host: Host, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str], case: str, release_at: int | None,
+    capsys: pytest.CaptureFixture[str], case: str, release_at: int | None, shadow_at: int | None,
 ) -> None:
     stage_release(tmp_path, server, "0.15.70")
     gate = tmp_path / "action-gate"
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
     monkeypatch.setenv("HOLBUILD_FAKE_LEASE", str(gate))
     host.lease(3 * GIB)
-    short_at_spawn = case not in ("short-after-spawn", "checks-only")
+    short_at_spawn = case not in ("short-after-spawn", "checks-only", "unknown-at-spawn")
     if short_at_spawn:
         host.available(10 * GIB)
+    if case == "unknown-at-spawn":
+        host.meminfo.write_text("MemTotal: 67108864 kB\n")
     worker = Coordinator(server.url, "w")
-    action = replace(claim(), batch_id="batch-1", lease_s=300)
+    action = replace(claim(), batch_id="batch-1", lease_s=30 if case == "lease-lost" else 300)
     wake = worker.drain.wake
     wait = wake.wait
     tick = 0
     monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: 1000.0 + tick))
+    monkeypatch.setattr(admission, "now_us", lambda: (1000 + tick) * 1_000_000)
+    monkeypatch.setattr(runner, "now_us", admission.now_us)
 
-    if case == "lease-during-sample":
+    if case in ("lease-during-sample", "gap-before-lease"):
         shortfall = telemetry_module.HostMemory.shortfall
 
         def admit_during_sample(memory: telemetry_module.HostMemory, charge: int) -> str | None:
-            if tick == 120:
+            if tick == (150 if case == "gap-before-lease" else 120):
                 pid = int(logs[1].with_suffix(".pid").read_text())
                 lease = host.dir / f"lease-{pid:X}-1"
                 lease.touch()
@@ -723,10 +741,20 @@ def test_ordinary_worker_releases_only_after_sustained_shortage_before_the_first
             if tick == 0:
                 wait_for_file(logs[1].with_suffix(".ready"))
             tick += 1
-            if (case, tick) in (("short-after-spawn", 10), ("healthy-blip", 46), ("checks-only", 1)):
+            if (case, tick) in (("short-after-spawn", 10), ("checks-only", 1), ("unknown-at-spawn", 1)):
+                host.available(10 * GIB)
+            if case in ("healthy-blip", "unreadable", "missing-field") and tick == 46:
                 host.available(10 * GIB)
             if case == "healthy-blip" and tick == 45:
                 host.available(40 * GIB)
+            if case == "unreadable" and tick == 45:
+                host.meminfo.unlink()
+            if case == "missing-field" and tick == 45:
+                host.meminfo.write_text("MemTotal: 67108864 kB\n")
+            if case == "gap-before-lease" and tick == 60:
+                host.meminfo.unlink()
+            if case == "gap-before-lease" and tick == 61:
+                host.available(10 * GIB)
             if case == "watch-moved" and tick == 30:
                 host.dir.rename(host.dir.with_suffix(".old"))
                 host.dir.mkdir()
@@ -751,7 +779,41 @@ def test_ordinary_worker_releases_only_after_sustained_shortage_before_the_first
         retry = run_one(worker, worker_args(tmp_path, server, *extra), releases(tmp_path, server),
                         Protection(None, server.url), action, Phases())
 
+    stderr = capsys.readouterr().err
+    rows = admission_events(stderr)
+    if case == "lease-lost":
+        [lost] = rows
+        assert not server.completed and lost.lost
+        assert lost.report_us is lost.ack_us is lost.applied is lost.status is None
+        assert lost.would_release_us is lost.expiry_us is None
+        return
     [record] = server.completed
+    if case in ("checks-only", "no-cooperate-dir", "protection-refused"):
+        assert not rows
+    else:
+        [row] = rows
+        assert row.attempt == action.attempt_token and row.batch == action.batch_id
+        assert row.spawn_us == 1_000_000_000
+        assert row.short_at_spawn is (None if case in ("watch-unavailable", "unknown-at-spawn") else short_at_spawn)
+        assert row.would_release_us == (None if shadow_at is None else (1000 + shadow_at) * 1_000_000)
+        assert row.expiry_us == (None if release_at is None else (1000 + release_at) * 1_000_000)
+        assert row.status == parse_result(record).status and row.failure == parse_result(record).failure
+        assert row.applied and not row.lost and row.report_us <= row.ack_us
+        if case == "lease-during-sample":
+            assert row.end == "lease" and row.end_us == 1_120_000_000
+        if case == "gap-before-lease":
+            assert row.end == "lease" and row.end_us == 1_150_000_000
+            assert row.short_seconds == 89 and row.first_unknown_us == 1_060_000_000
+        elif case in ("unreadable", "missing-field"):
+            assert row.first_unknown_us == 1_045_000_000
+        else:
+            assert row.first_unknown_us is None
+        if case in ("watch-moved", "watch-overflow"):
+            assert row.end == "watch_lost"
+        if case == "healthy-blip":
+            assert row.short_seconds == 164
+        if case == "short-after-spawn":
+            assert row.first_short_us == 1_010_000_000
     assert retry == (case == "protection-refused")
     if case == "protection-refused":
         assert parse_result(record).failure == "declined"
@@ -763,7 +825,7 @@ def test_ordinary_worker_releases_only_after_sustained_shortage_before_the_first
         assert result.failure == "memory_refused"
         assert result.detail is not None and "MemAvailable" in result.detail
         assert tick == release_at
-        [event] = [line for line in capsys.readouterr().err.splitlines() if line.startswith("admission-wait-expired")]
+        [event] = [line for line in stderr.splitlines() if line.startswith("admission-wait-expired")]
         pid = logs[1].with_suffix(".pid").read_text().strip()
         assert f"batch=batch-1 theory='pkg:A' spec={SPEC} worker='ordinary' exec_pid={pid}" in event
         assert f"seconds_since_spawn={release_at}.000 short_at_spawn={str(short_at_spawn).lower()}" in event
@@ -773,7 +835,7 @@ def test_ordinary_worker_releases_only_after_sustained_shortage_before_the_first
                          ids=["recordless-sigkill", "interrupted", "built", "proof-failure"])
 def test_memory_refusal_preserves_a_completed_result_written_during_stop(
     tmp_path: Path, server: Server, host: Host, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
-    term_record: str,
+    capsys: pytest.CaptureFixture[str], term_record: str,
 ) -> None:
     stage_release(tmp_path, server, "0.15.70")
     gate = tmp_path / "action-gate"
@@ -809,6 +871,39 @@ def test_memory_refusal_preserves_a_completed_result_written_during_stop(
     else:
         assert record == term_record
     assert tick == 120
+    [row] = admission_events(capsys.readouterr().err)
+    assert row.would_release_us <= row.expiry_us <= row.report_us
+    assert row.status == parse_result(record).status and row.failure == parse_result(record).failure
+
+
+@pytest.mark.parametrize(("status", "applied"), [(200, True), (200, False), (200, None), (409, False), (422, None)])
+def test_admission_shadow_reports_fast_results_and_acknowledgement(
+    tmp_path: Path, server: Server, host: Host, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], status: int, applied: bool | None,
+) -> None:
+    stage_release(tmp_path, server, "0.15.70")
+    host.lease(3 * GIB)
+    host.available(10 * GIB)
+    record = RECORD + "peak-rss-mb=123\nphase-ms=holstart:456,holadmit:12,rebuilt:1\n"
+    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", record)
+    monkeypatch.setattr(telemetry_module.ActionMemory, "peak_mb", lambda _: 88)
+    worker = Coordinator(server.url, "w")
+    server.complete_status = status
+    server.complete_applied = applied
+    args = worker_args(tmp_path, server, "--cooperate-dir", str(host.dir))
+    if status == 422:
+        with pytest.raises(RuntimeError):
+            run_one(worker, args, releases(tmp_path, server), Protection(None, None), claim(), Phases())
+    else:
+        assert not run_one(worker, args, releases(tmp_path, server), Protection(None, None), claim(), Phases())
+        assert server.completed == ([record] if status == 200 else [])
+    [row] = admission_events(capsys.readouterr().err)
+    assert row.short_at_spawn is True and row.would_release_us is None
+    assert row.first_short_us == row.spawn_us <= row.end_us <= row.report_us
+    assert row.applied is applied and (row.ack_us is None) == (applied is None)
+    assert row.status == "built" and row.rebuilt == 1
+    assert row.holstart_ms == 456 and row.holadmit_ms == 12
+    assert row.peak_rss_mb == 123 and row.peak_anon_mb == 88
 
 
 # What the worker reports of an action it stopped at its drain deadline.
@@ -3001,13 +3096,14 @@ def test_worker_caps_memory_after_the_result_and_reaper_handoff(
 
 
 @pytest.mark.parametrize(
-    ("ahead", "recover"),
-    [(False, False), (True, False), (False, True)],
-    ids=["plain", "load-ahead", "recover-on-same-worker"],
+    ("ahead", "recover", "lost_ack"),
+    [(False, False, False), (True, False, False), (False, True, False), (False, False, True)],
+    ids=["plain", "load-ahead", "recover-on-same-worker", "committed-503-then-409"],
 )
 async def test_a_memory_refusal_releases_the_claim_to_a_healthy_worker(
     tmp_path: Path, server: Server, host: Host, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
     coordinator: FleetCoordinator, cache: helpers.FakeCache, telemetry: tuple[HostTelemetry, Path], ahead: bool, recover: bool,
+    lost_ack: bool, capsys: pytest.CaptureFixture[str],
 ) -> None:
     stage_release(tmp_path, server, "0.15.70")
     server.specs[helpers.spec("action")] = server.specs[SPEC]
@@ -3022,6 +3118,13 @@ async def test_a_memory_refusal_releases_the_claim_to_a_healthy_worker(
     claim_count = 0
     waits: list[float | None] = []
     drain = lifecycle.Drain()
+
+    def fail_peer_read(
+        _conn: sa.Connection, _cursor: sa.engine.interfaces.DBAPICursor, _statement: str,
+        _params: tuple[str, ...], context: sa.engine.ExecutionContext, _executemany: bool,
+    ) -> None:
+        if context.compiled is not None and context.compiled.statement is sql.PEERS:
+            raise sa.exc.TimeoutError("reading peer actions")
 
     async def track_worker(scope: Scope, receive: Receive, send: Send) -> None:
         nonlocal claim_count
@@ -3139,12 +3242,20 @@ async def test_a_memory_refusal_releases_the_claim_to_a_healthy_worker(
                     assert retried.action is not None and retried.action.theory == "pkg:action"
                     cache.keys.add(helpers.ac_key("action"))
                     monkeypatch.setenv("HOLBUILD_FAKE_RECORD", helpers.result("action", "built"))
-                    assert not await asyncio.to_thread(
-                        run_one, worker, args, releases(tmp_path, server), Protection(None, None), retried.action, phases,
-                    )
+                    listener = helpers.sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", fail_peer_read)
+                    with listener if lost_ack else contextlib.nullcontext():
+                        assert not await asyncio.to_thread(
+                            run_one, worker, args, releases(tmp_path, server), Protection(None, None), retried.action, phases,
+                        )
                 finally:
                     worker.close()
                 assert (await helpers.batch(http, batch_id))["state"] == "done"
+                if lost_ack:
+                    stderr = capsys.readouterr().err
+                    assert "complete answered 503" in stderr and "result dropped as stale" in stderr
+                    [row] = [event for event in admission_events(stderr) if event.attempt == retried.action.attempt_token]
+                    assert row.status == "built" and row.report_us is not None
+                    assert row.applied is None and row.ack_us is None
         finally:
             drain.stop.set()
             endpoint.should_exit = True

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import time
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
@@ -34,6 +35,9 @@ from remote_exec.coordinator import (
     is_auth_failure,
 )
 from remote_exec.formats import DISK_FLOOR, PROCESS_STOP_GRACE_SECONDS, Result, WorkerKind
+from remote_exec.worker import admission
+from remote_exec.worker.admission import AdmissionWait
+from remote_exec.worker.client import Claim
 from remote_exec.worker.preparation import PreparationQueue
 from remote_exec.worker.telemetry import HostReport as WorkerHostReport
 from helpers import (
@@ -118,7 +122,7 @@ def test_burst_demand(queue: QueueCounts, expected: int) -> None:
     assert burst_demand(queue, warm_workers=2, max_burst_workers=16) == expected
 
 
-from worker_host import wait_for_file
+from worker_host import GIB, Host, wait_for_file
 from worker_preparation import PreparationHost, wait_for_host_report
 
 START = datetime(2026, 1, 1, tzinfo=UTC)
@@ -1070,14 +1074,15 @@ class BurstHosts:
     def at(self, second: int) -> None:
         self.now = START + timedelta(seconds=second)
 
-    async def run(self, host: str, worker: str, *, tier: str = "high", report: dict | None = None) -> None:
+    async def run(self, host: str, worker: str, *, tier: str = "high", report: dict | None = None) -> Claim:
         body = {
             "tier": tier, "also_claim": ["standard"], "worker": worker, "host": report or host_report(host, 50.0),
         }
         response = await post_claim(self.http, body)
         assert response.status_code == 200, response.text
-        claimed = response.json()
-        self.leases[worker] = (host, claimed["attempt_token"], claimed["theory"].removeprefix("pkg:"))
+        claimed = Claim.from_wire(response.json())
+        self.leases[worker] = (host, claimed.attempt_token, claimed.theory.removeprefix("pkg:"))
+        return claimed
 
     async def heartbeat(self, only: str | None = None, *, disk_free: int = 100 << 30) -> None:
         """Heartbeat the leases running, or those on host ``only``, with their host's report."""
@@ -1157,6 +1162,95 @@ async def test_a_new_wave_refills_the_live_burst_hosts_at_once_and_only_more_wai
         assert await fleet.desired() == 8
     fleet.at(280)
     assert await fleet.desired() == 12
+
+
+@pytest.mark.parametrize(("rule", "hold_s"), [("live", 166), ("spawn", 0), ("cumulative", 122)])
+async def test_memory_refusal_after_a_lull_refills_live_slots_and_preserves_the_first_wait(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, host: Host,
+    monkeypatch: pytest.MonkeyPatch, rule: str, hold_s: int,
+) -> None:
+    fleet = BurstHosts(http, coordinator, cache)
+    await submit(http, [f"a{i}" for i in range(8)])
+    for machine in ("h1", "h2"):
+        for i in range(4):
+            await fleet.run(machine, f"{machine}-w{i}")
+    assert await fleet.desired() == 8
+    fleet.at(30)
+    for machine in ("h1", "h2"):
+        for i in range(1, 4):
+            await fleet.finish(f"{machine}-w{i}")
+    fleet.at(95)
+    await fleet.heartbeat()
+    assert await fleet.desired() == 2
+    await fleet.finish("h1-w0")
+    await fleet.finish("h2-w0")
+
+    fleet.at(100)
+    ready = fleet.now
+    names = [f"b{i}" for i in range(7)]
+    await submit(http, names)
+    assert await fleet.desired() == 7
+    first = await fleet.run("h1", "h1-w4")
+    grants = [first]
+    for i in range(5, 8):
+        grants.append(await fleet.run("h1", f"h1-w{i}"))
+    for i in range(4, 7):
+        grants.append(await fleet.run("h2", f"h2-w{i}"))
+    assert sorted(theory for _, _, theory in fleet.leases.values()) == names
+    waits = {grant.theory: (fleet.now - ready).total_seconds() for grant in grants}
+
+    # Apply the selected decision only in this harness. The worker still waits for 120 uninterrupted seconds.
+    await asyncio.to_thread(host.lease, 3 * GIB)
+    await asyncio.to_thread(host.available, 10 * GIB)
+    monkeypatch.setattr(admission, "now_us", lambda: int(fleet.now.timestamp() * 1_000_000))
+    wait = AdmissionWait(str(host.dir), 3 * GIB, first, "h1-w4")
+    try:
+        await asyncio.to_thread(wait.before_spawn)
+        wait.spawned(0)
+        assert wait.shadow.short_at_spawn
+        for second in range(1, 167):
+            if rule == "spawn":
+                break
+            fleet.at(100 + second)
+            if second % 40 == 0:
+                await fleet.heartbeat()
+            if second in (45, 46):
+                await asyncio.to_thread(host.available, (40 if second == 45 else 10) * GIB)
+            refusal = await asyncio.to_thread(wait.observe, os.getpid(), second, hol=False)
+            if rule == "cumulative" and wait.shadow.would_release_us is not None:
+                assert refusal is None
+                break
+            if refusal is not None:
+                assert rule == "live"
+                break
+    finally:
+        wait.close()
+
+    assert (fleet.now - ready).total_seconds() == hold_s
+    _, token, name = fleet.leases.pop("h1-w4")
+    response = await complete(http, token, result(name, "failed", "memory_refused"))
+    assert response.status_code == 200 and response.json()["applied"]
+    retry = await fleet.run("h2", "h2-w7")
+    assert retry.theory == first.theory and retry.attempt_token != token
+    assert sorted(theory for _, _, theory in fleet.leases.values()) == names
+    assert await fleet.desired() == 7
+    waits[retry.theory] = (fleet.now - ready).total_seconds()
+    # Nearest-rank p95 for seven actions is the maximum. The retry can have a new database readiness time.
+    assert sorted(waits.values()) == [0] * 6 + [hold_s]
+    for grant in [*grants, retry]:
+        trace = grant.trace
+        assert trace is not None and trace.ready_us is not None
+        print(f"{rule} {grant.theory} db_queue_us={trace.leased_us - trace.ready_us}")
+    print(f"{rule} original_ready_to_grant_s={sorted(waits.values())} p95_s={max(waits.values())}")
+    for second in range(hold_s + 40, 180, 40):
+        fleet.at(100 + second)
+        await fleet.heartbeat()
+        assert await fleet.desired() == 7
+    fleet.at(279)
+    await fleet.heartbeat()
+    assert await fleet.desired() == 7
+    for worker in list(fleet.leases):
+        await fleet.finish(worker)
 
 
 async def test_a_wave_after_a_lull_refills_the_live_hosts_at_once_with_a_theory_s_upload_pending(
