@@ -1234,10 +1234,10 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
         val context = {root = root, plan = plan, keys = keys,
                        deps_key = ProofSetup.dependency_input_context_key action_toolchain_key plan keys node,
                        runtime = runtime, toolchain_line = toolchain_line}
+        val flags = action_spec_flags options project plan named_targets pipelining install_first policy node
         val {parts = spec_parts, text, files} =
           action_spec_text hash_file (bundled_deps root) context policy
-            (action_spec_flags options project plan named_targets pipelining install_first policy node)
-            action node action_text
+            flags action node action_text
         val spec_sha256 = HolbuildHash.string_sha256 text
         val path = Path.concat(spec_dir, spec_sha256)
         val _ = (Base.ensure_dir spec_dir; Base.write_text path text)
@@ -1247,6 +1247,7 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
            spec_sha256, Base.package node ^ ":" ^ Base.logical_name node] ::
         map (fn parent => "edge " ^ #input_key action ^ " " ^ HolbuildBuildPlan.input_key_for keys parent)
             (uncached_parents plan uncached node),
+         forced_spec = #forced flags orelse ProofSetup.trace_steps policy,
          exported =
            if lone then
              SOME ({node = node, action_parts = action_parts, spec_parts = spec_parts} : exported_spec)
@@ -1254,19 +1255,21 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
       end
     (* Each spec's files join the upload's, first appearance first, as the
        spec is written, so that no spec's list outlives it. *)
-    fun add_spec (action, {seen, files, lines, specs, exported = _}) =
+    fun add_spec (action, {seen, files, lines, specs, exported = _, has_forced_specs}) =
       let
-        val {files = spec_files, spec, lines = spec_lines, exported} = export action
+        val {files = spec_files, spec, lines = spec_lines, exported, forced_spec} = export action
         fun add_file (file, (seen, files)) =
           if Binaryset.member (seen, file) then (seen, files) else (Binaryset.add (seen, file), file :: files)
         val (seen, files) = List.foldl add_file (seen, files) spec_files
       in
         {seen = seen, files = files, lines = List.revAppend (spec_lines, lines), specs = spec :: specs,
-         exported = exported}
+         exported = exported, has_forced_specs = has_forced_specs orelse forced_spec}
       end
-    val {files = upload_files, lines = action_lines, specs, exported, ...} =
+    val {files = upload_files, lines = action_lines, specs, exported, has_forced_specs, ...} =
       Base.detail_time_phase "action_spec.export.specs" (fn () =>
-        List.foldl add_spec {seen = Binaryset.empty String.compare, files = [], lines = [], specs = [], exported = NONE}
+        List.foldl add_spec
+          {seen = Binaryset.empty String.compare, files = [], lines = [], specs = [], exported = NONE,
+           has_forced_specs = false}
           uncached_actions)
     val (upload_files, action_lines, specs) = (rev upload_files, rev action_lines, rev specs)
     (* Once uploaded, workers read a spec from the remote cache alone, so
@@ -1284,7 +1287,7 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
     val _ = record_scratch_input_hash root recorded
   in
     {batch = KV.render (action_batch_header :: action_lines),
-     deferred = map (HolbuildBuildPlan.key o #1) deferred, record = record,
+     has_forced_specs = has_forced_specs, deferred = map (HolbuildBuildPlan.key o #1) deferred, record = record,
      exported = exported,
      prefetch = List.mapPartial (fn (node, action) =>
                                    if Base.cache_enabled node andalso not (TheoryActions.force_node options project node) andalso
