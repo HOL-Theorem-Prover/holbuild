@@ -555,13 +555,18 @@ A second call that uses the same results file fails.
 These options work only for local calls:
 
 - `--results-fd N`, instead of `--results`, writes the frames to the open descriptor
-  `N`, 3 or above, and makes it non-blocking. After `status` comes a last frame
+  `N`, 3 or above, and makes it non-blocking. After `status` comes a frame
   `phases`, a JSON list like `client_phases` in a [command record](#command-records).
   The call writes a command record only if `HOLBUILD_COMMAND_RECORD` asks for one.
 - With `--results-fd`, `emit` returns once the result is written whole, so a slow reader
   holds the function up. After a cancel or the `wall` limit, the reader has two seconds
   to take a waiting frame. Then the call ends without its last frames, possibly in the
   middle of one, and its exit status isn't 0.
+- The state before a declaration is optional. If there is no room to begin its `saved`
+  frame, the call waits until the `wall` limit, or ten seconds after the function's end
+  without one, and then goes on without the frame. If the status isn't `completed`, it waits
+  at most two seconds. After a cancel or at the `wall` limit, it doesn't wait. A frame that
+  has begun is finished like any other.
 - `--session-checkpoints DIR` finds the state in the directory where
   `run-theory --session-checkpoints DIR` saved it.
 - The global option `--holdir PATH` names a toolchain that is ready in the local cache.
@@ -581,8 +586,27 @@ The descriptor must come from a plan with `--probes-may-follow`. The request nam
 with `location`, and has no `action` or `attempt`. Its `file` and `deps`, and
 `checked-file` and `checked-deps`, are those of `proof_source` in the verdict of the run
 that checked the script. Give the same `--tool-cache-dir` and `--scratch-input` as in that
-run, and the same environment: a saved state keeps what the script has read from it. The
-call saves no states on the way.
+run, and the same environment: a saved state keeps what the script has read from it.
+
+After the answer, the call saves the state before each `before` place in `DIR`, for
+later calls there:
+
+- Its handle comes in a `saved` frame after `phases`. `status` and `phases` don't wait
+  for it, so the results are complete once you have read them. The process ends when the
+  states are saved, at most ten seconds later, or at the `wall` limit. If the status
+  isn't `completed`, saving takes at most two seconds, also past that limit. If a state
+  can't be saved, or its frame not written whole, the frame is missing and nothing else
+  changes.
+- The handle has only `kind`, `decl_start`, `file`, `deps`, `runtime`, `point`, `gen` and
+  `state`, so that a pipe takes the frame in one write. The descriptor must be a pipe, or a
+  file that is written at its end: others get no such frame.
+- Use it with [`holbuild call`](#from-a-program-that-starts-calls) and
+  `--session-checkpoints DIR`. That call replays nothing. Its function can't open the
+  script by its absolute path.
+- There is no such frame with `placeholders`, or for a script with extra inputs or
+  outputs, a tool cache or scratch inputs. There is none either unless `DIR` holds the
+  recorded states of a check with `--probes-may-follow` of the same script with the same
+  inputs. Such a check of another version takes the place of the last one.
 
 With `--deps-output-key` or `--cone-index`, the run has only the script and its declared
 inputs. If that isn't enough, it writes no results, and the status is `fallback` with
