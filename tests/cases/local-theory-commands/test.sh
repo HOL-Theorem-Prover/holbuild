@@ -1073,11 +1073,12 @@ def continuation(index_text):
     return [family / line.split()[1] for line in rows if line.startswith("state ")], [
         line.split()[-1] for line in rows if line.startswith("module ")]
 
+# A failure at the resumed step keeps the resumed state, one further on saves its own.
 previous_sha = None
-for steps, failing in (('FAIL_TAC "seed"', True),
-                       ('TRY (FAIL_TAC "one") >> FAIL_TAC "first edit"', True),
-                       ('TRY (FAIL_TAC "one") >> TRY (FAIL_TAC "two") >> FAIL_TAC "second edit"', True),
-                       ('TRY (FAIL_TAC "one") >> TRY (FAIL_TAC "two") >> simp[]', False)):
+for steps, failing, saves in (('FAIL_TAC "seed"', True, True),
+                              ('TRY (FAIL_TAC "one") >> FAIL_TAC "first edit"', True, False),
+                              ('ALL_TAC >> FAIL_TAC "second edit"', True, True),
+                              ('ALL_TAC >> simp[]', False, False)):
     second_script.write_text(edit_source.replace('FAIL_TAC "seed"', steps))
     source_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
     target_key = session_plan(second_root, second_cache, mark=False)
@@ -1099,7 +1100,7 @@ for steps, failing in (('FAIL_TAC "seed"', True),
         assert event["probe_points"] == [] and event["ok"] != failing, event
         if failing:
             assert event["failure"] == "proof", event
-            while not (save_pause / "reached").exists():
+            while saves and not (save_pause / "reached").exists():
                 time.sleep(0.01)
             current = list(edit_session.glob("checkpoint-store/checked-index.lease/*/current"))
             assert (current[0].read_bytes() if current else None) == previous_index
@@ -1132,6 +1133,11 @@ for steps, failing in (('FAIL_TAC "seed"', True),
     generations = list(edit_session.glob("checkpoint-store/*/*.gen"))
     assert generations and all("continuation=true\n" in gen.read_text() for gen in generations)
     assert not list(edit_session.rglob("handles")) and "holbuild probe-point\t" not in log, log
+    if failing:
+        assert (save_pause / "reached").exists() == saves, log
+        carried = (previous_index is not None and
+                   continuation_generation(index.read_text()).name == continuation_generation(previous_index.decode()).name)
+        assert carried != saves, index.read_text()
 
     if previous_sha is None:
         chain, modules = continuation(index.read_text())

@@ -2111,6 +2111,11 @@ fun reportable_failure e =
   case e of TacticInterrupted _ => false | Portable.Interrupt => false
           | IO.Io _ => false | OS.SysErr _ => false | _ => true
 
+fun past_resumed () =
+  case Resumed.step_count () of
+      SOME resumed => #count (Attempt.completed ()) > resumed
+    | NONE => false
+
 fun early_failure_path e =
   if not (reportable_failure e) then NONE else
     case Declaration.current () of
@@ -2118,9 +2123,7 @@ fun early_failure_path e =
           if Resumed.active () andalso
              failed_prefix_save_eligible kind failed_prefix_path attrs andalso
              Declaration.epoch () = !theory_epoch_ref andalso not (QUse.hadError ()) andalso
-             (case Resumed.step_count () of
-                  SOME resumed => #count (Attempt.completed ()) > resumed
-                | NONE => false)
+             past_resumed ()
           then OS.Process.getEnv "HOLBUILD_EARLY_FAILURE"
           else NONE
       | NONE => NONE
@@ -2616,10 +2619,13 @@ fun replay_step selected path proof_step =
             end
   end
 
+(* At the resumed step the checked index carries the resumed state on. A run
+   that keeps no contexts reports a state of its own. *)
 fun checked_prefix_save () =
   case Declaration.current () of
       SOME {kind, failed_prefix_path = path, failed_prefix_ok = prefix_ok, attrs, depth, start, ...} =>
-        if failed_prefix_save_eligible kind path attrs andalso isSome (Declaration.plan ()) then
+        if failed_prefix_save_eligible kind path attrs andalso isSome (Declaration.plan ()) andalso
+           (not (Resumed.active () andalso Settings.context_checkpoints ()) orelse past_resumed ()) then
           SOME (fn () =>
             let
               val metadata = #1 (failed_prefix_texts ())
