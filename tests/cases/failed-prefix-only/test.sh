@@ -36,6 +36,7 @@ import json
 import os
 from machine_plan import load_plan
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -206,6 +207,38 @@ resumed(events, "context")
 assert_saved(events, failed)
 events, _ = run(full, session, script("ALL_TAC >> ACCEPT_TAC TRUTH"), resume=failed)
 resumed(events, "context")
+
+
+def heaps():
+    """The inode of each stored heap with a theory's dependencies loaded."""
+    return {path: path.stat().st_ino for path in work.glob("cache/checkpoint-store/probe-deps-*/deps_loaded.save")}
+
+
+# A forced run restores nothing. One that saves its states also stores a heap with the
+# dependencies loaded, unless there is one.
+for mode in (full, cold):
+    for heap in heaps():
+        shutil.rmtree(heap.parent)
+    forced, other = (work / f"session-{name}-{mode.__name__}" for name in ("forced", "other"))
+    run(mode, forced, script(PASSES), "--force=theory")
+    assert not heaps(), heaps()
+    events, _ = run(mode, forced, script(PASSES), "--force=theory", only=())
+    resumed(events, None)
+    before = heaps()
+    assert len(before) == 1, before
+    events, _ = run(mode, work / f"session-new-{mode.__name__}", script(FAILS), expected=1)
+    resumed(events, "deps")
+    events, saved_on_first = run(mode, other, script(PASSES), only=())
+    resumed(events, "deps")
+    assert heaps() == before, (before, heaps())
+
+    events, saved_by_forced = run(mode, forced, script(PASSES), "--force=theory", only=())
+    resumed(events, None)
+    assert not {"rstdepskb", "resctxn"} & events["verdict"]["timings"].keys(), events
+    assert heaps() == before, (before, heaps())
+    for session, saved_text in ((other, saved_on_first), (forced, saved_by_forced)):
+        events, _ = run(mode, session, script("ALL_TAC >> ACCEPT_TAC TRUTH"), resume=saved_text)
+        resumed(events, "context")
 
 
 def descriptor_of(theory, *flags):
