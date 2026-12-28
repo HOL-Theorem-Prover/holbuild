@@ -386,6 +386,35 @@ require_grep "the coordinator reported no theories; building locally" "$tmpdir/e
 require_no_grep "cancel" "$tmpdir/ended.log"
 rm "$state/ended"
 
+# A forced or traced action runs plain, so its batch must wait for parents.
+(
+  project=$tmpdir/speculative-force
+  write_simple_project "$project" rxspeculative
+  write_theories speculative-force
+  for mode in ordinary --force=theory --force=project --trace-steps; do
+    flags=()
+    [[ $mode == ordinary ]] || flags=("$mode")
+    run speculative-force 0 build --remote-exec "$coordinator" --detach \
+      --speculative-loading=8 "${flags[@]}" BTheory
+    batch_file="$state/$(batch_ids speculative-force).batch"
+    parent=$(action_field "$batch_file" rxspeculative:ATheory 2)
+    child=$(action_field "$batch_file" rxspeculative:BTheory 2)
+    require_grep "^edge $child $parent$" "$batch_file"
+    awk '/^POST \/v1\/batches\?/ {last = $0} END {print last}' "$state/requests.log" > "$tmpdir/submission"
+    if [[ $mode == ordinary ]]; then
+      require_grep 'speculative_loading=8&' "$tmpdir/submission"
+    else
+      require_no_grep 'speculative_loading=' "$tmpdir/submission"
+    fi
+    if [[ $mode == --force=theory ]]; then
+      parent_spec=$(action_field "$batch_file" rxspeculative:ATheory 4)
+      child_spec=$(action_field "$batch_file" rxspeculative:BTheory 4)
+      require_no_grep '^option force=true$' "$remote_root/cas/$parent_spec"
+      require_grep '^option force=true$' "$remote_root/cas/$child_spec"
+    fi
+  done
+)
+
 write_action_theorem "$project" C bool c_thm 'simp[] (* one *)'
 HOLBUILD_CACHE_TRACE=1 run settled 0 build --remote-exec "$coordinator" BTheory CTheory
 require_grep "up to date during the batch: 2 of 2 nodes outside it" "$tmpdir/settled.log"

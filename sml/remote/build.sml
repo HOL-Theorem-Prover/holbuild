@@ -301,7 +301,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                  {project = project, graph = graph, holdir = #holdir tc,
                   kernel_variant = #kernel_variant tc, targets = targets}}
              end})
-    fun submit_batch later_wave batch =
+    fun submit_batch later_wave ahead_cap batch =
       let
         val submit_start = Time.now ()
         fun submit_line status =
@@ -312,7 +312,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
             ((if fail_fast then ["fail_fast=true"] else []) @
              (if priority = 0 then [] else ["priority=" ^ Int.toString priority]) @
              (case batch_deadline of SOME n => ["deadline_s=" ^ IntInf.toString n] | NONE => []) @
-             (case speculative_loading of
+             (case ahead_cap of
                   SOME n => ["speculative_loading=" ^ Int.toString n]
                 | NONE => []))
             (#maxheap tc) (SOME (HolbuildRemoteExec.checkout_id (checkout_root project)))
@@ -336,7 +336,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
            let
              val _ =
                Option.app (fn {wait, ...} => ignore (HolbuildToolchain.time_phase "remote_exec.warm" wait)) warming
-             val (response, timing) = submit_batch false batch
+             val (response, timing) = submit_batch false speculative_loading batch
            in
              (* An accepted batch stays registered even if its announcement fails. *)
              (case response of
@@ -404,12 +404,13 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
         (* Whether a batch of this build finished: --force and --trace-steps
            are then fulfilled, so later exports rebuild only what they force. *)
         val batch_done = ref false
+        datatype batch_export = Exported of {batch : string, has_forced_specs : bool} | ExportFailed of string
         fun export defer skip forced =
           let
             val options =
               if !batch_done then Scheduling.remote_restore_options (#restore_only build_options) build_options
               else build_options
-            val {batch, deferred = held, record, prefetch, exported} =
+            val {batch, deferred = held, record, prefetch, exported, has_forced_specs} =
               HolbuildToolchain.time_phase "action_spec.export"
                 (fn () => HolbuildBuildExecRemoteClient.export_action_specs options tc project plan keys toolchain_key jobs
                             {upload = true, keep_specs = false, local_resumable = not detach, forced = forced,
@@ -433,7 +434,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
             deferred := held;
             pending_record := record;
             prefetch_keys := prefetch;
-            batch
+            Exported {batch = batch, has_forced_specs = has_forced_specs}
           end
         fun batch_keys batch =
           List.mapPartial (fn line => case String.tokens Char.isSpace line of
@@ -697,7 +698,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                                  raise e)
                         end)
           end
-        and submit report settled skip batch =
+        and submit report settled skip {batch, has_forced_specs} =
           case batch_keys batch of
               [] =>
                 (record_pending ();
@@ -712,7 +713,10 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                  end)
             | action_keys =>
                 (case with_log_recovery recover_pending_logs
-                        (fn () => submit_batch (later_wave orelse not (null (!held_back))) batch) of
+                        (fn () =>
+                           (* Forced and traced specs cannot wait for parents on an ahead lease. *)
+                           submit_batch (later_wave orelse not (null (!held_back)))
+                             (if has_forced_specs then NONE else speculative_loading) batch) of
                      (HolbuildRemoteExec.Refused {reason, ...}, timing) =>
                        (HolbuildToolchain.append_timing timing; submit_refused report reason)
                    | (HolbuildRemoteExec.Ok batch_id, timing) =>
@@ -748,10 +752,9 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
           end
         and export_and_submit report defer settled skip forced =
           case with_log_recovery recover_pending_logs (fn () =>
-                 HolbuildRemoteExec.Ok (export defer skip forced)
-                 handle Base.Error reason => HolbuildRemoteExec.Refused {reason = reason, http_status = NONE}) of
-              HolbuildRemoteExec.Ok batch => submit report settled skip batch
-            | HolbuildRemoteExec.Refused {reason, ...} => submit_refused report reason
+                 export defer skip forced handle Base.Error reason => ExportFailed reason) of
+              Exported batch => submit report settled skip batch
+            | ExportFailed reason => submit_refused report reason
       in
         (* The outcomes a restore carried are this plan's alone. *)
         after_remote_build HolbuildStatus.forget_carried_outcomes (fn () =>
