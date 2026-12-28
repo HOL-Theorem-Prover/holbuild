@@ -22,8 +22,8 @@ datatype results =
 
 val stop_grace = Time.fromSeconds 2
 
-(* Without room in the pipe, a write that hasn't begun waits for its reader until its limit, and any
-   write of a stopped call only this long. *)
+(* Without room in the pipe, a write that hasn't begun waits for its reader until its limit, if it has
+   one, or until the call is stopped. Any other write of a stopped call waits only this long. *)
 fun await_reader fd stopped begun limit =
   let
     val writable = OS.IO.pollOut (valOf (OS.IO.pollDesc (Posix.FileSys.fdToIOD fd)))
@@ -31,10 +31,11 @@ fun await_reader fd stopped begun limit =
     fun passed until = Option.getOpt (Option.map (fn at => Time.>= (Time.now (), at)) until, false)
   in
     fn () =>
-      (ignore (OS.IO.poll ([writable], SOME (Time.fromMilliseconds 20)));
-       if isSome (!grace) orelse not (!stopped ()) then ()
+      (if isSome (!grace) orelse not (!stopped ()) then ()
        else grace := SOME (Time.+ (Time.now (), stop_grace));
-       if not (!begun) andalso passed limit orelse passed (!grace) then raise Fail "the call results were not read" else ())
+       if isSome limit andalso not (!begun) andalso (isSome (!grace) orelse passed limit) orelse passed (!grace)
+       then raise Fail "the call results were not read"
+       else ignore (OS.IO.poll ([writable], SOME (Time.fromMilliseconds 20))))
   end
 
 fun put fd wait begun text =
@@ -58,6 +59,8 @@ fun put fd wait begun text =
 fun can_write (File {live, ...}) = !live
   | can_write (Descriptor {live, ...}) = !live
 
+fun file_size fd = Posix.FileSys.ST.size (Posix.FileSys.fstat fd)
+
 fun write_until results limit tag text =
   let
     val frame = HolbuildCallChannel.header tag text ^ text
@@ -66,13 +69,15 @@ fun write_until results limit tag text =
   in
     case results of
         File {fd, live, ending, durable} =>
-          let val start = Posix.IO.lseek (fd, 0, ending)
+          let
+            val start = Posix.IO.lseek (fd, 0, ending)
+            val size_before = file_size fd
           in
             (put fd (fn () => raise Fail "could not write call results") begun frame;
              if durable then Posix.IO.fsync fd else ())
             handle e =>
               (live := false;
-               Posix.FileSys.ftruncate (fd, start);
+               Posix.FileSys.ftruncate (fd, size_before);
                ignore (Posix.IO.lseek (fd, start, Posix.IO.SEEK_SET));
                live := true;
                raise e)
@@ -84,17 +89,18 @@ fun write_until results limit tag text =
 
 fun write results = write_until results NONE
 
-(* A pipe takes a single write of up to PIPE_BUF bytes whole or not at all: 4096 on Linux, 512 on macOS. *)
+(* A pipe takes a single write of up to PIPE_BUF bytes whole or not at all: 4096 on Linux, 512 on macOS.
+   A file can be cut back only if the frame goes to its end. *)
 fun write_whole results limit tag text =
   let
-    fun takes_whole (File _) = true
+    fun takes_whole (File {fd, ending, ...}) = Posix.IO.lseek (fd, 0, ending) = file_size fd
       | takes_whole (Descriptor {fd, ...}) =
           Posix.FileSys.ST.isFIFO (Posix.FileSys.fstat fd) andalso
           size (HolbuildCallChannel.header tag text ^ text) <=
             SysWord.toInt (valOf (Posix.FileSys.fpathconf (fd, "PIPE_BUF")))
   in
     if takes_whole results then write_until results limit tag text
-    else raise Fail ("the results descriptor might keep only part of a " ^ tag ^ " frame")
+    else raise Fail ("the results might keep only part of a " ^ tag ^ " frame")
   end
 
 fun descriptor fd =

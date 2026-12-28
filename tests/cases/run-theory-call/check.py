@@ -153,13 +153,26 @@ def answer(frames: Frames, status: str) -> Frames:
     return frames[1:end]
 
 
-def call(run: Run, where: str, status: str) -> Frames:
-    with results.open("wb") as stream:
+def write_results(command: Callable[[int], list[str]], cwd: Path, status: str, later: bytes = b"") -> Frames:
+    """The answer of a command that writes to a file with LATER after its write position.
+
+    LATER is one repeated byte that ends no frame. The file must keep what the frames don't overwrite.
+    """
+    results.write_bytes(later)
+    with results.open("r+b") as stream:
         fd = stream.fileno()
-        done = subprocess.run(call_command(run, where, fd), cwd=work / where, env=env, pass_fds=(fd,),
-                              capture_output=True, text=True, timeout=60)
+        done = subprocess.run(command(fd), cwd=cwd, env=env, pass_fds=(fd,), capture_output=True, text=True, timeout=60)
     assert done.returncode == (0 if status == "completed" else 1) and not done.stdout, done
+    if later:
+        written = results.read_bytes()
+        frames = written.rstrip(later[:1])
+        assert len(written) == len(later) and later.endswith(written[len(frames):]), written
+        results.write_bytes(frames)
     return answer(frames_written(), status)
+
+
+def call(run: Run, where: str, status: str, later: bytes = b"") -> Frames:
+    return write_results(lambda fd: call_command(run, where, fd), work / where, status, later)
 
 
 def frames_written() -> Frames:
@@ -220,17 +233,15 @@ plain_script = Script("Plain", (), work / "plain-session")
 plain = check(plain_script.path.read_text(), marked, script=plain_script)
 
 
-def reopen(point: str) -> Frames:
+def reopen(point: str, status: str = "completed", later: bytes = b"") -> Frames:
     fields = point_fields(point)
     request.write_text("\n".join([
         "holbuild-call-request-v1", f"handle={point}", f"file={fields['file']}", f"deps={fields['deps']}",
         "entry=ProbeTest.entry", f"arguments={put_blob(b'')}", f"module={module} ProbeTest.pmo", "invocation=test", ""]))
-    with results.open("wb") as stream:
-        fd = stream.fileno()
-        subprocess.run([binary, "--holdir", holdir, "call", "--request", str(request), "--results-fd", str(fd),
-                        "--session-checkpoints", str(plain_script.session)],
-                       cwd=work, env=env, pass_fds=(fd,), check=True, capture_output=True, timeout=60)
-    return answer(frames_written(), "completed")
+    return write_results(
+        lambda fd: [binary, "--holdir", holdir, "call", "--request", str(request), "--results-fd", str(fd),
+                    "--session-checkpoints", str(plain_script.session)],
+        work, status, later)
 
 
 for where in ("warm", "cold"):
@@ -275,14 +286,15 @@ def fill_pipe(stream: BinaryIO, room: int) -> bytes:
 
 
 def spoil_save(run: Run, spoil: Callable[[Path, Path], None],
-               stall: Callable[[BinaryIO], bytes] | None = None) -> tuple[Frames, bool]:
+               stall: Callable[[BinaryIO], bytes] | None = None, wall: int | None = None) -> tuple[Frames, bool]:
     """The frames of a call whose state is spoiled before it is published, and whether the call outlived its answer.
 
-    With `stall`, nothing is read after the answer until the call has ended. Only what `stall` returns may follow then.
+    With `stall`, only that reads after the answer, until the call has ended. Only what it returns may follow then.
+    With `wall`, the solver runs to that limit.
     """
     scratch, resume = work / "spoiled", work / "resume"
     scratch.mkdir()
-    write_request(run, *before(run, "second"), arguments=f"await {resume}")
+    write_request(run, *before(run, "second"), *([f"wall={wall}"] if wall else []), arguments=f"await {resume}")
     reader, writer = os.pipe()
     # A failure here closes the results first, so that the call ends.
     with subprocess.Popen(
@@ -303,14 +315,15 @@ def spoil_save(run: Run, spoil: Callable[[Path, Path], None],
                 saves = list(scratch.rglob(f"{name}.save"))
                 assert len(saves) == 1, saves
                 spoil(saves[0], run.script.session / "checkpoint-store" / point["family"] / f"{name}.gen.lock")
-                resume.touch()
+                if not wall:
+                    resume.touch()
             elif frame[0] == "phases":
                 outlived = process.poll() is None
                 if stall:
                     unread = stall(stream)
                     break
-        assert process.wait(30) == 0 and stream.read() == unread
-    resume.unlink()
+        assert process.wait(30) == (1 if wall else 0) and stream.read() == unread
+    resume.unlink(missing_ok=True)
     shutil.rmtree(scratch)
     return frames, outlived
 
@@ -332,16 +345,38 @@ with ExitStack() as locks:
         locks.close()
         return filler
 
+    def state_saved() -> bool:
+        return any(path.suffix == ".gen" for path in states(plain_script.session) - kept)
+
+    # At the `wall` limit the frame doesn't wait for a reader that comes back a little later.
+    def read_late(stream: BinaryIO) -> bytes:
+        filler = fill_results(stream)
+        until = time.monotonic() + 30
+        while not state_saved():
+            assert time.monotonic() < until, "no state was saved"
+            time.sleep(0.01)
+        time.sleep(1)
+        assert stream.read(len(filler)) == filler
+        return b""
+
     if sys.platform == "linux":
         kept = states(plain_script.session)
         spoil_save(plain, hold_lock, fill_results)
-        assert any(path.suffix == ".gen" for path in states(plain_script.session) - kept), "no state was saved"
+        assert state_saved(), "no state was saved"
+        kept = states(plain_script.session)
+        frames, _ = spoil_save(plain, hold_lock, read_late, wall=10)
+        assert records(answer(frames, "limit")) == ["T | "]
 
 if sys.platform == "linux":
     # A file keeps no part of a frame that the disk has no more room for.
     write_request(plain, *before(plain, "second"))
     env |= {"LD_PRELOAD": str(work / "call-io-faults.so"), "HOLBUILD_TEST_CALL_SHORT_WRITE": "saved"}
     assert records(call(plain, "warm", "completed")) == ["T | "] and saved() == []
+    # With text after the write position, a file gets no state's frame, and a failed frame doesn't cut the text off.
+    later = b"x" * 65536
+    assert records(call(plain, "warm", "completed", later)) == ["T | "] and saved() == []
+    env["HOLBUILD_TEST_CALL_SHORT_WRITE"] = "candidate"
+    assert reopen(point, "failed", later) == []
     del env["LD_PRELOAD"], env["HOLBUILD_TEST_CALL_SHORT_WRITE"]
 
     # `holbuild call` waits with the status for a reader that is late, but not with the state.
