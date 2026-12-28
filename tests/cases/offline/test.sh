@@ -129,6 +129,48 @@ no_requests
 "$HOLBUILD_BIN" context > "$tmpdir/context-online"
 HOLBUILD_OFFLINE=0 run_intercepted --offline context > "$tmpdir/context-offline"
 cmp "$tmpdir/context-online" "$tmpdir/context-offline"
+
+# The legacy run-theory event must carry the same actionable diagnostic as
+# context, even with a parent still pending and an open control pipe.
+early=$tmpdir/early
+mkdir -p "$early/src"
+cp holproject.toml "$early/holproject.toml"
+write_action_theorem "$early" Parent bool parent_true "simp[]"
+write_action_theorem "$early" Child Parent child_true "simp[]"
+(cd "$early" && "$HOLBUILD_BIN" plan --json --skip-checkpoints ChildTheory) > "$tmpdir/early-plan.json"
+cold=$tmpdir/cold-worker
+mkdir "$cold"
+cp -R "$early/src" "$early/holproject.toml" "$cold/"
+link_hol_toolchain_cache "$tmpdir/cold-cache"
+PYTHONPATH="$SCRIPT_DIR/../../lib${PYTHONPATH:+:$PYTHONPATH}" PATH="$blocked_path" \
+  python3 - "$HOLBUILD_BIN" "$tmpdir" "$rev" <<'PYTEST'
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from machine_plan import load_plan
+
+binary, root, rev = sys.argv[1:]
+root = Path(root)
+plan = load_plan((root / "early-plan.json").read_bytes())
+key = next(node["input_key"] for node in plan["nodes"] if node["id"] == "ChildTheory")
+read, write = os.pipe()
+try:
+    result = subprocess.run([binary, "--offline", "--cache-dir", str(root / "cold-cache"),
+                             "run-theory", "--target", "ChildTheory", "--input-key", key,
+                             "--skip-checkpoints", "--late-parent", "ParentTheory", "--control-fd", "0",
+                             "--event-fd", "1"], cwd=root / "cold-worker", stdin=read,
+                            capture_output=True, text=True, timeout=30)
+finally:
+    os.close(read)
+    os.close(write)
+events = [json.loads(line) for line in result.stdout.splitlines()]
+assert result.returncode == 3, (events, result.stderr)
+assert len(events) == 1 and events[0]["type"] == "failed" and events[0]["kind"] == "infra", events
+assert events[0]["detail"].startswith(f"offline: cannot materialize dependency dep at {rev};"), events
+PYTEST
+no_requests
 # A project links the shared checkout offline, but a missing shared checkout
 # is not made from the mirror.
 shared=$HOLBUILD_CACHE/git/checkouts/$(printf %s "$tmpdir/dep" | sha1sum | cut -d' ' -f1)-$rev-v2
