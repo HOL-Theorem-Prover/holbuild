@@ -4174,7 +4174,9 @@ async def test_a_revoked_result_keeps_its_timings_and_deps_heap_only_for_a_cance
         )
     for name in ("a", "b"):
         record = result(name, "failed", "unavailable", deps_heap="local", heap_key="d" * 64)
-        assert (await complete(http, tokens[name], record)).status_code == 200
+        response = await complete(http, tokens[name], record)
+        assert response.status_code == 200
+        assert response.json() == {"accepted": True, "applied": False}
 
     actions = {a["theory"]: a for a in (await batch(http, batch_id))["actions"]}
     assert [(a["state"], a["deps_heap"], a["heap_key"], a["timings"]) for a in (actions["pkg:a"], actions["pkg:b"])] == [

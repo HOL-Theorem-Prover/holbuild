@@ -40,17 +40,17 @@ fun module_index (modules : Actions.module_reference list) =
 fun module_digest index id path =
   Redblackmap.peek (index, (Actions.module_id_hex id, Path.file path))
 
-fun hash_module stop path =
+fun checked_digest stop path =
   HolbuildFileUtil.checked_regular_sha256 stop {source = path, copy_to = NONE}
 
 fun module_inspector stop store =
-  Verify.inspect_with_stamp {store = store, read_id = Verify.read_id, read_sha256 = hash_module stop}
+  Verify.inspect_with_stamp {store = store, read_id = Verify.read_id, read_sha256 = checked_digest stop}
 
 fun verified_size stop inspect ({id, path, digest} : module_source) =
   let
     fun matches {id = actual, sha256} = actual = SOME id andalso sha256 = digest
     fun direct () =
-      case Verify.read_uncached (hash_module stop) path of
+      case Verify.read_uncached (checked_digest stop) path of
           SOME value => if matches value then SOME (Position.toString (OS.FileSys.fileSize path)) else NONE
         | NONE => NONE
   in
@@ -75,8 +75,10 @@ fun publish_using traced on_error remote tc pinned_stores {store, family, handle
     fun remember hash = published := Redblackset.add (!published, hash)
     fun remember_size hash path =
       Cache.remember_blob remote {sha256 = hash, size = Position.toString (OS.FileSys.fileSize path)}
+    val put_blob =
+      if isSome (HolbuildHttp.deadline ()) then Cache.put_blob_uncompressed else Cache.put_blob
     fun upload (path, hash) =
-      case Cache.put_blob remote {hash = hash, src = path} of
+      case put_blob remote {hash = hash, src = path} of
           Backend.Published => ()
         | Backend.AlreadyPresent => ()
         | _ => raise Base.Error "could not publish a saved proof point blob"
@@ -115,6 +117,8 @@ fun publish_using traced on_error remote tc pinned_stores {store, family, handle
        else raise Base.Error "a saved proof point module is absent or changed")
     fun publish_modules module_store sources =
       let
+        val deadline = HolbuildHttp.deadline ()
+        fun bounded work item = HolbuildHttp.with_deadline deadline (fn () => work item)
         fun with_pin f =
           if List.exists (fn held => held = module_store) pinned_stores then f ()
           else LocalCache.with_module_store_pin module_store stop f
@@ -143,18 +147,18 @@ fun publish_using traced on_error remote tc pinned_stores {store, family, handle
                   if isSome (verified_size stop inspect source) then
                     (upload (path, digest); stop (); done := true)
                   else ()
-              in Scheduling.transfer_all send candidates end)
+              in Scheduling.transfer_all (bounded send) candidates end)
         fun publish () =
           let
             val _ = phase "probe_state_head" (fn () =>
-              ProofSetup.parallel_all Scheduling.remote_probe_width probe jobs)
+              ProofSetup.parallel_all Scheduling.remote_probe_width (bounded probe) jobs)
             val missing = List.filter (fn (_, _, done) => not (!done)) jobs
             val uploads = List.filter (isSome o #2) missing
             val _ = phase "probe_state_put" (fn () => transfer uploads)
             fun reuse (source, _, done) = (reuse_module source; done := true)
           in
             phase "probe_state_fetch" (fn () =>
-              Scheduling.transfer_all reuse (List.filter (fn (_, _, done) => not (!done)) missing))
+              Scheduling.transfer_all (bounded reuse) (List.filter (fn (_, _, done) => not (!done)) missing))
           end
         fun record () = List.app (fn ({digest, ...}, _, done) => if !done then remember digest else ()) jobs
       in
@@ -184,7 +188,9 @@ fun publish_using traced on_error remote tc pinned_stores {store, family, handle
             val _ = phase "probe_state_chain" (fn () => ListPair.appEq put (chain, states))
             val _ = publish_modules module_store sources
             val digest = phase "probe_state_generation_blob" (fn () =>
-              let val digest = HolbuildHash.file_sha256 generation
+              let val digest =
+                    if isSome (HolbuildHttp.deadline ()) then checked_digest stop generation
+                    else HolbuildHash.file_sha256 generation
               in put (generation, digest); digest end)
             val heap_role =
               case Actions.probe_deps_heap generation states of
@@ -195,6 +201,7 @@ fun publish_using traced on_error remote tc pinned_stores {store, family, handle
                 map (fn sha => ("state", sha, "")) states @ heap_role @
                 map (fn row => ("module", #digest row, #file row)) modules)
           in
+            stop ();
             case phase "probe_state_manifest" (fn () =>
               Cache.publish_action remote {key = key attempt family reference, text = entry}) of
                 Backend.Published => ()

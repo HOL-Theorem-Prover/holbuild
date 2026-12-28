@@ -17,11 +17,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from remote_exec import app as app_module
 from remote_exec import coordinator as coordinator_module
+from remote_exec.call_work import theory_key
 from remote_exec.coordinator import holds as holds_module
 from remote_exec.coordinator import hosts as hosts_module
 from remote_exec.coordinator import records
 from remote_exec.coordinator import sql
-from remote_exec.coordinator.locality import theory_key
 from remote_exec.coordinator import (
     Coordinator,
     HostReport,

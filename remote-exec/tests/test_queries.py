@@ -38,12 +38,13 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from remote_exec import coordinator as coordinator_module
+from remote_exec.call_work import theory_key
 from remote_exec.coordinator import Coordinator
 from remote_exec.coordinator import call_queries as calls
 from remote_exec.coordinator import calls as call_service
 from remote_exec.coordinator import records as r
 from remote_exec.coordinator import sql
-from remote_exec.coordinator.locality import edit_key, theory_key
+from remote_exec.coordinator.locality import edit_key
 from remote_exec.formats import parse_batch
 
 # The shape of a gate batch: its actions, the first ROOTS of which have no parents, and each later one up to FAN

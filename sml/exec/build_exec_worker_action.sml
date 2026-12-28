@@ -1531,7 +1531,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                     in
                       Option.app (fn deps =>
                         if !cancelled orelse not (Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec) parents) then ()
-                        else if #check_only spec andalso Checkpoints.file_exists stored then
+                        else if Inputs.can_share_checked_preload spec andalso Checkpoints.file_exists stored then
                           Checkpoints.with_store_family_lease store heap
                             (fn () => publish deps (if Checkpoints.file_exists stored then SOME heap else NONE))
                         else publish deps NONE) (#deps checkpoints)
@@ -1862,17 +1862,22 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
             val marked = ProofSetup.probe_points_enabled policy
             val marked_check_only = ProofSetup.checks_only policy andalso marked
             val retains_checked = marked andalso isSome cutoff andalso not (isSome ahead)
+            val share_preload = Inputs.can_share_checked_preload spec
+            val prepare_build = not (isSome edit) andalso share_preload
             fun checked_heap_key () =
               case shared of SOME ctx => #heap_key ctx | NONE => Shared.shared_heap_key tc root action
             val base_context = Cache.toolchain_base_context tc
             val deps_loaded = Checkpoints.deps_loaded_path (Actions.action_checkpoint_base checkpoint_root action) (#deps_key action)
             val local_heap =
-              if retains_checked andalso marked_check_only andalso ProofSetup.saves_progress policy then
+              if retains_checked andalso share_preload andalso (marked_check_only orelse prepare_build) andalso
+                 ProofSetup.saves_progress policy then
                 SOME (LocalBuild.host_heap_location (Checkpoints.share_store cache)
                         (Shared.checked_preload_family (checked_heap_key ())))
               else NONE
-            val placed = Option.mapPartial (fn location =>
-              LocalBuild.restore_local_heap (fn () => ()) location base_context checkpoint_root action) local_heap
+            val placed =
+              if marked_check_only then Option.mapPartial (fn location =>
+                LocalBuild.restore_local_heap (fn () => ()) location base_context checkpoint_root action) local_heap
+              else NONE
             val _ = Actions.capture_deps_heap :=
               (if retains_checked orelse (isSome shared andalso not marked_check_only)
                then Actions.CaptureHeapAndModules else Actions.NoCapture)
@@ -2132,24 +2137,36 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 fun release () =
                   (Option.app (Checkpoints.release_store_family store) previous;
                    Checkpoints.release_store_family store family)
-                fun retain_heap source placed sha =
-                  if Shared.retain_checked_deps_heap local_heap
+                fun retain_heap location source placed sha =
+                  if Shared.retain_checked_deps_heap location
                        {deps_loaded = deps_loaded, source = source, deps_key = #deps_key action, sha = sha, placed = placed,
                         base_state = OS.FileSys.fullPath (HolbuildToolchain.base_state tc), module_store = Base.module_store tc}
-                  then SOME (Option.map #heap local_heap)
+                  then SOME (Option.map #heap location)
                   else NONE
                 (* Only follow the link the shared restore placed before the child ran. *)
                 fun restored_source NONE = deps_loaded
                   | restored_source (SOME path) = if deps_link () = SOME path then path else deps_loaded
                 fun retain_preload () =
                   case !Actions.captured_deps_heap of
-                      SOME sha => retain_heap deps_loaded NONE sha
+                      SOME sha => retain_heap local_heap deps_loaded NONE sha
                     | NONE =>
                         if !Actions.preloaded_deps_heap then NONE
                         else
                           case Option.mapPartial #deps (!restoration) of
-                              SOME {sha, link} => retain_heap (restored_source link) placed sha
+                              SOME {sha, link} =>
+                                retain_heap (if marked_check_only then local_heap else NONE) (restored_source link) placed sha
                             | NONE => if Checkpoints.path_exists deps_loaded then NONE else SOME NONE
+                fun offer_build_preparation slot =
+                  if not (prepare_build andalso ProofSetup.context_checkpoints_enabled policy andalso
+                          Actions.checkpoint_source_reusable policy action) then ()
+                  else Option.app (fn result =>
+                    Shared.Checked.offer_preparation slot
+                      {attempt = attempt_id, spec = spec_sha256, generation = checked_generation} (fn offer =>
+                      case HolbuildCache.publish_blob cache
+                             {hash = spec_sha256, src = OS.Path.concat (root, ".holbuild/action-spec")} of
+                          HolbuildCacheBackend.Published => HolbuildFileUtil.write_text_atomic (result ^ ".prepare") offer
+                        | HolbuildCacheBackend.AlreadyPresent => HolbuildFileUtil.write_text_atomic (result ^ ".prepare") offer
+                        | _ => Base.warn "could not store the marked build's action spec for preparation")) result_file
                 fun publish slot =
                   case cutoff of
                       NONE => ()
@@ -2165,7 +2182,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                           then
                             case retain_preload () of
                                 SOME preload_family =>
-                                  (ignore (Shared.Checked.write slot
+                                  (if Shared.Checked.write slot
                                   {generation = checked_generation, carry_previous = true, attempt = attempt_id,
                                    inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE, edit_scan_failures = NONE}
                                                     (!marked_spec) spec (valOf (#deps checkpoints))),
@@ -2175,7 +2192,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                                    declaration_ends = map #2 (#spans (#declarations checkpoints)),
                                    theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = evidence,
                                    points = points, deps_output_key = deps_output_key, heap_key = checked_heap_key (),
-                                   timeouts = ProofSetup.proof_timeouts policy, preload_family = preload_family});
+                                   timeouts = ProofSetup.proof_timeouts policy, preload_family = preload_family}
+                                   then offer_build_preparation slot else ();
                                    Option.app (fn ({request, emit, ...} : Edit.observer) =>
                                      if not (#prepare request andalso ProofSetup.context_checkpoints_enabled policy andalso
                                              Actions.checkpoint_source_reusable policy action) orelse

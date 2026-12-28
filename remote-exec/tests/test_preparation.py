@@ -10,10 +10,13 @@ from dataclasses import replace
 from pathlib import Path
 from typing import IO
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import pytest
+
+from remote_exec.worker import preparation, runner, telemetry
+from remote_exec.worker.client import Claim
 from remote_exec.worker.preparation import PreparationSource
-from remote_exec.worker import runner, telemetry
 from remote_exec.worker.runner import wait_for_memory
 from remote_exec.worker.telemetry import (
     CheckMemory,
@@ -63,6 +66,222 @@ def test_only_one_idle_ordinary_loop_prepares_and_a_new_edit_can_stop_it(
     assert preparation["retained"] == [{"file": SOURCE, "state": SAVED, "host": "home", "bytes": 4096}]
     assert not list(h.cache.glob("checkpoint-store/checked-index.lease/*/.retain-*"))
     assert h.lease_free()
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_failed_edit_marker_invalidates_a_build_offer(
+    preparation_host: PreparationHost,
+    capsys: pytest.CaptureFixture[str],
+    running: bool,
+) -> None:
+    h = preparation_host
+    producer, consumer = h.queue("check", checks_only=True), h.queue("ordinary")
+    edit = h.edit()
+    trace = edit.trace
+    assert trace is not None and trace.file is not None and trace.created_us is not None
+    build = Claim(attempt_token=str(uuid4()), spec_sha256=h.spec, input_key="6" * 64, theory=trace.file, lease_s=60)
+    source = PreparationSource(SOURCE, "accepted", h.spec, f"{trace.created_us * 1000 - 1:024d}")
+    producer.offer_build(build, source, 3072)
+    if running:
+        consumer.start(h.releases)
+        wait_for_file(h.started)
+
+    with (
+        patch("tempfile.NamedTemporaryFile", side_effect=OSError(errno.ENOSPC, "disk full")),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        producer.begin(edit)
+
+    if running:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if '"reason": "newer_request"' in capsys.readouterr().err:
+                break
+            time.sleep(0.005)
+        else:
+            pytest.fail("the superseded build preparation kept running")
+        assert h.lease_free()
+    else:
+        consumer.start(h.releases)
+        with preparation_running_lock(consumer.directory).open("r") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert not h.started.exists()
+
+
+def test_failed_build_marker_stops_a_running_edit(preparation_host: PreparationHost) -> None:
+    h = preparation_host
+    producer, consumer = h.queue("check", checks_only=True), h.queue("ordinary")
+    edit = h.edit()
+    trace = edit.trace
+    assert trace is not None and trace.file is not None and trace.created_us is not None
+    h.enqueue(producer, edit)
+    consumer.start(h.releases)
+    wait_for_file(h.started)
+    build = Claim(attempt_token=str(uuid4()), spec_sha256=h.spec, input_key="6" * 64, theory=trace.file, lease_s=60)
+    source = PreparationSource(SOURCE, "accepted", h.spec, f"{trace.created_us * 1000 + 1:024d}")
+
+    with patch("tempfile.NamedTemporaryFile", side_effect=OSError(errno.ENOSPC, "disk full")):
+        producer.offer_build(build, source, 3072)
+
+    assert h.terminal(edit)["reason"] == "newer_request"
+    assert h.lease_free()
+
+
+@pytest.mark.parametrize("build_is_newer", [False, True])
+def test_build_offer_from_a_check_worker_matches_the_checked_index_order(
+    preparation_host: PreparationHost,
+    build_is_newer: bool,
+) -> None:
+    h = preparation_host
+    producer = h.queue("check", checks_only=True)
+    consumer = h.queue("ordinary")
+    edit = h.edit()
+    h.enqueue(producer, edit)
+    trace = edit.trace
+    assert trace is not None and trace.file is not None and trace.created_us is not None
+    # The build was ready first. Its checked-index stamp can still be newer than the edit's.
+    driver_started = trace.created_us * 1000 + (1 if build_is_newer else -1)
+    build = Claim(
+        attempt_token=str(uuid4()),
+        spec_sha256=h.spec,
+        input_key="6" * 64,
+        theory=trace.file,
+        lease_s=60,
+        trace=replace(trace, file=None, created_us=None, ready_us=trace.created_us - 1),
+    )
+    producer.offer_build(build, PreparationSource(SOURCE, "accepted", h.spec, f"{driver_started:024d}"), 3072)
+    assert (not list(consumer.pending.iterdir())) == build_is_newer
+    producer.start(h.releases)
+    assert not h.started.exists()
+    consumer.start(h.releases)
+    wait_for_file(h.started)
+    consumer.stop_for_claim(None)
+    consumer.close()
+    assert h.lease_free()
+    assert h.terminal(edit)["reason"] == ("newer_request" if build_is_newer else "foreground")
+    assert {invocation for invocation, _ in h.sink.preparations} == {str(edit.call_id)}
+
+
+def test_edit_preparation_spool_remains_usable_by_the_previous_release(preparation_host: PreparationHost) -> None:
+    h = preparation_host
+    producer = h.queue("check", checks_only=True)
+    consumer = h.queue("ordinary")
+    edit = h.edit()
+    h.enqueue(producer, edit)
+    (job,) = producer.pending.iterdir()
+    marker = producer.latest / job.name
+    trace = edit.trace
+    assert trace is not None and trace.file is not None and trace.created_us is not None
+
+    # The previous release parses these marker columns as integers and requires both JSON fields.
+    columns = marker.read_text().split()
+    assert tuple(map(int, columns[:-1])) == (trace.created_us, trace.leased_us)
+    assert columns[-1] == str(edit.attempt_token)
+    saved = json.loads(job.read_text())
+    assert (saved["created_us"], saved["leased_us"]) == (trace.created_us, trace.leased_us)
+
+    build = Claim(attempt_token=str(uuid4()), spec_sha256=h.spec, input_key="6" * 64, theory=trace.file, lease_s=60)
+    generation = f"{trace.created_us * 1000 + 1:024d}"
+    producer.offer_build(build, PreparationSource(SOURCE, "accepted", h.spec, generation), 3072)
+    assert marker.read_text().split() == columns
+    assert not job.exists()
+
+    # Simulate the previous worker accepting an edit and leaving its original disk format behind.
+    replacement = h.edit()
+    later = replacement.trace
+    assert later is not None and later.created_us is not None and later.created_us > trace.created_us
+    saved.pop("build_generation", None)
+    saved.update(
+        call=str(replacement.call_id),
+        token=str(replacement.attempt_token),
+        created_us=later.created_us,
+        leased_us=later.leased_us,
+    )
+    staged = marker.with_name(".old-worker")
+    staged.write_text(f"{later.created_us} {later.leased_us} {replacement.attempt_token}\n")
+    staged.replace(marker)
+    staged = job.with_name(".old-worker")
+    staged.write_text(json.dumps(saved))
+    staged.replace(job)
+
+    consumer.start(h.releases)
+    wait_for_file(h.started)
+    consumer.stop_for_claim(None)
+    assert h.terminal(replacement)["reason"] == "foreground"
+    assert h.lease_free()
+
+
+@pytest.mark.parametrize("build_started", [False, True])
+def test_edit_preparation_goes_before_build_preparation(
+    preparation_host: PreparationHost,
+    build_started: bool,
+) -> None:
+    h = preparation_host
+    first, second = h.queue("first"), h.queue("second")
+    edit = h.edit()
+    assert edit.trace is not None
+    build = Claim(
+        attempt_token=str(uuid4()),
+        spec_sha256=h.spec,
+        input_key="6" * 64,
+        theory="pkg:build",
+        lease_s=60,
+        trace=replace(edit.trace, file=None, created_us=None),
+    )
+    first.offer_build(build, PreparationSource(SOURCE, "accepted", h.spec, "1" * 24), 3072)
+    if build_started:
+        first.start(h.releases)
+        wait_for_file(h.started)
+        h.started.unlink()
+    h.enqueue(second, edit)
+    if not build_started:
+        second.start(h.releases)
+    wait_for_file(h.started)
+    (first if build_started else second).stop_for_claim(None)
+    assert h.terminal(edit)["reason"] == "foreground"
+
+
+def test_unclaimed_build_offer_expires_on_its_own(
+    preparation_host: PreparationHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = preparation_host
+    loop = h.queue("idle")
+    trace = h.edit().trace
+    assert trace is not None
+    scanned, advance, removed = threading.Event(), threading.Event(), threading.Event()
+    owner = threading.get_ident()
+
+    def now_us() -> int:
+        if advance.is_set():
+            return trace.leased_us + 5_000
+        if threading.get_ident() != owner:
+            scanned.set()
+        return trace.leased_us
+
+    unlink = Path.unlink
+
+    def observe_unlink(path: Path, missing_ok: bool = False) -> None:
+        unlink(path, missing_ok=missing_ok)
+        if path.parent == loop.directory / "build-pending" and not path.name.startswith("."):
+            removed.set()
+
+    monkeypatch.setattr(preparation, "now_us", now_us)
+    monkeypatch.setattr(preparation, "_BUILD_PREPARATION_TTL_US", 1_000)
+    monkeypatch.setattr(Path, "unlink", observe_unlink)
+    build = Claim(
+        attempt_token=str(uuid4()),
+        spec_sha256=h.spec,
+        input_key="6" * 64,
+        theory="pkg:build",
+        lease_s=60,
+        trace=replace(trace, file=None, created_us=None),
+    )
+    loop.offer_build(build, PreparationSource(SOURCE, "accepted", h.spec, "1" * 24), 3072)
+    assert scanned.wait(5)
+    advance.set()
+    assert removed.wait(5)
+    assert not h.started.exists()
 
 
 def test_a_drain_stops_running_and_never_started_work(preparation_host: PreparationHost) -> None:
@@ -119,7 +338,7 @@ def test_close_returns_when_a_receipt_send_outlasts_the_budget(
     h = preparation_host
     loop = h.queue("draining")
     h.enqueue(loop, h.edit())
-    monkeypatch.setattr("remote_exec.worker.preparation._CLOSE_REPORT_RETRY_S", 0.075)
+    monkeypatch.setattr("remote_exec.worker.preparation_reports._CLOSE_REPORT_RETRY_S", 0.075)
     report = loop.coordinator.report_preparation
     blocked, release = threading.Event(), threading.Event()
 
@@ -182,7 +401,7 @@ def test_close_retries_disk_reports_after_lock_contention_and_timeout(
             retry_time = now() + seconds
             fcntl.flock(sibling, fcntl.LOCK_UN)
 
-        monkeypatch.setattr("remote_exec.worker.preparation.time", Mock(wraps=time, monotonic=now, sleep=sleep))
+        monkeypatch.setattr("remote_exec.worker.preparation_reports.time", Mock(wraps=time, monotonic=now, sleep=sleep))
         loop.coordinator.drain.stop.set()
         loop.close()
 
@@ -513,7 +732,7 @@ def test_drain_revokes_queued_wishes_when_disk_is_full(
     report_time = 0.0
     limits: list[float] = []
     monkeypatch.setattr(
-        "remote_exec.worker.preparation.time",
+        "remote_exec.worker.preparation_reports.time",
         Mock(wraps=time, monotonic=lambda: time.monotonic() + report_time),
     )
 
@@ -561,7 +780,7 @@ def test_a_failed_terminal_write_releases_the_slot_and_reports_the_retained_stat
     failed = False
     report_time = 0.0
     monkeypatch.setattr(
-        "remote_exec.worker.preparation.time",
+        "remote_exec.worker.preparation_reports.time",
         Mock(wraps=time, monotonic=lambda: time.monotonic() + report_time),
     )
 
@@ -613,7 +832,7 @@ def test_close_sends_all_disk_receipts_after_a_slow_success(
     limits: list[float] = []
     report_time = 0.0
     monkeypatch.setattr(
-        "remote_exec.worker.preparation.time",
+        "remote_exec.worker.preparation_reports.time",
         Mock(wraps=time, monotonic=lambda: time.monotonic() + report_time),
     )
 

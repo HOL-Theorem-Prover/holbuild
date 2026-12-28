@@ -107,10 +107,18 @@ fun drive maxheap (limit, floor, preparation) spec_digest attempt =
         fun emit "saved" text = (deliver "family" family; deliver "saved" text)
           | emit tag text = deliver tag text
         val _ = case #target request of HolbuildCallRequest.Saved _ => deliver "family" family | _ => ()
+        fun deadline_text NONE = "-"
+          | deadline_text (SOME until) = LargeInt.toString (Time.toMicroseconds until)
+        val before_bridge : HolbuildCallWorker.before_bridge option =
+          if OS.Process.getEnv "HOLBUILD_CALL_BEFORE_SAVES" = SOME "1" then
+            SOME {terminal = fn until => fn status => send "terminal-before" (deadline_text until ^ "\n" ^ status),
+                  saved = fn until => fn line => Channel.send_final_frame channel until "optional-before"
+                    (deadline_text until ^ "\n" ^ family ^ "\n" ^ line)}
+          else NONE
       in
         ignore (HolbuildCallWorker.run_fleet toolchain spec request
           {remote = remote, attempt = attempt, checkout = checkout, lost = fn () => Channel.disconnected channel,
-           admit = admit, emit = emit})
+           admit = admit, emit = emit, before_bridge = before_bridge})
       end
     fun prepare next_charge_mb =
       let

@@ -5,6 +5,7 @@ from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from datetime import timedelta
 from itertools import islice
 from uuid import UUID
 
@@ -14,6 +15,7 @@ import pytest
 import sqlalchemy as sa
 
 from remote_exec import coordinator as coordinator_module
+from remote_exec.call_work import CallClaim
 from remote_exec.coordinator import Claim, ClaimCtx, ClaimWaiter, Coordinator, Wake, _claim_rank, sql
 from remote_exec.coordinator.hosts import HostReport
 from remote_exec.formats import parse_batch
@@ -515,6 +517,50 @@ async def test_a_delivered_wake_reaches_a_worker_that_can_claim(
             assert changed and leased is not None and leased.batch_id == batch
             assert not parked.done()
             parked.cancel()
+
+
+@pytest.mark.parametrize("tier", ["standard", "high"])
+async def test_disconnected_mixed_claim_passes_build_wake_to_another_host(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, monkeypatch: pytest.MonkeyPatch, tier: str,
+) -> None:
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
+    coordinator.settings.warm_workers = 0
+    if tier == "high":
+        await submit(http, ["target"], probe="false")
+        token = await claim_named(http, "target")
+        await complete_built(http, cache, token, "target", peak_rss_mb="5000")
+    tiers = ["high", "standard"]
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    first_host = make_host_report("first", rank=1)
+    second_host = make_host_report("second", rank=2)
+    for host in (first_host, second_host):
+        coordinator.report_host(host)
+        coordinator.report_worker(host.id, host.id, tiers)
+
+    delivered: asyncio.Future[Wake | None] | None = None
+
+    async def mixed_claim(host: HostReport) -> Claim | CallClaim | None:
+        async def disconnected() -> bool:
+            return host == first_host and delivered is not None and delivered.done()
+
+        return await coordinator.claim_work(
+            tiers, host.id, 30, disconnected, host=host, arrived=now, ahead=False, kind="ordinary", accept_calls=True,
+        )
+
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        first = group.create_task(mixed_claim(first_host))
+        await wait_until(lambda: len(coordinator.claim_waiters) == 1, 2)
+        delivered = coordinator.claim_waiters[0].wake
+        second = group.create_task(mixed_claim(second_host))
+        await wait_until(lambda: len(coordinator.claim_waiters) == 2, 2)
+        now += timedelta(seconds=16)
+        batch = UUID(await submit(http, ["target"], probe="false"))
+        assert await first is None
+        wake = delivered.result()
+        assert wake is not None and wake.tier == tier
+        leased = await second
+        assert isinstance(leased, Claim) and leased.batch_id == batch
 
 
 @pytest.mark.parametrize("outcome", ["peer", "rollback", "packing-line", "deferral"])

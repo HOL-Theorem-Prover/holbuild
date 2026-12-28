@@ -121,6 +121,9 @@ def run(mode, session, text, *flags, resume=None, expected=0, only=("--failed-pr
                    expected=expected, stdin=stdin)
     events = [json.loads(line) for line in out.splitlines()]
     kinds = [event["type"] for event in events]
+    if "outline_ready" in kinds:
+        assert kinds.count("outline_ready") == 1, events
+        assert kinds.index("deps_loaded") < kinds.index("outline_ready") < kinds.index("verdict"), events
     if "failed_prefix_saved" in kinds:
         assert kinds.index("failed_prefix_saved") < kinds.index("failed"), events
     digest = hashlib.sha256(text.encode()).hexdigest()
@@ -168,6 +171,7 @@ for mode, follow in ((full, full_with_descriptor), (cold, saved)):
     os.close(writer)
     assert ("outline_ready" in events) == (mode is full), events
     assert events["verdict"]["failure"] == "proof", events
+    assert events["verdict"]["proof_failure"]["theorem"] == "second", events
     assert_saved(events, failed)
 
     # Later runs start there: one that passes, one that breaks off outside a

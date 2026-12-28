@@ -44,8 +44,8 @@ from helpers import (
 
 from remote_exec import coordinator as coordinator_module
 from remote_exec.formats import Result
+from remote_exec.call_work import theory_key
 from remote_exec.coordinator import records, sql
-from remote_exec.coordinator.locality import theory_key
 from remote_exec.coordinator import (
     CLAIM_RECHECK_SECONDS, ClaimWaiter, Coordinator, HostReport, RankEntry, Ranking, Wake, _claim_rank,
 )

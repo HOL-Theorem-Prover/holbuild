@@ -1,6 +1,8 @@
 from collections.abc import Iterable
 from datetime import datetime
 
+from remote_exec.call_work import theory_key
+
 HOST_LOCALITY_KEYS = 2048
 HOST_KEYS_SECONDS = 1800
 MAX_THEORY_DEPS = 10_000
@@ -77,10 +79,6 @@ class LocalityIndex:
     def forget_host(self, host_id: str) -> dict[str, None]:
         del self.keys_seen[host_id]
         return self.host_keys.pop(host_id)
-
-
-def theory_key(theory: str, checkout: str | None) -> str:
-    return theory if checkout is None else f"{theory} {checkout}"
 
 
 def edit_key(theory: str, checkout: str) -> str:

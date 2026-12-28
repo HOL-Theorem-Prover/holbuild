@@ -1020,10 +1020,11 @@ local
             {probe_inputs = Base.probe_attempt_id (), plumbing = [], probe_attempt = "", lease = ""}
             {directory = directory, locations = locations, placeholders = placeholders,
              statement = fn () => HolbuildCallReplay.statement_file NONE directory statement,
-             save_points = false, from_start = not warm, kept = fn () => SOME kept}
+             save_points = false, save_before = NONE, from_start = not warm, kept = fn () => SOME kept}
             (fn {chain, script, setup, points = _, restored = _, deps_heap = _, modules = _} =>
               launch {directory = #stage staged, state = Toolchain.base_state tc, chain = chain,
-                      environment = #environment staged, script = script, setup = setup, publish = fn () => []})))
+                      environment = #environment staged, script = script, setup = setup,
+                      publish = fn () => [], publish_before = NONE})))
     end
 
   fun execute_preparation root emit check request (resolved as {tc, descriptor, source, action, ...} : resolved) =

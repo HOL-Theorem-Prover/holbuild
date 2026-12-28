@@ -143,6 +143,14 @@ Theory Replay
 Ancestors bool
 
 val probe_replay_state = ref 0;
+val _ =
+  if isSome (OS.Process.getEnv "HOLBUILD_TEST_BEFORE_READ_ONLY") then
+    let
+      val root = OS.Path.dir (valOf (OS.Process.getEnv "HOLBUILD_CALL_DIR"))
+      val light = OS.Path.concat (root, "light/points")
+      val points = if OS.FileSys.access (light, []) then light else OS.Path.concat (root, "points")
+    in Posix.FileSys.chmod (points, Posix.FileSys.S.flags [Posix.FileSys.S.irusr, Posix.FileSys.S.ixusr]) end
+  else ();
 
 Theorem repeated:
   T /\ T
@@ -256,6 +264,65 @@ HOLBUILD_PROBE_LEASE=b0928cb2-9fbd-43ee-8621-c113732595bc worker retained "$spec
 expect_exec_action retained 0 "status=built"
 printf '%s\n' "$(block_of retained)" > "$tmpdir/retained.handles"
 
+# A handle from one revision must remain usable through a checked edit.
+cat > "$project/src/OverlapScript.sml" <<'SML'
+Theory Overlap
+Ancestors bool
+
+Theorem prefix:
+  T
+Proof
+  simp[]
+QED
+
+Theorem edited:
+  T
+Proof
+  ALL_TAC >> cheat
+QED
+SML
+exec_action_client action-spec --upload --probes-may-follow --checkpoint-seconds 0 \
+  OverlapTheory > "$tmpdir/overlap.batch"
+spec_overlap=$(action_field "$tmpdir/overlap.batch" marked:OverlapTheory 4)
+overlap_checkout=$(printf overlap | sha256sum | cut -d' ' -f1)
+HOLBUILD_PROBE_LEASE=87135b47-294b-48b0-9ccd-4fd840ed499e \
+  worker overlap "$spec_overlap" --checkout "$overlap_checkout" --cone-records
+expect_exec_action overlap 0 "status=built"
+block_of overlap > "$tmpdir/overlap.handles"
+
+# The option and file exclusions are part of the checked ActionSpec.
+printf 'test input\n' > "$tmpdir/option-input"
+printf 'declared input\n' > "$project/src/before-input.txt"
+for option in scratch tool-cache extra-input extra-output; do
+  options=()
+  case "$option" in
+    scratch) options=(--scratch-input "$tmpdir/option-input") ;;
+    tool-cache) options=(--tool-cache before-calls) ;;
+  esac
+  {
+    printf '%s\n' 'Theory BeforeInput' 'Ancestors bool' '' "(* $option *)"
+    if [[ $option == extra-input ]]; then
+      printf '%s\n' 'fun holbuild_extra_deps (_ : string list) = ()' \
+        'val _ = holbuild_extra_deps ["before-input.txt"];'
+    elif [[ $option == extra-output ]]; then
+      printf '%s\n' 'fun holbuild_extra_outputs (_ : string list) = ()' \
+        'val _ = holbuild_extra_outputs ["before-output.txt"];'
+    fi
+    printf '%s\n' 'Theorem input_point:' '  T' 'Proof' '  cheat' 'QED'
+    if [[ $option == extra-output ]]; then
+      printf '%s\n' 'val _ = TextIO.closeOut (TextIO.openOut "before-output.txt");'
+    fi
+  } > "$project/src/BeforeInputScript.sml"
+  name=before-$option
+  exec_action_client action-spec --upload --probes-may-follow "${options[@]}" BeforeInputTheory > "$tmpdir/$name.batch"
+  spec=$(action_field "$tmpdir/$name.batch" marked:BeforeInputTheory 4)
+  [[ -n $spec ]] || { cat "$tmpdir/$name.batch" >&2; exit 1; }
+  HOLBUILD_PROBE_LEASE=763a5197-a698-4f7a-a110-0539fcd9fd44 worker "$name" "$spec"
+  expect_exec_action "$name" 0 "status=built"
+  block_of "$name" > "$tmpdir/$name.handles"
+  printf '%s\n' "$spec" > "$tmpdir/$name.spec"
+done
+
 # A different revision of the same script must not reuse the old location.
 cp "$project/src/AScript.sml" "$tmpdir/A.original"
 cat >> "$project/src/AScript.sml" <<'SML'
@@ -300,6 +367,7 @@ struct
       val _ =
         case arguments of
             "slow" => OS.Process.sleep (Time.fromSeconds 4)
+          | "wait-for-refresh" => OS.Process.sleep (Time.fromSeconds 34)
           | "private" =>
               let
                 val input = TextIO.openIn "files/input.save"
@@ -311,7 +379,21 @@ struct
       val text = ref (explode "val _ = (FleetTest.observation := !probe_replay_state; probe_replay_state := 100);")
       fun read () = case !text of [] => NONE | c :: rest => (text := rest; SOME c)
       val _ = PolyML.compiler (read, []) ()
-    in emit {checked = false, text = Int.toString (!observation) ^ ":" ^ Parse.term_to_string term} end
+      fun fail_after_save () =
+        let
+          val directory = valOf (OS.Process.getEnv "HOLBUILD_CALL_DIR")
+          val ticket = OS.Path.concat (directory, "before-0")
+          val until = Time.+ (Time.now (), Time.fromSeconds 10)
+          fun wait () =
+            if OS.FileSys.access (ticket, [OS.FileSys.A_READ]) then raise Fail "solver changed the reference"
+            else if Time.>= (Time.now (), until) then raise Fail "the checkpoint writer did not finish"
+            else (OS.Process.sleep (Time.fromMilliseconds 20); wait ())
+        in wait () end
+      val _ = if arguments = "mutate-and-fail" then fail_after_save () else ()
+    in
+      emit {checked = false, text = Int.toString (!observation) ^ ":" ^ Parse.term_to_string term};
+      if arguments = "lock-then-fail" then raise Fail "solver changed the reference" else ()
+    end
   fun needs_dependency ({arguments, emit, ...} : HolbuildCall.input) =
     let
       val _ = List.app (fn name => OS.FileSys.mkDir
@@ -368,13 +450,121 @@ expect_exec_action compile-call 0 "status=built"
 exec_action_client run-action --fetch-only --outputs-dir "$tmpdir/compiled" "${producer[@]}" > "$tmpdir/compile-call.fetch"
 require_grep "^HOL:boolTheory $module_key cached$" "$tmpdir/compile-call.fetch"
 cp "$tmpdir/compiled/HOL/boolTheory/FleetTest.pmo" "$tmpdir/FleetTest.pmo"
+
+cat > "$project/src/PrepareScript.sml" <<'SML'
+Theory Prepare
+Ancestors bool
+
+Theorem slow:
+  T
+Proof
+  (fn goal => (OS.Process.sleep (Time.fromMilliseconds 300); ALL_TAC goal)) >> simp[]
+QED
+
+Theorem target:
+  T
+Proof
+  simp[]
+QED
+SML
+cat > "$project/src/WithOutputLib.sig" <<'SML'
+signature WithOutputLib = sig val source : string end
+SML
+cat > "$project/src/WithOutputLib.sml" <<'SML'
+structure WithOutputLib :> WithOutputLib =
+struct
+  val source = OS.Path.concat (Posix.FileSys.getcwd (), "WithOutputScript.sml")
+end
+SML
+cat > "$project/src/WithOutputScript.sml" <<'SML'
+Theory WithOutput
+Ancestors bool
+Libs WithOutputLib
+
+fun holbuild_extra_outputs (_ : string list) = ();
+val _ = holbuild_extra_outputs ["replayed.csv"];
+val _ =
+  let val input = TextIO.openIn WithOutputLib.source
+      val text = TextIO.inputAll input before TextIO.closeIn input
+      val out = TextIO.openOut "replayed.csv"
+  in TextIO.output (out, text); TextIO.closeOut out end;
+
+Theorem target:
+  T
+Proof
+  simp[]
+QED
+SML
+exec_action_client action-spec --upload --probes-may-follow --checkpoint-seconds 3600 \
+  PrepareTheory WithOutputTheory > "$tmpdir/preparation.batch"
+spec_prepare=$(action_field "$tmpdir/preparation.batch" marked:PrepareTheory 4)
+spec_output=$(action_field "$tmpdir/preparation.batch" marked:WithOutputTheory 4)
+lease_prepare=41fae0b5-7beb-4730-a417-65d837036cac
+lease_output=51fae0b5-7beb-4730-a417-65d837036cac
+HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 HOLBUILD_PROBE_LEASE=$lease_prepare \
+  worker prepare "$spec_prepare" --checkout kept
+expect_exec_action prepare 0 "status=built"
+HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 HOLBUILD_PROBE_LEASE=$lease_output \
+  worker with-output "$spec_output" --checkout kept
+expect_exec_action with-output 0 "status=built"
+[[ ! -e $tmpdir/with-output.result.prepare ]]
+
+# A marked check and its follow-up call must use their own staged inputs.
+cat > "$project/src/ConfigLib.sig" <<'SML'
+signature ConfigLib = sig val staged : bool end
+SML
+cat > "$project/src/ConfigLib.sml" <<'SML'
+structure ConfigLib :> ConfigLib =
+struct
+  val staged = OS.FileSys.access ("config.txt", [])
+end
+SML
+cat > "$project/src/ConfigScript.sml" <<'SML'
+Theory Config
+Ancestors bool
+Libs ConfigLib
+
+val _ = print ("config staged: " ^ Bool.toString ConfigLib.staged ^ "\n");
+val _ = if ConfigLib.staged = OS.FileSys.access ("config.txt", []) then ()
+        else raise Fail "dependency heap saw different staged inputs";
+
+Theorem target:
+  T
+Proof
+  simp[]
+QED
+SML
+exec_action_client action-spec --upload --probes-may-follow --checkpoint-seconds 3600 \
+  ConfigTheory > "$tmpdir/no-config.batch"
+config_cache=$tmpdir/worker-config
+config_cwd=$tmpdir/cwd-config
+link_hol_toolchain_cache "$config_cache"
+mkdir -p "$config_cwd"
+HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 run_exec_action_worker no-config "$config_cache" \
+  "$(action_field "$tmpdir/no-config.batch" marked:ConfigTheory 4)" "$config_cwd" --checkout kept
+expect_exec_action no-config 0 "status=built"
+require_grep '^config staged: false$' <(log_of no-config)
+compgen -G "$config_cache/checkpoint-store/probe-deps-*/deps_loaded.save" > /dev/null
+
+printf '%s\n' '[actions.ConfigTheory]' 'extra_inputs = ["src/config.txt"]' >> "$project/holproject.toml"
+touch "$project/src/config.txt"
+exec_action_client action-spec --upload --check-only --probes-may-follow --checkpoint-seconds 3600 \
+  ConfigTheory > "$tmpdir/config.batch"
+spec_config=$(action_field "$tmpdir/config.batch" marked:ConfigTheory 4)
+lease_config=61fae0b5-7beb-4730-a417-65d837036cac
+HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 HOLBUILD_PROBE_LEASE=$lease_config \
+  run_exec_action_worker config "$config_cache" "$spec_config" "$config_cwd" --checkout kept
+expect_exec_action config 0 "status=built"
+require_grep '^config staged: true$' <(log_of config)
+
 use_call_cache=$tmpdir/call-worker
 link_hol_toolchain_cache "$use_call_cache"
 time PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
   timeout 300 python3 "$SCRIPT_DIR/check_calls.py" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$remote_url" "$tmpdir" \
     "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" "$spec_retained" "$spec_passing" \
-    "$spec_install_first"
-discard_workers replay passing retained changed replaced-parent
+    "$spec_install_first" "$spec_overlap" "$spec_prepare" "$lease_prepare" "$spec_output" "$lease_output" "$spec_config" "$lease_config"
+discard_workers replay passing retained changed replaced-parent overlap before-scratch before-tool-cache \
+  before-extra-input before-extra-output prepare with-output config
 cleanup_temp_dir "$use_call_cache" 0
 cleanup_temp_dir "$tmpdir/local-replay" 0
 

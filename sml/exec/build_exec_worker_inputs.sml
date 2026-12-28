@@ -385,6 +385,11 @@ fun verify_action_spec_for fleet (spec : action_spec) =
 
 val verify_action_spec = verify_action_spec_for true
 
+(* The shared heap key omits these files, which a dependency load can capture. *)
+fun can_share_checked_preload (spec : action_spec) =
+  null (#inputs spec) andalso null (#scratch_inputs spec) andalso
+  not (isSome (#tool_cache spec)) andalso null (#extra_outputs spec)
+
 (* The extra-inputs key the build plan records for checkpoint keys, from the
    extra-input lines of the action text, which name the same bytes. *)
 fun spec_inputs_key (spec : action_spec) =
