@@ -13,10 +13,27 @@ module_bytes = checkpoint_bytes = 0
 listings = []
 writer_root = f'"{module_store.parent.parent}/module-writer-'
 writer_links = sha1sum_calls = 0
+actions = checkpoint_store.parent / "actions"
+seeded_action = f"{actions}/" + "0" * 60
+legacy_stamps = f"{checkpoint_store.parent}/action-manifest-stats"
+legacy_temp = f"{checkpoint_store.parent}/.action-manifest-stats."
+stamp_calls = stamp_renames = stamp_read = stamp_written = unrelated_calls = 0
 for trace in run.parent.glob(f"{run.name}.trace.*"):
     with trace.open() as log:
         for line in log:
             timestamp, syscall = line.split(maxsplit=1)
+            if path == "manifest-stats":
+                if seeded_action in syscall or (syscall.startswith("getdents64(") and f"<{actions}>" in syscall):
+                    unrelated_calls += 1
+                if "/manifest.stat-v1" in syscall or "/.manifest.stat-v1." in syscall or legacy_stamps in syscall or legacy_temp in syscall:
+                    stamp_calls += 1
+                    count = re.search(r" = (\d+)$", syscall)
+                    if count and syscall.startswith("read("):
+                        stamp_read += int(count[1])
+                    if count and syscall.startswith("write("):
+                        stamp_written += int(count[1])
+                    if syscall.startswith(("rename(", "renameat(", "renameat2(")) and syscall.rstrip().endswith('manifest.stat-v1") = 0'):
+                        stamp_renames += 1
             if syscall.startswith("getdents64("):
                 count = re.search(r" = (\d+)$", syscall)
                 if count and f"<{module_store}>" in syscall:
@@ -37,6 +54,13 @@ for trace in run.parent.glob(f"{run.name}.trace.*"):
 
 if published is None:
     sys.exit(f"{run}: trace did not record result publication")
+if path == "manifest-stats":
+    print(f"{run.name}: {stamp_calls} stamp syscalls, {stamp_read} bytes read, "
+          f"{stamp_written} bytes written, {stamp_renames} stamps published, "
+          f"{unrelated_calls} unrelated action syscalls")
+    if unrelated_calls or stamp_renames != 1 or stamp_calls > 12 or not (0 < stamp_read < 512 and 0 < stamp_written < 512):
+        sys.exit(f"{run}: manifest stat refresh exceeded its bound or did not run")
+    sys.exit(0)
 before = sum(time <= published for time in listings)
 after = len(listings) - before
 log = Path(f"{run}.log").read_text()
