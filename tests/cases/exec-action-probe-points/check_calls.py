@@ -583,6 +583,24 @@ def check_lost_state_replays(
     assert all(kind != "saved" for kind, _ in worker.frames), worker.frames
 
 
+def check_damaged_heap_replays(
+    call: CallFixture, pins: CallPins, handle: Point, cache: Path, expected: bytes,
+) -> None:
+    # The state's files are all there and name their modules, so only HOL's load of them fails.
+    worker = call.worker
+    generation = handle.generation(cache)
+    name = next(line for line in generation.read_text().splitlines() if line.startswith("state "))
+    heap = generation.parent / name.removeprefix("state ")
+    aside = heap.rename(heap.with_name("aside"))
+    try:
+        heap.write_bytes(aside.read_bytes()[: aside.stat().st_size // 2])
+        call(pins, handle, "find", entry="FleetTest.observe")
+        assert worker.outcome == "done" and worker.replayed and worker.candidate() == expected, worker.frames
+        assert all(kind != "saved" for kind, _ in worker.frames), worker.frames
+    finally:
+        aside.replace(heap)
+
+
 def wait_for_before(worker: CallCoordinator, spec: str, running: Future[None]) -> Point:
     until = time.monotonic() + 60
     while not any(kind == "saved" and b"\tkind=before\t" in body for kind, body in worker.frames):
@@ -679,6 +697,7 @@ def check_before_restores(
     before.generation(cache).unlink()
     call(pins, before, "find", entry="FleetTest.observe")
     assert worker.outcome == "done" and not worker.replayed and worker.candidate() == "2:¬F".encode()
+    check_damaged_heap_replays(call, pins, before, cache, "2:¬F".encode())
     before.published(remote).unlink()
     check_lost_state_replays(call, pins, before, cache, "2:¬F".encode())
     check_before_handle_precedes_upload(call, pins, base, boundary, cache, url)
