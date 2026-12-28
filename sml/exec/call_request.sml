@@ -11,7 +11,8 @@ structure HolbuildCallRequest : sig
   type replay = {file : string, deps : string, locations : location list,
                  placeholders : bool, statement : string option,
                  origin : {action : string, attempt : string} option}
-  datatype target = Saved of point | Replay of replay
+  (* The replay, if any, reaches the same state where the saved one is gone. *)
+  datatype target = Saved of point * replay option | Replay of replay
   type blob = {input : HolbuildRunInputs.t, name : string}
   type t =
     {target : target, entry : string, arguments : string, modules : blob list,
@@ -40,7 +41,7 @@ datatype location = Visit of {declaration : int, address : address, visit : int,
 type replay = {file : string, deps : string, locations : location list,
                placeholders : bool, statement : string option,
                origin : {action : string, attempt : string} option}
-datatype target = Saved of point | Replay of replay
+datatype target = Saved of point * replay option | Replay of replay
 type blob = {input : HolbuildRunInputs.t, name : string}
 type t =
   {target : target, entry : string, arguments : string, modules : blob list,
@@ -155,7 +156,7 @@ fun address "-" span =
          | _ => raise Error ("a wildcard proof path requires a source span: " ^ span))
   | address path span = ExactPath (path, span)
 
-fun family (Saved {family, ...}) = family
+fun family (Saved ({family, ...}, _)) = family
   | family (Replay {file, deps, ...}) = HolbuildBuildExecTheoryActions.probe_family deps file
 
 fun location "end" = End
@@ -205,7 +206,11 @@ fun parse_target fields =
           in
             if #saved point orelse Option.getOpt (optional handle_fields "gen", "") <> "" then
               if isSome statement orelse placeholders then raise Error "saved handles do not accept statements or placeholders"
-              else Saved point
+              else
+                Saved (point, Option.map (fn boundary =>
+                  {file = file, deps = deps, locations = [Before (offset (field "decl_start"))], placeholders = false,
+                   statement = if boundary = "-" then NONE else SOME (hash boundary), origin = NONE})
+                  (optional handle_fields "replay"))
             else
               let
                 val kind = case field "kind" of

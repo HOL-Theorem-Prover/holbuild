@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
@@ -571,7 +571,118 @@ def saved_before(worker: CallCoordinator, spec: str) -> Point:
     return point
 
 
-def check_before_restores(call: CallFixture, pins: CallPins, base: Point, boundary: str, cache: Path) -> None:
+def check_lost_state_replays(
+    call: CallFixture, pins: CallPins, handle: Point, cache: Path, expected: bytes,
+    *, entry: str = "FleetTest.observe",
+) -> None:
+    worker = call.worker
+    handle.generation(cache).unlink(missing_ok=True)
+    call(pins, handle, "find", entry=entry)
+    assert worker.outcome == "done" and worker.replayed and worker.candidate() == expected, worker.frames
+    assert any(kind == "replay-us" for kind, _ in worker.frames), worker.frames
+    assert all(kind != "saved" for kind, _ in worker.frames), worker.frames
+
+
+def check_damaged_heap_replays(
+    call: CallFixture, pins: CallPins, handle: Point, cache: Path, expected: bytes,
+) -> None:
+    # The state's files are all there and name their modules, so only HOL's load of them fails.
+    worker = call.worker
+    generation = handle.generation(cache)
+    name = next(line for line in generation.read_text().splitlines() if line.startswith("state "))
+    heap = generation.parent / name.removeprefix("state ")
+    aside = heap.rename(heap.with_name("aside"))
+    try:
+        heap.write_bytes(aside.read_bytes()[: aside.stat().st_size // 2])
+        call(pins, handle, "find", entry="FleetTest.observe")
+        assert worker.outcome == "done" and worker.replayed and worker.candidate() == expected, worker.frames
+        assert all(kind != "saved" for kind, _ in worker.frames), worker.frames
+    finally:
+        aside.replace(heap)
+
+
+def wait_for_before(worker: CallCoordinator, spec: str, running: Future[None]) -> Point:
+    until = time.monotonic() + 60
+    while not any(kind == "saved" and b"\tkind=before\t" in body for kind, body in worker.frames):
+        assert not running.done() and time.monotonic() < until, worker.frames
+        time.sleep(0.01)
+    return saved_before(worker, spec)
+
+
+def check_cold_follow_up_replays(
+    call: CallFixture, follower: CallCoordinator, handle: Point, cold: Path, expected: bytes,
+) -> None:
+    with patch.dict(os.environ, HOLBUILD_CACHE=str(cold), HOLBUILD_TEST_CACHE_RETRY_DELAYS=""), \
+            closing(CallPins(cold, follower)) as pins:
+        call(pins, handle, "find", entry="FleetTest.observe", coordinator=follower)
+    assert follower.outcome == "done" and follower.replayed, follower.frames
+    assert follower.candidate() == expected, follower.frames
+    assert all(kind != "saved" for kind, _ in follower.frames), follower.frames
+
+
+def check_unreadable_state_replays(
+    call: CallFixture, follower: CallCoordinator, handle: Point, cache: Path, cold: Path, expected: bytes,
+) -> None:
+    remote = call.root / "remote"
+    failing = call.root / "cache-control" / f"ac-get-status-{handle.published(remote).name}"
+    failing.write_text("503")
+    try:
+        check_cold_follow_up_replays(call, follower, handle, cold, expected)
+    finally:
+        failing.unlink()
+    state = remote / "cas" / sha256(handle.generation(cache).read_bytes()).hexdigest()
+    published = state.read_bytes()
+    state.write_bytes(b"corrupt")
+    try:
+        check_cold_follow_up_replays(call, follower, handle, cold, expected)
+    finally:
+        state.write_bytes(published)
+
+
+def check_before_handle_precedes_upload(
+    call: CallFixture, pins: CallPins, base: Point, boundary: str, cache: Path, url: str,
+) -> None:
+    worker, remote, cold = call.worker, call.root / "remote", call.root / "worker-cold"
+    expected = "2:¬F".encode()
+    cold.mkdir()
+    (cold / "hol-toolchains").symlink_to((cache / "hol-toolchains").resolve())
+    held = call.root / "cache-control" / "ac-put-hold"
+    held.touch()
+    with ThreadPoolExecutor(1) as thread, closing(CallCoordinator(url)) as follower:
+        lookup = thread.submit(call, pins, base, "find", selector=boundary, entry="FleetTest.observe")
+        try:
+            handle = wait_for_before(worker, base.spec, lookup)
+            with closing(CallPins(cache, follower)) as saver_pins:
+                call(saver_pins, handle, "find", entry="FleetTest.observe", coordinator=follower)
+            assert follower.outcome == "done" and not follower.replayed, follower.frames
+            assert follower.candidate() == expected, follower.frames
+            check_cold_follow_up_replays(call, follower, handle, cold, expected)
+            assert not lookup.done() and not handle.published(remote).exists()
+        finally:
+            held.unlink()
+        lookup.result()
+        assert worker.outcome == "done" and handle.published(remote).is_file(), worker.frames
+        check_unreadable_state_replays(call, follower, handle, cache, cold, expected)
+
+
+def check_replay_after_cheat_saves_nothing(
+    call: CallFixture, pins: CallPins, statement: str, cache: Path,
+) -> None:
+    # An ordinary replay saves the state of the cheat before this boundary.
+    spec, hole = ((call.root / f"cheated.{kind}").read_text().strip() for kind in ("spec", "handles"))
+    cheated = Point(spec, hole)
+    source = (call.root / "project" / "src" / "CheatedScript.sml").read_bytes()
+    boundary = location(cheated, f"before {source.index(b'Theorem after_cheat:')}")
+    call(pins, cheated, "find", selector=statement + boundary, entry="FleetTest.describe")
+    assert call.worker.outcome == "done", call.worker.frames
+    handle, expected = saved_before(call.worker, spec), call.worker.candidate()
+    handle.published(call.root / "remote").unlink()
+    check_lost_state_replays(call, pins, handle, cache, expected, entry="FleetTest.describe")
+
+
+def check_before_restores(
+    call: CallFixture, pins: CallPins, base: Point, boundary: str, cache: Path, url: str,
+) -> None:
     worker = call.worker
     remote = call.root / "remote"
     first_before = saved_before(worker, base.spec)
@@ -586,10 +697,10 @@ def check_before_restores(call: CallFixture, pins: CallPins, base: Point, bounda
     before.generation(cache).unlink()
     call(pins, before, "find", entry="FleetTest.observe")
     assert worker.outcome == "done" and not worker.replayed and worker.candidate() == "2:¬F".encode()
-    before.generation(cache).unlink()
+    check_damaged_heap_replays(call, pins, before, cache, "2:¬F".encode())
     before.published(remote).unlink()
-    call(pins, before, "find", entry="FleetTest.observe")
-    assert worker.outcome == "unavailable" and not worker.replayed, worker.frames
+    check_lost_state_replays(call, pins, before, cache, "2:¬F".encode())
+    check_before_handle_precedes_upload(call, pins, base, boundary, cache, url)
     check_before_generation_lock(call, pins, base, boundary, cache)
 
 
@@ -632,8 +743,10 @@ def closing_before_lock(
 
 
 def check_optional_before_save(
-    root: Path, worker: CallCoordinator, expected: bytes, run: Callable[[int | None], None],
+    call: CallFixture, pins: CallPins, spec: str, cache: Path, expected: bytes,
+    run: Callable[[int | None], None],
 ) -> None:
+    root, worker = call.root, call.worker
     with patch.dict(os.environ, HOLBUILD_TEST_BEFORE_READ_ONLY="1"):
         run(None)
     assert worker.outcome == "done" and worker.candidate() == expected and not worker.saved, worker.frames
@@ -642,13 +755,16 @@ def check_optional_before_save(
     status.write_text("503")
     try:
         run(8)
-        assert worker.outcome == "done" and worker.candidate() == expected and not worker.saved, worker.frames
+        assert worker.outcome == "done" and worker.candidate() == expected and worker.saved, worker.frames
     finally:
         status.unlink()
+    handle = saved_before(worker, spec)
+    assert not handle.published(root / "remote").exists()
+    check_lost_state_replays(call, pins, handle, cache, expected)
 
 
 def check_stalled_membership(
-    url: str, worker: CallCoordinator, expected: bytes, run: Callable[[], None],
+    url: str, remote: Path, spec: str, worker: CallCoordinator, expected: bytes, run: Callable[[], None],
 ) -> None:
     publishing, stalled, release = (Event() for _ in range(3))
     members = f"holbuild-cache-members-v1\n{url}\n".encode()
@@ -673,7 +789,8 @@ def check_stalled_membership(
             ):
                 run()
             assert stalled.is_set(), "the before-state publisher never attempted to refresh membership"
-            assert worker.outcome == "done" and worker.candidate() == expected and not worker.saved, worker.frames
+            assert worker.outcome == "done" and worker.candidate() == expected and worker.saved, worker.frames
+            assert not saved_before(worker, spec).published(remote).exists()
         finally:
             release.set()
             server.shutdown()
@@ -1064,7 +1181,7 @@ def main(
         call(pins, base, "find", selector=header + location(base, f"before {before_changes}"),
              entry="FleetTest.observe")
         assert worker.outcome == "done" and ("candidate", "2:¬F".encode()) in worker.frames, worker.frames
-        check_before_restores(call, pins, base, header + location(base, f"before {before_changes}"), cache)
+        check_before_restores(call, pins, base, header + location(base, f"before {before_changes}"), cache, url)
         call(pins, base, "find", selector=header + location(base, f"before {before_after}"),
              entry="FleetTest.observe")
         assert worker.outcome == "failed" and ("refused", b"changes_state") in worker.frames, worker.frames
@@ -1077,9 +1194,9 @@ def main(
             call(pins, base, "find", selector=header + location(base, f"before {earlier}"),
                  entry="FleetTest.observe", wall_s=wall_s)
 
-        check_optional_before_save(root, worker, "0:¬F".encode(), try_first_before)
+        check_optional_before_save(call, pins, base.spec, cache, "0:¬F".encode(), try_first_before)
         check_stalled_membership(
-            url, worker, "0:¬F".encode(),
+            url, remote, base.spec, worker, "0:¬F".encode(),
             lambda: call(pins, base, "wait-for-refresh", selector=header + location(base, f"before {earlier}"),
                          entry="FleetTest.observe", wall_s=38),
         )
@@ -1111,6 +1228,7 @@ def main(
         call(pins, passing, "find", entry="FleetTest.inspect")
         assert worker.outcome == "done", worker.frames
         hole_result = worker.candidate()
+        check_replay_after_cheat_saves_nothing(call, pins, header, cache)
 
     kept = root / "worker-retained"
     retained = Point(retained_spec, (root / "retained.handles").read_text().strip())

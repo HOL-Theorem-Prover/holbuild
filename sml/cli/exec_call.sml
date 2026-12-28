@@ -106,7 +106,6 @@ fun drive maxheap (limit, floor, preparation) spec_digest attempt =
         val family = HolbuildCallRequest.family (#target request)
         fun emit "saved" text = (deliver "family" family; deliver "saved" text)
           | emit tag text = deliver tag text
-        val _ = case #target request of HolbuildCallRequest.Saved _ => deliver "family" family | _ => ()
         fun deadline_text NONE = "-"
           | deadline_text (SOME until) = LargeInt.toString (Time.toMicroseconds until)
         val before_bridge : HolbuildCallWorker.before_bridge option =
