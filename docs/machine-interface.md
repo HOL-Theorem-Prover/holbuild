@@ -560,9 +560,11 @@ These options work only for local calls:
   holds the function up. After a cancel or the `wall` limit, the reader has two seconds
   to take a waiting frame. Then the call ends without its last frames, possibly in the
   middle of one, and its exit status isn't 0.
-- The state before a declaration is optional: if there is no room for its `saved` frame by
-  the `wall` limit, or within ten seconds of the function's end without one, the call goes on
-  without the frame. After a cancel or the `wall` limit, it doesn't wait for room.
+- The state before a declaration is optional. If there is no room to begin its `saved`
+  frame, the call waits until the `wall` limit, or ten seconds after the function's end
+  without one, and then goes on without the frame. If the status isn't `completed`, it waits
+  at most two seconds. After a cancel or at the `wall` limit, it doesn't wait. A frame that
+  has begun is finished like any other.
 - `--session-checkpoints DIR` finds the state in the directory where
   `run-theory --session-checkpoints DIR` saved it.
 - The global option `--holdir PATH` names a toolchain that is ready in the local cache.
@@ -589,9 +591,10 @@ later calls there:
 
 - Its handle comes in a `saved` frame after `phases`. `status` and `phases` don't wait
   for it, so the results are complete once you have read them. The process ends when the
-  states are saved, at most ten seconds later, or at the `wall` limit. A function that ran
-  to the `wall` limit leaves up to two more seconds for saving. If a state can't be
-  saved, or its frame not written whole, the frame is missing and nothing else changes.
+  states are saved, at most ten seconds later, or at the `wall` limit. If the status
+  isn't `completed`, saving takes at most two seconds, also past that limit. If a state
+  can't be saved, or its frame not written whole, the frame is missing and nothing else
+  changes.
 - The handle has only `kind`, `decl_start`, `file`, `deps`, `runtime`, `point`, `gen` and
   `state`, so that a pipe takes the frame in one write. The descriptor must be a pipe, or a
   file that is written at its end: others get no such frame.

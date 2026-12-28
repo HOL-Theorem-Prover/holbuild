@@ -96,3 +96,5 @@ fi
 
 "$HOLBUILD_BIN" build ParentTheory
 python3 "$SCRIPT_DIR/check.py" "$HOLBUILD_BIN" "$tmpdir" "$("$HOLBUILD_BIN" buildhol)"
+poly --script "$SCRIPT_DIR/late-room.sml" > "$tmpdir/late-room.log" 2>&1 || { cat "$tmpdir/late-room.log" >&2; exit 1; }
+require_grep "late-room-left-out" "$tmpdir/late-room.log"

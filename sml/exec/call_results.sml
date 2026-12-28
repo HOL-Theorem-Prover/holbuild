@@ -29,13 +29,13 @@ fun await_reader fd stopped begun limit =
     val writable = OS.IO.pollOut (valOf (OS.IO.pollDesc (Posix.FileSys.fdToIOD fd)))
     val grace = ref NONE
     fun passed until = Option.getOpt (Option.map (fn at => Time.>= (Time.now (), at)) until, false)
-  in
-    fn () =>
+    fun check () =
       (if isSome (!grace) orelse not (!stopped ()) then ()
        else grace := SOME (Time.+ (Time.now (), stop_grace));
        if isSome limit andalso not (!begun) andalso (isSome (!grace) orelse passed limit) orelse passed (!grace)
-       then raise Fail "the call results were not read"
-       else ignore (OS.IO.poll ([writable], SOME (Time.fromMilliseconds 20))))
+       then raise Fail "the call results were not read" else ())
+  in
+    fn () => (check (); ignore (OS.IO.poll ([writable], SOME (Time.fromMilliseconds 20))); check ())
   end
 
 fun put fd wait begun text =
