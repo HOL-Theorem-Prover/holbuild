@@ -11,6 +11,7 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import BinaryIO
 
 from call_frames import iter_frames, point_fields, read_frames
 from machine_plan import load_plan
@@ -261,15 +262,20 @@ for run, where, options in (
     assert saved() == [] and {path for path in states(run.script.session) - kept if path.suffix == ".gen"} == set()
 
 
-def spoil_save(run: Run, spoil: Callable[[Path, Path], None]) -> tuple[Frames, bool]:
-    """The frames of a call whose state is spoiled before it is published, and whether the call outlived its answer."""
+def spoil_save(run: Run, spoil: Callable[[Path, Path], None],
+               stall: Callable[[BinaryIO], None] | None = None) -> tuple[Frames, bool]:
+    """The frames of a call whose state is spoiled before it is published, and whether the call outlived its answer.
+
+    With `stall`, nothing is read after the answer.
+    """
     scratch, resume = work / "spoiled", work / "resume"
     scratch.mkdir()
     write_request(run, *before(run, "second"), arguments=f"await {resume}")
     reader, writer = os.pipe()
-    with open(reader, "rb") as stream, subprocess.Popen(
+    # A failure here closes the results first, so that the call ends.
+    with subprocess.Popen(
             call_command(run, "warm", writer), cwd=work / "warm", env=env | {"TMPDIR": str(scratch)},
-            pass_fds=(writer,), stderr=subprocess.DEVNULL) as process:
+            pass_fds=(writer,), stderr=subprocess.DEVNULL) as process, open(reader, "rb") as stream:
         os.close(writer)
         incoming = iter_frames(stream)
         frames, outlived = [], False
@@ -288,6 +294,9 @@ def spoil_save(run: Run, spoil: Callable[[Path, Path], None]) -> tuple[Frames, b
                 resume.touch()
             elif frame[0] == "phases":
                 outlived = process.poll() is None
+                if stall:
+                    stall(stream)
+                    break
         assert process.wait(30) == 0
     resume.unlink()
     shutil.rmtree(scratch)
@@ -303,6 +312,18 @@ with ExitStack() as locks:
         frames, outlived = spoil_save(plain, spoil)
         assert records(answer(frames, "completed")) == ["T | "] and frames[-1][0] == "phases", frames
     assert outlived, "the answer waited for the state"
+
+    # The call ends though nobody reads the frame of the state it has saved.
+    def fill_results(stream: BinaryIO) -> None:
+        with open(f"/proc/self/fd/{stream.fileno()}", "wb", buffering=0) as pipe:
+            os.set_blocking(pipe.fileno(), False)
+            while pipe.write(b"x" * 4096):
+                pass
+        locks.close()
+
+    kept = states(plain_script.session)
+    spoil_save(plain, hold_lock, fill_results)
+    assert any(path.suffix == ".gen" for path in states(plain_script.session) - kept), "no state was saved"
 
 # The caller's own errors are final, whatever the run could restore.
 write_request(seed, *before(seed, "second"), f"statement={put_blob(b'T /' + b'\\')}")

@@ -3,6 +3,7 @@ structure HolbuildCallResults : sig
   exception ResultsBusy
   val stop_grace : Time.time
   val write : results -> string -> string -> unit
+  val write_until : results -> Time.time option -> string -> string -> unit
   val can_write : results -> bool
   val with_file : {path : string, check : unit -> unit} -> (results -> 'a) -> 'a
   val descriptor : Posix.IO.file_desc -> results
@@ -18,17 +19,18 @@ datatype results =
 
 val stop_grace = Time.fromSeconds 2
 
-(* Without room in the pipe, a stopped call waits for its reader only this long. *)
-fun await_reader fd stopped =
+(* Without room in the pipe, a write waits for its reader until its limit, and a stopped call only this long. *)
+fun await_reader fd stopped limit =
   let
     val writable = OS.IO.pollOut (valOf (OS.IO.pollDesc (Posix.FileSys.fdToIOD fd)))
-    val until = ref NONE
+    val grace = ref NONE
+    fun passed until = Option.getOpt (Option.map (fn at => Time.>= (Time.now (), at)) until, false)
   in
     fn () =>
       (ignore (OS.IO.poll ([writable], SOME (Time.fromMilliseconds 20)));
-       case !until of
-           SOME at => if Time.>= (Time.now (), at) then raise Fail "the call results were not read" else ()
-         | NONE => if !stopped () then until := SOME (Time.+ (Time.now (), stop_grace)) else ())
+       if isSome (!grace) orelse not (!stopped ()) then ()
+       else grace := SOME (Time.+ (Time.now (), stop_grace));
+       if passed limit orelse passed (!grace) then raise Fail "the call results were not read" else ())
   end
 
 fun put fd wait text =
@@ -49,7 +51,7 @@ fun put fd wait text =
         end
   in write_slice (Word8VectorSlice.full (Byte.stringToBytes text)) end
 
-fun write results tag text =
+fun write_until results limit tag text =
   let val header = HolbuildCallChannel.header tag text
   in
     case results of
@@ -68,9 +70,11 @@ fun write results tag text =
                raise e)
           end
       | Descriptor {fd, live, stopped} =>
-          let val put = put fd (await_reader fd stopped)
+          let val put = put fd (await_reader fd stopped limit)
           in (put header; put text) handle e => (live := false; raise e) end
   end
+
+fun write results = write_until results NONE
 
 fun can_write (File {offset, ...}) = isSome (!offset)
   | can_write (Descriptor {live, ...}) = !live

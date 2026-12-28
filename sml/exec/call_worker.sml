@@ -858,10 +858,10 @@ fun run toolchain request results = execute_local request results NONE (requeste
 
 fun run_replay {fallback, answered} with_stage request results =
   let
-    fun write tag text = (HolbuildCallResults.write results tag text; true)
-    fun terminal _ text = write "status" text before answered ()
+    fun terminal _ text = (HolbuildCallResults.write results "status" text; answered (); true)
+    fun saved until text = (HolbuildCallResults.write_until results until "saved" text; true)
   in
-    execute_local request results (SOME {terminal = terminal, saved = fn _ => write "saved"})
+    execute_local request results (SOME {terminal = terminal, saved = saved})
       (fn {check, stop, deadline, deliver, report, report_error, begin_before} =>
         case #target request of
             Request.Saved _ => raise Ended (Failed "the request names a saved state, not a place to replay to")
