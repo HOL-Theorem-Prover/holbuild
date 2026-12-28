@@ -483,6 +483,7 @@ is followed, and its file is copied and checked for each call. If a linked file 
 removed from the cache while the call needs it, the call ends as `unavailable`.
 
 A handle without a saved state makes holbuild run the script up to that point first.
+So does a fleet's `before` handle when the fleet can't open its state.
 Instead of a handle, you can name places in a script that a marked build has run:
 
 | Key | Value |

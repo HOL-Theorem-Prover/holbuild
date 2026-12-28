@@ -12,7 +12,7 @@ structure HolbuildCallReplay : sig
     {spec : string, attempt : string, checkout : string option, file : string, deps : string,
      parents : HolbuildBuildExecRemoteClient.replay_parent_file list,
      locations : HolbuildCallRequest.location list, placeholders : bool, statement : string option,
-     before_saves : bool} ->
+     save_points : bool, before_saves : bool} ->
     string -> (validation option -> launch -> 'a) -> 'a
   val prepare : HolbuildRemoteCache.t -> (unit -> HolbuildToolchain.t) ->
     {spec : string, attempt : string, checkout : string option, file : string, next_charge_mb : int} ->
@@ -189,7 +189,7 @@ fun statement_file remote dir =
     let val path = Path.concat (dir, "statement")
     in Inputs.fetch_spec_blob_from remote {hash = sha, dst = path}; path end)
 
-fun with_source check remote tc {spec = text, attempt, checkout, file, deps, parents, locations, placeholders, statement, before_saves} dir launch =
+fun with_source check remote tc {spec = text, attempt, checkout, file, deps, parents, locations, placeholders, statement, save_points, before_saves} dir launch =
   let
     val root = Path.concat (dir, "action")
     val scratch = Path.concat (dir, "scratch")
@@ -275,7 +275,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
         Replay.to_locations check tc staged identity
           {directory = directory, locations = locations, placeholders = placeholders,
            statement = fn () => statement_file remote directory statement,
-           save_points = true, save_before = save_before, from_start = from_start, kept = kept} run
+           save_points = save_points, save_before = save_before, from_start = from_start, kept = kept} run
       end
     fun remove path = TC.time_phase "call-remove" (fn () => HolbuildRemoveTree.remove_untrusted path)
     fun warm directory =

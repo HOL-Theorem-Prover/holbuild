@@ -92,8 +92,9 @@ or extra inputs or outputs continue to use locations.
 The handle is sent once the state is saved on the worker's host, before its
 shared copy is uploaded. Its `replay` field is the request's `statement`
 digest, or `-`. A follow-up on the fleet that cannot open the state, because
-the upload is unfinished or failed or the state was evicted, replays to the
-boundary instead. It reports `replay-us` and returns no new handle.
+the upload is unfinished or failed, the state was evicted or its shared copy
+can't be read, replays to the boundary instead. It reports `replay-us`, saves
+nothing and returns no new handle.
 Cursors increase in database commit order across all attempts of the call.
 
 For a scan point, each `candidate` or `checked` frame contains a JSON

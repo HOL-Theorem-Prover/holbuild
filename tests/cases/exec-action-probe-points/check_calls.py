@@ -573,10 +573,11 @@ def saved_before(worker: CallCoordinator, spec: str) -> Point:
 
 def check_lost_state_replays(
     call: CallFixture, pins: CallPins, handle: Point, cache: Path, expected: bytes,
+    *, entry: str = "FleetTest.observe",
 ) -> None:
     worker = call.worker
     handle.generation(cache).unlink(missing_ok=True)
-    call(pins, handle, "find", entry="FleetTest.observe")
+    call(pins, handle, "find", entry=entry)
     assert worker.outcome == "done" and worker.replayed and worker.candidate() == expected, worker.frames
     assert any(kind == "replay-us" for kind, _ in worker.frames), worker.frames
     assert all(kind != "saved" for kind, _ in worker.frames), worker.frames
@@ -588,6 +589,36 @@ def wait_for_before(worker: CallCoordinator, spec: str, running: Future[None]) -
         assert not running.done() and time.monotonic() < until, worker.frames
         time.sleep(0.01)
     return saved_before(worker, spec)
+
+
+def check_cold_follow_up_replays(
+    call: CallFixture, follower: CallCoordinator, handle: Point, cold: Path, expected: bytes,
+) -> None:
+    with patch.dict(os.environ, HOLBUILD_CACHE=str(cold), HOLBUILD_TEST_CACHE_RETRY_DELAYS=""), \
+            closing(CallPins(cold, follower)) as pins:
+        call(pins, handle, "find", entry="FleetTest.observe", coordinator=follower)
+    assert follower.outcome == "done" and follower.replayed, follower.frames
+    assert follower.candidate() == expected, follower.frames
+    assert all(kind != "saved" for kind, _ in follower.frames), follower.frames
+
+
+def check_unreadable_state_replays(
+    call: CallFixture, follower: CallCoordinator, handle: Point, cache: Path, cold: Path, expected: bytes,
+) -> None:
+    remote = call.root / "remote"
+    failing = call.root / "cache-control" / f"ac-get-status-{handle.published(remote).name}"
+    failing.write_text("503")
+    try:
+        check_cold_follow_up_replays(call, follower, handle, cold, expected)
+    finally:
+        failing.unlink()
+    state = remote / "cas" / sha256(handle.generation(cache).read_bytes()).hexdigest()
+    published = state.read_bytes()
+    state.write_bytes(b"corrupt")
+    try:
+        check_cold_follow_up_replays(call, follower, handle, cold, expected)
+    finally:
+        state.write_bytes(published)
 
 
 def check_before_handle_precedes_upload(
@@ -607,15 +638,28 @@ def check_before_handle_precedes_upload(
                 call(saver_pins, handle, "find", entry="FleetTest.observe", coordinator=follower)
             assert follower.outcome == "done" and not follower.replayed, follower.frames
             assert follower.candidate() == expected, follower.frames
-            with patch.dict(os.environ, HOLBUILD_CACHE=str(cold)), closing(CallPins(cold, follower)) as cold_pins:
-                call(cold_pins, handle, "find", entry="FleetTest.observe", coordinator=follower)
-            assert follower.outcome == "done" and follower.replayed, follower.frames
-            assert follower.candidate() == expected, follower.frames
+            check_cold_follow_up_replays(call, follower, handle, cold, expected)
             assert not lookup.done() and not handle.published(remote).exists()
         finally:
             held.unlink()
         lookup.result()
-    assert worker.outcome == "done" and handle.published(remote).is_file(), worker.frames
+        assert worker.outcome == "done" and handle.published(remote).is_file(), worker.frames
+        check_unreadable_state_replays(call, follower, handle, cache, cold, expected)
+
+
+def check_replay_after_cheat_saves_nothing(
+    call: CallFixture, pins: CallPins, statement: str, cache: Path,
+) -> None:
+    # An ordinary replay saves the state of the cheat before this boundary.
+    spec, hole = ((call.root / f"cheated.{kind}").read_text().strip() for kind in ("spec", "handles"))
+    cheated = Point(spec, hole)
+    source = (call.root / "project" / "src" / "CheatedScript.sml").read_bytes()
+    boundary = location(cheated, f"before {source.index(b'Theorem after_cheat:')}")
+    call(pins, cheated, "find", selector=statement + boundary, entry="FleetTest.describe")
+    assert call.worker.outcome == "done", call.worker.frames
+    handle, expected = saved_before(call.worker, spec), call.worker.candidate()
+    handle.published(call.root / "remote").unlink()
+    check_lost_state_replays(call, pins, handle, cache, expected, entry="FleetTest.describe")
 
 
 def check_before_restores(
@@ -1165,6 +1209,7 @@ def main(
         call(pins, passing, "find", entry="FleetTest.inspect")
         assert worker.outcome == "done", worker.frames
         hole_result = worker.candidate()
+        check_replay_after_cheat_saves_nothing(call, pins, header, cache)
 
     kept = root / "worker-retained"
     retained = Point(retained_spec, (root / "retained.handles").read_text().strip())

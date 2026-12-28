@@ -757,7 +757,7 @@ fun execute (request : Request.t) worker_deadline lost connect can_write (bridge
 
 fun requested toolchain spec (request : Request.t) (fleet : fleet option) {check, stop, deadline, deliver, report, report_error, begin_before} =
   let
-    fun replay before_saves ({file, deps, locations, placeholders, statement, origin} : Request.replay) =
+    fun replay {save_points, before_saves} ({file, deps, locations, placeholders, statement, origin} : Request.replay) =
       let
         fun launch remote attempt checkout before_admit load =
           let
@@ -768,7 +768,7 @@ fun requested toolchain spec (request : Request.t) (fleet : fleet option) {check
                 HolbuildCallReplay.with_source check remote tc
                   {spec = spec, parents = parents, attempt = attempt, checkout = checkout, file = file, deps = deps,
                    locations = locations, placeholders = placeholders, statement = statement,
-                   before_saves = before_saves} dir
+                   save_points = save_points, before_saves = before_saves} dir
                   (fn validation => run_launch any_arrival validation locations run)
               end
               handle e as Inputs.ActionFailed (Inputs.InputMissing _, msg) =>
@@ -826,6 +826,12 @@ fun requested toolchain spec (request : Request.t) (fleet : fleet option) {check
                   deliver tag (HolbuildStatus.json_fields [HolbuildStatus.json_string_field "text" text, evidence])
                 else deliver tag text
               end
+        (* How reading the state or its modules fails when it is absent, corrupt or unreachable. *)
+        fun unreadable (HolbuildSavedPoint.Unavailable _) = true
+          | unreadable (HolbuildRemoteCache.Unavailable _) = true
+          | unreadable (HolbuildRemoteCache.Error _) = true
+          | unreadable (Base.Error _) = true
+          | unreadable _ = false
         fun run_pinned (state : HolbuildSavedPoint.state, provenance, stores) =
           let
             val _ = pinned "ok"
@@ -849,14 +855,15 @@ fun requested toolchain spec (request : Request.t) (fleet : fleet option) {check
           if !pin_recorded then raise e
           else
             (pinned "fail";
-             case (e, fleet, fallback) of
-                 (HolbuildSavedPoint.Unavailable _, SOME _, SOME boundary) => replay false boundary
+             case (unreadable e, fleet, fallback) of
+                 (true, SOME _, SOME boundary) => (check (); replay {save_points = false, before_saves = false} boundary)
                | _ => raise e)
       end
   in
     case #target request of
         Request.Saved target => saved target
-      | Request.Replay location => replay (not (isSome fleet) orelse isSome begin_before) location
+      | Request.Replay location =>
+          replay {save_points = true, before_saves = not (isSome fleet) orelse isSome begin_before} location
   end
 
 fun execute_local request results =
