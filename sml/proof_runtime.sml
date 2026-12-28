@@ -864,6 +864,8 @@ structure Phases : sig
   val failure_ready : unit -> bool
   val mark_failure_ready : unit -> unit
   val add_hol_phase : string -> LargeInt.int -> unit
+  val count_compiled_step : unit -> unit
+  val compiled_steps : unit -> LargeInt.int
   val end_gap : string -> unit
   val timed_hol_phase : string -> (unit -> 'a) -> 'a
   val print_hol_phases : bool -> unit
@@ -895,6 +897,13 @@ struct
       | NONE => (name, n) :: phases
 
   fun add_hol_phase name n = hol_phases_ref := add_phase name n (!hol_phases_ref)
+
+  val compiled_steps_phase = "holcompiledn"
+  fun count_compiled_step () = add_hol_phase compiled_steps_phase 1
+  fun compiled_steps () =
+    case List.find (fn (name, _) => name = compiled_steps_phase) (!hol_phases_ref) of
+        SOME (_, n) => n
+      | NONE => 0
 
   (* Counts the time since the last top-level part, or the install, as part
      NAME, outside any part; inside one it is that part's. *)
@@ -2619,13 +2628,16 @@ fun replay_step selected path proof_step =
             end
   end
 
-(* At the resumed step the checked index carries the resumed state on. A run
-   that keeps no contexts reports a state of its own. *)
+(* At the resumed step the checked index carries the resumed state on. A new
+   state is still worth saving there when it spares later runs the compilation
+   of more steps than the one being edited. A run that keeps no contexts
+   reports a state of its own. *)
 fun checked_prefix_save () =
   case Declaration.current () of
       SOME {kind, failed_prefix_path = path, failed_prefix_ok = prefix_ok, attrs, depth, start, ...} =>
         if failed_prefix_save_eligible kind path attrs andalso isSome (Declaration.plan ()) andalso
-           (not (Resumed.active () andalso Settings.context_checkpoints ()) orelse past_resumed ()) then
+           (not (Resumed.active () andalso Settings.context_checkpoints ()) orelse
+            past_resumed () orelse Phases.compiled_steps () > 1) then
           SOME (fn () =>
             let
               val metadata = #1 (failed_prefix_texts ())
@@ -2893,7 +2905,7 @@ fun compile_tactic label program =
   case Option.mapPartial (fn {tactics, ...} => List.find (fn (text, _) => text = program) tactics) (Prover.factories ()) of
       SOME (_, make) => make
     | NONE =>
-        if (Phases.add_hol_phase "holcompiledn" 1;
+        if (Phases.count_compiled_step ();
             quse_string ("HolbuildProofRuntime.compiled_tactic_ref := (fn () => (" ^ program ^ "));")) then
           !compiled_tactic_ref
         else raise Fail ("tactic fragment did not compile: " ^ label)
@@ -2902,7 +2914,7 @@ fun compile_list_tactic label program =
   case Option.mapPartial (fn {list_tactics, ...} => List.find (fn (text, _) => text = program) list_tactics) (Prover.factories ()) of
       SOME (_, make) => make
     | NONE =>
-        if (Phases.add_hol_phase "holcompiledn" 1;
+        if (Phases.count_compiled_step ();
             quse_string ("HolbuildProofRuntime.compiled_list_tactic_ref := (fn () => (" ^ program ^ "));")) then
           !compiled_list_tactic_ref
         else raise Fail ("list tactic fragment did not compile: " ^ label)

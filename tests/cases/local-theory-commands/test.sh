@@ -1073,12 +1073,18 @@ def continuation(index_text):
     return [family / line.split()[1] for line in rows if line.startswith("state ")], [
         line.split()[-1] for line in rows if line.startswith("module ")]
 
-# A failure at the resumed step keeps the resumed state, one further on saves its own.
+# A failure at the resumed step keeps the resumed state unless several steps were
+# compiled. One further on saves its own. The first state is swapped for a legacy
+# one below, which can't be loaded directly until it's carried on.
 previous_sha = None
-for steps, failing, saves in (('FAIL_TAC "seed"', True, True),
-                              ('TRY (FAIL_TAC "one") >> FAIL_TAC "first edit"', True, False),
-                              ('ALL_TAC >> FAIL_TAC "second edit"', True, True),
-                              ('ALL_TAC >> simp[]', False, False)):
+for steps, failing, saves, rewound, direct in (
+        ('FAIL_TAC "seed"', True, True, 0, 0),
+        ('FAIL_TAC "same step"', True, False, 0, 0),
+        ('TRY (FAIL_TAC "one") >> FAIL_TAC "first edit"', True, True, 0, 1),
+        ('TRY (FAIL_TAC "one") >> FAIL_TAC "same edit"', True, False, 0, 1),
+        ('ALL_TAC >> FAIL_TAC "second edit"', True, True, 0, 1),
+        ('FAIL_TAC "earlier step"', True, False, 1, 1),
+        ('ALL_TAC >> simp[]', False, False, 0, 1)):
     second_script.write_text(edit_source.replace('FAIL_TAC "seed"', steps))
     source_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
     target_key = session_plan(second_root, second_cache, mark=False)
@@ -1118,9 +1124,11 @@ for steps, failing, saves in (('FAIL_TAC "seed"', True, True),
     assert (current_base.st_ctime_ns, current_base.st_nlink) == (base_stamp.st_ctime_ns, base_stamp.st_nlink)
     if previous_sha is not None:
         assert verdict["resume_kind"] == "failed_prefix" and verdict["timings"]["resfpn"] == 1, events
-        assert verdict["timings"].get("resdirectn", 0) == (0 if "first edit" in steps else 1), (events, log)
+        assert verdict["timings"].get("resdirectn", 0) == direct, (events, log)
         assert verdict["timings"].get("rstdepskb", 0) > 0, (events, log)
-        assert verdict["timings"].get("holrewoundn", 0) == 0, events
+        assert verdict["timings"].get("holrewoundn", 0) == rewound, events
+        if failing and not saves:
+            assert verdict["timings"]["holcompiledn"] == 1, events
     if failing:
         if previous_sha is not None:
             assert_no_dependency_outputs()
