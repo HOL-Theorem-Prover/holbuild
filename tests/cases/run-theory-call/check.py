@@ -237,6 +237,9 @@ for where in ("warm", "cold"):
     write_request(plain, *before(plain, "second"), statement)
     assert records(call(plain, where, "completed")) == ["T ⇒ T | T ⇒ T"]
     point, = saved()
+    # A pipe on macOS takes no more than this whole.
+    saved_size = len(f"saved {len(point)}\n{point}")
+    assert saved_size <= 512, point
     assert point_fields(point)["kind"] == "before" and plain.source.items() <= point_fields(point).items(), point
     assert reopen(point) == [("candidate", "T ⇒ T | T ⇒ T")]
     write_request(plain, *before(plain, "first", "second"))
@@ -245,14 +248,16 @@ for where in ("warm", "cold"):
     for point in saved():
         assert reopen(point) == [("candidate", "T | ")]
 
-# Nothing is kept after skipped proofs, in a directory that no check has used, or when
-# this run or the one that left the states had inputs of its own.
+# Nothing is kept after skipped proofs, in a directory that no check has used or only one of
+# another version, or when this run or the one that left the states had inputs of its own.
+older = check(plain.text + "\n(* an older version *)\n", marked, script=replace(plain_script, session=work / "older-session"))
 tooled_script = replace(plain_script, inputs=tools, session=work / "tooled-session")
 tooled = check(plain.text + "\n(* checked with a tool cache *)\n", marked, script=tooled_script)
 fresh = replace(plain, script=replace(plain_script, session=work / "fresh-session"))
 for run, where, options in (
     (plain, "warm", ["placeholders=true"]),
     (fresh, "cold", []),
+    (replace(plain, script=older.script), "cold", []),
     (tooled, "warm", []),
     (replace(tooled, script=replace(tooled_script, inputs=())), "cold", []),
 ):
@@ -260,6 +265,13 @@ for run, where, options in (
     write_request(run, *before(run, "second"), *options)
     assert records(call(run, where, "completed")) == ["T | "]
     assert saved() == [] and {path for path in states(run.script.session) - kept if path.suffix == ".gen"} == set()
+
+
+def fill_pipe(stream: BinaryIO, room: int) -> bytes:
+    """Leaves ROOM bytes in the empty pipe of STREAM, and returns what fills the rest."""
+    filler = b"x" * (fcntl.fcntl(stream, fcntl.F_SETPIPE_SZ, 4096) - room)
+    Path(f"/proc/self/fd/{stream.fileno()}").write_bytes(filler)
+    return filler
 
 
 def spoil_save(run: Run, spoil: Callable[[Path, Path], None],
@@ -313,11 +325,10 @@ with ExitStack() as locks:
         assert records(answer(frames, "completed")) == ["T | "] and frames[-1][0] == "phases", frames
     assert outlived, "the answer waited for the state"
 
-    # The call ends though nobody reads the frame of the state it has saved. The pipe has room for the frame's
-    # header only, and doesn't get it alone.
+    # The call ends though nobody reads the frame of the state it has saved. The pipe has room for all but
+    # one byte of the frame, and gets no part of it.
     def fill_results(stream: BinaryIO) -> bytes:
-        filler = b"x" * (fcntl.fcntl(stream, fcntl.F_SETPIPE_SZ, 4096) - 20)
-        Path(f"/proc/self/fd/{stream.fileno()}").write_bytes(filler)
+        filler = fill_pipe(stream, saved_size - 1)
         locks.close()
         return filler
 
@@ -325,6 +336,46 @@ with ExitStack() as locks:
         kept = states(plain_script.session)
         spoil_save(plain, hold_lock, fill_results)
         assert any(path.suffix == ".gen" for path in states(plain_script.session) - kept), "no state was saved"
+
+if sys.platform == "linux":
+    # A file keeps no part of a frame that the disk has no more room for.
+    write_request(plain, *before(plain, "second"))
+    env |= {"LD_PRELOAD": str(work / "call-io-faults.so"), "HOLBUILD_TEST_CALL_SHORT_WRITE": "saved"}
+    assert records(call(plain, "warm", "completed")) == ["T | "] and saved() == []
+    del env["LD_PRELOAD"], env["HOLBUILD_TEST_CALL_SHORT_WRITE"]
+
+    # `holbuild call` waits with the status for a reader that is late, but not with the state.
+    late_reader = replace(plain, text=plain.text + "\n(* built for a call *)\n")
+    plain_script.path.write_text(late_reader.text)
+    command_record, resume = work / "build.json", work / "resume"
+    subprocess.run(["sh", "-c", 'export HOLBUILD_COMMAND_RECORD_PID=$$; exec "$@"', "build",
+                    env.get("REAL_HOLBUILD_BIN", binary), "build", marked, "PlainTheory"],
+                   cwd=project, check=True, capture_output=True, timeout=60,
+                   env=env | {"HOLBUILD_COMMAND_RECORD": str(command_record)})
+    row, = json.loads(command_record.read_text())["local_actions"]
+    built = row["action"]
+    write_request(replace(late_reader, source=built["proof_source"]), *before(late_reader, "second"),
+                  f"action={built['input_key']}", f"attempt={built['proof_lease']}",
+                  arguments=f"await {resume}")
+    reader, writer = os.pipe()
+    warnings = work / "warnings"
+    with warnings.open("w") as stderr, \
+            subprocess.Popen([binary, "--holdir", holdir, "call", "--request", str(request), "--results-fd", str(writer)],
+                             cwd=project, env=env, pass_fds=(writer,), stderr=stderr) as process, \
+            open(reader, "rb") as stream:
+        os.close(writer)
+        incoming = iter_frames(stream)
+        while next(incoming)[0] != "candidate":
+            pass
+        filler = fill_pipe(stream, saved_size)
+        resume.touch()
+        until = time.monotonic() + 30
+        while "could not keep a before-declaration state" not in warnings.read_text():
+            assert time.monotonic() < until, "the call still waits with the state"
+            time.sleep(0.01)
+        assert stream.read(len(filler)) == filler
+        assert [tag for tag, _ in incoming] == ["replay-us", "status", "phases"] and process.wait(30) == 0
+    resume.unlink()
 
 # The caller's own errors are final, whatever the run could restore.
 write_request(seed, *before(seed, "second"), f"statement={put_blob(b'T /' + b'\\')}")

@@ -45,16 +45,17 @@ int flock(int fd, int operation)
 ssize_t write(int fd, const void *buf, size_t size)
 {
     ssize_t (*write_file)(int, const void *, size_t) = dlsym(RTLD_NEXT, "write");
-    static _Thread_local int checked_fd = -1;
-    if (fd == checked_fd) {
-        checked_fd = -1;
+    static _Thread_local int full_fd = -1;
+    if (fd == full_fd) {
+        full_fd = -1;
         unsetenv("HOLBUILD_TEST_CALL_SHORT_WRITE");
         errno = ENOSPC;
         return -1;
     }
-    if (getenv("HOLBUILD_TEST_CALL_SHORT_WRITE") && size > 8 &&
-        memcmp(buf, "checked ", 8) == 0) {
-        checked_fd = fd;
+    const char *tag = getenv("HOLBUILD_TEST_CALL_SHORT_WRITE");
+    size_t length = tag ? strlen(tag) : 0;
+    if (tag && size > length && memcmp(buf, tag, length) == 0 && ((const char *)buf)[length] == ' ') {
+        full_fd = fd;
         return write_file(fd, buf, size / 2);
     }
     return write_file(fd, buf, size);

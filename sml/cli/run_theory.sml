@@ -1019,8 +1019,9 @@ local
     in
       with_replay_stage root check request resolved {checkout = NONE, matches = fn _ => fn _ => true} (fn staged => fn kept =>
         let
-          (* The caller can throw away a checkpoint directory that no check has used. *)
-          fun may_save (SOME (record : Checked.record)) = #heap_key record = SOME (#heap_key kept)
+          (* The caller can throw away a checkpoint directory that no check of this script has used. *)
+          fun may_save (SOME (record : Checked.record)) =
+                #heap_key record = SOME (#heap_key kept) andalso isSome (#accepted kept record)
             | may_save NONE = false
         in
           use tc refusal (fn directory => fn launch =>

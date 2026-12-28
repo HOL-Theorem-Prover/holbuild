@@ -111,7 +111,7 @@ fun drive maxheap (limit, floor, preparation) spec_digest attempt =
           | deadline_text (SOME until) = LargeInt.toString (Time.toMicroseconds until)
         val before_bridge : HolbuildCallWorker.before_bridge option =
           if OS.Process.getEnv "HOLBUILD_CALL_BEFORE_SAVES" = SOME "1" then
-            SOME {terminal = fn until => fn status => send "terminal-before" (deadline_text until ^ "\n" ^ status),
+            SOME {terminal = SOME (fn until => fn status => send "terminal-before" (deadline_text until ^ "\n" ^ status)),
                   saved = fn until => fn line => Channel.send_final_frame channel until "optional-before"
                     (deadline_text until ^ "\n" ^ family ^ "\n" ^ line)}
           else NONE

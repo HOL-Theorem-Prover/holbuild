@@ -90,5 +90,9 @@ PolyML.SaveState.saveDependentModule
 SML
 "$HOLBUILD_BIN" run "$tmpdir/compile.sml" > "$tmpdir/compile.log" 2>&1 || { cat "$tmpdir/compile.log" >&2; exit 1; }
 
+if [[ $(uname) == Linux ]]; then
+  cc -shared -fPIC -Wall -Wextra -Werror "$SCRIPT_DIR/../../fixtures/call_io_faults.c" -ldl -o "$tmpdir/call-io-faults.so"
+fi
+
 "$HOLBUILD_BIN" build ParentTheory
 python3 "$SCRIPT_DIR/check.py" "$HOLBUILD_BIN" "$tmpdir" "$("$HOLBUILD_BIN" buildhol)"

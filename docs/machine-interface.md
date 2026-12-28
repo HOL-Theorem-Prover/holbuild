@@ -560,6 +560,9 @@ These options work only for local calls:
   holds the function up. After a cancel or the `wall` limit, the reader has two seconds
   to take a waiting frame. Then the call ends without its last frames, possibly in the
   middle of one, and its exit status isn't 0.
+- The state before a declaration is optional: if there is no room for its `saved` frame by
+  the `wall` limit, or within ten seconds of the function's end without one, the call goes on
+  without the frame.
 - `--session-checkpoints DIR` finds the state in the directory where
   `run-theory --session-checkpoints DIR` saved it.
 - The global option `--holdir PATH` names a toolchain that is ready in the local cache.
@@ -587,13 +590,16 @@ later calls there:
 - Its handle comes in a `saved` frame after `phases`. `status` and `phases` don't wait
   for it, so the results are complete once you have read them. The process ends when the
   states are saved, at most ten seconds later, or at the `wall` limit. If a state can't be
-  saved, its frame is missing and nothing else changes.
+  saved, or its frame not written whole, the frame is missing and nothing else changes.
+- The handle has only `kind`, `decl_start`, `file`, `deps`, `runtime`, `point`, `gen` and
+  `state`, so that a pipe takes the frame in one write. The descriptor must be a pipe or a
+  file: others get no such frame.
 - Use it with [`holbuild call`](#from-a-program-that-starts-calls) and
   `--session-checkpoints DIR`. That call replays nothing. Its function can't open the
   script by its absolute path.
 - There is no such frame with `placeholders`, or for a script with extra inputs or
-  outputs, a tool cache or scratch inputs. There is none either if `DIR` has no states of
-  a check of this theory with the same inputs.
+  outputs, a tool cache or scratch inputs. There is none either unless the last check of
+  this theory in `DIR` was of the same script with the same inputs.
 
 With `--deps-output-key` or `--cone-index`, the run has only the script and its declared
 inputs. If that isn't enough, it writes no results, and the status is `fallback` with
