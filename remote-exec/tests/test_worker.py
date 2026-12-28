@@ -18,10 +18,11 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import IO, Any
+from unittest.mock import Mock
 
 import pytest
 import httpx
@@ -30,14 +31,14 @@ from starlette.types import Receive, Scope, Send
 
 from remote_exec.app import create_app
 from remote_exec.auth import cache_discovery_token
-from remote_exec.call_work import CallClaim
+from remote_exec.call_work import CallClaim, theory_key
 from remote_exec.coordinator import Coordinator as FleetCoordinator
-from remote_exec.coordinator.locality import theory_key
 from remote_exec.formats import DISK_FLOOR, AheadParent, InlineBlob, parse_result
 from remote_exec.worker import cli, client, lifecycle, runner
 from remote_exec.worker.directory_watch import DirectoryWatch
 from remote_exec.worker.cli import parse_args
 from remote_exec.worker.client import Claim, ClaimResult, Coordinator
+from remote_exec.worker.preparation import PreparationQueue, PreparationSource
 from remote_exec.worker.protection import Protection
 from remote_exec.worker.releases import SOLVER_ENV, CacheUnavailable, MissingSpec, Releases, Unreleased, exec_action_env
 from remote_exec.worker.runner import DRAINING, exec_action_command, failed_record, run_one
@@ -150,6 +151,9 @@ while [ "$#" -gt 0 ]; do
     fi
     printf '%s' "${{HOLBUILD_FAKE_RECORD:-{RECORD}}}" > "$2.tmp"
     [ -z "$HOLBUILD_FAKE_RENAME_AFTER" ] || sleep "$HOLBUILD_FAKE_RENAME_AFTER"
+    if [ -n "$HOLBUILD_FAKE_PREPARE" ]; then
+      printf '%s' "$HOLBUILD_FAKE_PREPARE" > "$2.prepare"
+    fi
     mv "$2.tmp" "$2"
     result_file=$2
   fi
@@ -1071,13 +1075,19 @@ def test_a_stalled_upload_is_stopped_at_the_post_result_bound_and_reported_faile
     assert server.published == [("t1", False, 0)]
 
 
-@pytest.mark.parametrize("status", [200, 409])
-def test_a_pending_result_first_read_after_exec_action_exited_still_reports_its_upload_end(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, status: int,
+@pytest.mark.parametrize("status,applied", [(200, True), (200, False), (200, None), (409, None)])
+@pytest.mark.parametrize("late_result", [False, True])
+def test_a_pending_result_reports_its_upload_end_and_prepares_only_after_application(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    status: int, applied: bool | None, late_result: bool,
 ) -> None:
     stage_release(tmp_path, server, "0.15.41")
     server.complete_status = status
-    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", PENDING_RECORD)
+    server.complete_applied = applied
+    source = PreparationSource("1" * 64, "A" * 16, SPEC, "1" * 24)
+    record = PENDING_RECORD + f"{LOG}\nproof-source={source.file} {'2' * 64}\nproof-attempt={source.attempt}\n"
+    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", record)
+    monkeypatch.setenv("HOLBUILD_FAKE_PREPARE", json.dumps(asdict(source)))
     monkeypatch.setenv("HOLBUILD_FAKE_PUBLISHED", "ok")
     monkeypatch.setenv("HOLBUILD_FAKE_HOLD", "3")
     read_result = runner.read_result
@@ -1089,16 +1099,24 @@ def test_a_pending_result_first_read_after_exec_action_exited_still_reports_its_
             os.kill(int(Path(f"{logs[1]}.pid").read_text()), 0)
         except (FileNotFoundError, ValueError, ProcessLookupError):
             return read_result(path)
-        withheld |= read_result(path) == PENDING_RECORD
+        withheld |= read_result(path) == record
         return None
 
-    monkeypatch.setattr(runner, "read_result", after_exit)
-    run_one(Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
-            Protection(None, None), replace(claim(), lease_s=30), Phases())
-    assert withheld
-    assert server.completed == ([PENDING_RECORD] if status == 200 else [])
+    if late_result:
+        monkeypatch.setattr(runner, "read_result", after_exit)
+    preparation = Mock(spec=PreparationQueue)
+    action = replace(claim(), lease_s=30)
+    args = worker_args(tmp_path, server, "--max-heap", "4096")
+    run_one(Coordinator(server.url, "w"), args, releases(tmp_path, server),
+            Protection(None, None), action, Phases(), preparations=preparation)
+    assert withheld == late_result
+    assert server.completed == ([record] if status == 200 else [])
     assert server.published == [("t1", True, 0)]
     assert [post for post in server.lease_posts if post != "heartbeat"] == ["complete", "published"]
+    if applied is True:
+        preparation.offer_build.assert_called_once_with(action, source, 4096)
+    else:
+        preparation.offer_build.assert_not_called()
 
 
 def test_pending_upload_is_reported_in_cleanup_when_completion_raises(

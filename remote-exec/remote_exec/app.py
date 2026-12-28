@@ -584,12 +584,12 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         arrived = datetime.now(UTC)
         try:
             result = parse_result(await text_body(request))
-            accepted = await coordinator.complete(attempt_token, result, arrived, draining=draining)
+            outcome = await coordinator.complete(attempt_token, result, arrived, draining=draining)
         except (FormatError, ResultMismatch) as error:
             raise HTTPException(400, str(error)) from error
-        if not accepted:
+        if outcome is None:
             raise HTTPException(409, "stale attempt token; result dropped")
-        return {"accepted": True}
+        return {"accepted": True, "applied": outcome == "applied"}
 
     @app.post("/v1/calls", status_code=201, dependencies=client)
     async def submit_call(request: Request) -> CallId:

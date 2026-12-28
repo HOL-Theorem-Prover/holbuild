@@ -267,7 +267,7 @@ async def test_cancel_runs_before_later_successful_completions(
     cache.keys.update(ac_key(name) for name in names)
 
     async def built(name: str) -> bool:
-        return await coordinator.complete(grants[name], parse_result(result(name, "built")))
+        return await coordinator.complete(grants[name], parse_result(result(name, "built"))) == "applied"
 
     with hold_built(coordinator, "first") as paused:
         async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:

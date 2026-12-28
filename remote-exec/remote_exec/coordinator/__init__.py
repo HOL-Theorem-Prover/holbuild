@@ -30,7 +30,7 @@ from sqlalchemy.exc import TimeoutError as DatabaseTimeoutError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from remote_exec.cache import cache_nodes, node_identity, ranked_nodes
-from remote_exec.call_work import CallClaim
+from remote_exec.call_work import CallClaim, theory_key
 from remote_exec.formats import PHASE_FIELDS, AheadParent, Batch, DepsHeapReport, Result, WorkerKind
 
 from . import call_queries, records, sql
@@ -63,7 +63,7 @@ from .hosts import (
     RoomAdmission,
     revoked_room_ttl,
 )
-from .locality import LocalityIndex, remember_recent, theory_key
+from .locality import LocalityIndex, remember_recent
 from .memory import RESUME_PHASES, MemoryLog, memory_attempt, withhold_cap
 from .models import (
     ACTION_STATUS,
@@ -4244,14 +4244,20 @@ class Coordinator:
             self._refresh_check_wakes()
             self._wake_freed_room(placement.host)
 
-    async def _keep_revoked_log(self, conn: AsyncConnection, batch_id: UUID, token: UUID, result: Result) -> bool:
+    async def _keep_revoked_log(
+        self,
+        conn: AsyncConnection,
+        batch_id: UUID,
+        token: UUID,
+        result: Result,
+    ) -> Literal["log-kept"] | None:
         input_key = records.ACTION_KEY.validate_python(
             await conn.scalar(
                 sa.text("DELETE FROM leases WHERE attempt_token = :token RETURNING input_key"), {"token": token}
             )
         )
         if input_key is None:
-            return False
+            return None
         kept = await conn.execute(
             sql.KEEP_REVOKED_LOG,
             {
@@ -4280,7 +4286,7 @@ class Coordinator:
             records.AttemptEnd("revoked", "attempt", "cancelled"),
             release=True,
         )
-        return True
+        return "log-kept"
 
     async def _finish_revoked_result(
         self,
@@ -4314,8 +4320,8 @@ class Coordinator:
         arrived: datetime | None = None,
         *,
         draining: bool = False,
-    ) -> bool:
-        """Apply a worker's result record; False when its lease is stale, and the record is dropped.
+    ) -> Literal["applied", "log-kept"] | None:
+        """Apply a worker's result, keep its revoked log, or drop a stale record.
 
         Raises ResultMismatch when the record is for another action than the lease's.
         """
@@ -4333,18 +4339,18 @@ class Coordinator:
             row = (await conn.execute(sql.LEASE_BATCH, {"token": token})).mappings().one_or_none()
             if row is None:
                 await self._finish_revoked_result(conn, token, origin, spawned=not gave_back, draining=draining)
-                return False
+                return None
             lease = records.LeaseAction.model_validate(row)
             if lease.call_work:
-                return False
+                return None
             batch_id = lease.batch_id
         async with self._revoking_transaction(batch_id, shared=built) as (conn, revoked):
             if await self._lock_batch(conn, batch_id, shared=built) != "running" or await conn.scalar(
                 sa.text("SELECT failure IS NOT NULL FROM batches WHERE id = :id"), {"id": batch_id}
             ):
-                kept = await self._keep_revoked_log(conn, batch_id, token, result)
+                outcome = await self._keep_revoked_log(conn, batch_id, token, result)
                 await self._finish_revoked_result(conn, token, origin, spawned=not gave_back, draining=draining)
-                return kept
+                return outcome
             input_key = records.ACTION_KEY.validate_python(
                 await conn.scalar(
                     sa.text(
@@ -4356,7 +4362,7 @@ class Coordinator:
             if input_key is None:
                 self.hosts.finish_room(token, self.clock(), spawned=not gave_back, draining=draining)
                 self._stopped_child(token, origin)
-                return False
+                return None
             action = await self._completion_action(conn, batch_id, input_key, result, built=built)
             completion = _Completion(action)
             if not gave_back:
@@ -4394,7 +4400,7 @@ class Coordinator:
                         self._ahead_changed()
             if read is not None:
                 self._share_result(self._peers_from_read(peers, read), action, result, token=token)
-        return True
+        return "applied"
 
     async def _completion_action(
         self, conn: AsyncConnection, batch_id: UUID, input_key: str, result: Result, *, built: bool

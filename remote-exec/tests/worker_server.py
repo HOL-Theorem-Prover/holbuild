@@ -35,6 +35,7 @@ class Server:
     report_status: int = 204  # 404 from a coordinator older than /v1/work/report
     lease_lost: bool = False
     complete_status: int = 200
+    complete_applied: bool | None = True
     build_frame_status: int = 200
     build_frame_posts: int = 0
     build_frame_answering: Callable[[], None] | None = None
@@ -163,11 +164,15 @@ def server() -> Iterator[Server]:
                 memory = [line for line in lines if line.startswith(("anon-cap-mb=", "peak-anon-mb="))]
                 state.memory.append({k: int(v) for k, _, v in (line.strip().partition("=") for line in memory)})
                 state.completed.append("".join(line for line in lines if line not in memory))
+                completion = {"accepted": True}
+                if state.complete_applied is not None:
+                    completion["applied"] = state.complete_applied
+                return self.reply(200, json.dumps(completion))
             if self.path.endswith("/heartbeat"):
                 state.heartbeats.append(json.loads(body))
                 if state.lease_lost:
                     return self.reply(409)
-            self.reply(200, json.dumps({"accepted": True}) if self.path.endswith("/complete") else '{"lease_s": 3}')
+            self.reply(200, '{"lease_s": 3}')
 
         def do_PUT(self) -> None:
             state.protection.append(json.loads(self.body()))

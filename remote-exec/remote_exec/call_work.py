@@ -21,6 +21,7 @@ __all__ = [
     "PreparationState",
     "PreparationUpdate",
     "PreparedState",
+    "theory_key",
 ]
 
 CALL_DETAIL_LIMIT = 8192
@@ -43,6 +44,10 @@ type JsonValue = dict[str, JsonValue] | list[JsonValue] | str | int | float | bo
 
 
 type PreparationState = Literal["none", "queued", "running", "finished", "stopped"]
+
+
+def theory_key(theory: str, checkout: str | None) -> str:
+    return theory if checkout is None else f"{theory} {checkout}"
 
 
 @dataclass(frozen=True)
