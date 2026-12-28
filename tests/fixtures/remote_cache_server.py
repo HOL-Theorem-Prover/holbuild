@@ -488,5 +488,7 @@ class Server(http.server.ThreadingHTTPServer):
 
 
 server = Server(("127.0.0.1", port), Handler)
+root.mkdir(parents=True, exist_ok=True)
+(root / ".holbuild-test-remote-cache").touch()
 port_file.write_text(str(server.server_address[1]), encoding="utf-8")
 server.serve_forever()

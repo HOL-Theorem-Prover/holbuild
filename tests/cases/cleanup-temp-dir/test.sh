@@ -21,9 +21,12 @@ require_mode() {
 check_fixture() {
   local keep=$1 exit_code=$2 retained=$3
   local fixture=$tmpdir/fixture-$keep-$exit_code
-  mkdir -p "$fixture/readonly/closed"
-  touch "$fixture/readonly/closed/log"
+  mkdir -p "$fixture/readonly/closed" "$fixture/cache/checkpoint-store" \
+    "$fixture/remote/cas" "$fixture/project/cas"
+  touch "$fixture/readonly/closed/log" "$fixture/cache/checkpoint-store/state" \
+    "$fixture/remote/cas/blob" "$fixture/project/cas/source"
   ln -s "$tmpdir/outside" "$fixture/linked-dir"
+  ln -s "$tmpdir/outside" "$fixture/project/checkpoint-store"
   ln "$tmpdir/outside/shared" "$fixture/linked-file"
   chmod 000 "$fixture/readonly/closed/log" "$fixture/readonly/closed"
   chmod 0555 "$fixture/readonly"
@@ -31,9 +34,8 @@ check_fixture() {
   local status=0
   HOLBUILD_KEEP_TEST_LOGS=$keep bash -euo pipefail -c '
     source "$1"
-    sleep 60 &
-    server_pid=$!
-    trap '\''cleanup_test_server "$2" "$server_pid" "$?"'\'' EXIT
+    trap '\''cleanup_test_server "$2" "${server_pid:-}" "$?"'\'' EXIT
+    start_remote_cache_server "$2/remote" "$2/server"
     exit "$3"
   ' bash "$SCRIPT_DIR/../../lib.sh" "$fixture" "$exit_code" 2>"$tmpdir/cleanup.log" || status=$?
   [[ "$status" == "$exit_code" ]]
@@ -43,6 +45,16 @@ check_fixture() {
     [[ $(find "$fixture/readonly" -type d ! -perm -0700 -print) == "" ]]
     require_mode "$fixture/readonly/closed/log" 0600
     : > "$fixture/readonly/closed/another-log"
+    require_file "$fixture/project/cas/source"
+    require_file "$fixture/server/requests.log"
+    [[ -L "$fixture/project/checkpoint-store" ]]
+    if [[ "$keep" == all ]]; then
+      require_file "$fixture/cache/checkpoint-store/state"
+      require_file "$fixture/remote/cas/blob"
+    else
+      require_no_file "$fixture/cache/checkpoint-store"
+      require_no_file "$fixture/remote/cas"
+    fi
     rm -rf "$fixture"
   else
     require_no_grep '^keeping holbuild test temp dir: ' "$tmpdir/cleanup.log"
