@@ -696,12 +696,14 @@ inode_a=$(stat -c %i "$stem_a.dat")
 # Held, so that a reinstall can't get the same inode back.
 ln "$stem_a.dat" "$tmpdir/a-held.dat"
 key_b=$(action_field "$tmpdir/batch.txt" worker:BTheory 2)
-manifest_stats=$tmpdir/worker-c/action-manifest-stats
+manifest_a=$tmpdir/worker-c/actions/$key_a/manifest
+manifest_b=$tmpdir/worker-c/actions/$key_b/manifest
 sleep 1.1
 worker c "$spec_c"
 expect c 0
-require_grep "$tmpdir/worker-c/actions/$key_b/manifest" "$manifest_stats"
-ln "$manifest_stats" "$tmpdir/stats-held"
+require_grep "$(sha256sum < "$manifest_b" | cut -d' ' -f1)$" "$manifest_b.stat-v1"
+require_grep "$(sha256sum < "$manifest_a" | cut -d' ' -f1)$" "$manifest_a.stat-v1"
+ln "$manifest_a.stat-v1" "$tmpdir/stats-held"
 worker c "$spec_a2"
 expect c 0
 [[ $(stat -c %i "$stem_a.dat") == "$inode_a" ]] || { echo "worker c installed A again" >&2; exit 1; }
@@ -709,16 +711,14 @@ expect c 0
 # A kept dependency's manifest hash is recorded by the manifest's stat once
 # the manifest is more than a second older than the hydrate, and trusted
 # while the stat is unchanged; a change to the manifest still shows.
-[[ "$manifest_stats" -ef "$tmpdir/stats-held" ]] || {
+[[ "$manifest_a.stat-v1" -ef "$tmpdir/stats-held" ]] || {
   echo "worker c rewrote unchanged manifest stats after a smaller action" >&2; exit 1; }
-grep -qF "$tmpdir/worker-c/actions/$key_a/manifest" "$tmpdir/worker-c/action-manifest-stats" || {
-  echo "worker c recorded no stat of A's manifest" >&2; cat "$tmpdir/worker-c/action-manifest-stats" >&2; exit 1; }
 worker c "$spec_a2"
 expect c 0
 [[ $(stat -c %i "$stem_a.dat") == "$inode_a" ]] || { echo "worker c installed A again on its recorded stat" >&2; exit 1; }
 grep -qE "^phase-ms=(.*,)?hydstatn:[1-9][0-9]*(,|\$)" "$tmpdir/c.result" || {
   echo "worker c hashed every manifest again despite its recorded stats:" >&2; cat "$tmpdir/c.result" >&2; exit 1; }
-printf '\n' >> "$tmpdir/worker-c/actions/$key_a/manifest"
+printf '\n' >> "$manifest_a"
 worker c "$spec_a2"
 expect c 0
 grep -qE "^phase-ms=(.*,)?hydinstn:[1-9][0-9]*(,|\$)" "$tmpdir/c.result" || {

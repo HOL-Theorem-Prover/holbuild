@@ -1026,7 +1026,7 @@ require_grep $'^holbuild: cone journal\twrite\t' "$tmpdir/remote/cas/$(result_lo
 marks=("$worker_cache"/action-locks/cone-deps/*)
 [[ ${#marks[@]} == 1 && -f ${marks[0]} ]] || { echo "a record write did not mark its bundle" >&2; exit 1; }
 touch -d @946684800 "${marks[0]}"
-rm -f "$worker_cache/action-manifest-stats"
+find "$worker_cache/actions" -name manifest.stat-v1 -type f -delete
 cone_check cone-hit hit
 exec_action_phases cone-walk | grep -qx 'cachewalkmanifestlocaln:[1-9][0-9]*'
 require_no_grep '^phase-ms=.*cachewalk' "$tmpdir/cone-hit.result"

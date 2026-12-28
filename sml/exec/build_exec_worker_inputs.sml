@@ -1034,52 +1034,62 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
        exec-action writes in its own cache: a stat is kept only when taken
        before the read, equal after it, and older than the scan by more than
        a second, so any later replacement shows in the stat. *)
-    val manifest_stats_file = OS.Path.concat (cache, "action-manifest-stats")
     val scan_ns = Time.toNanoseconds (Time.now ())
-    val stats = ref (NONE : HolbuildStatCache.instance option)
-    val stats_changed = ref false
-    fun load_known () =
-      case !stats of
-          SOME seen => seen
-        | NONE =>
-            let val seen = HolbuildStatCache.load {path = manifest_stats_file}
-                           handle _ => HolbuildStatCache.new_instance true (SOME manifest_stats_file)
-                                         (HolbuildStatCache.empty_entries ())
-            in stats := SOME seen; seen end
-    fun see seen path entry =
-      HolbuildStatCache.with_lock seen (fn () =>
-        (#entries seen := Binarymap.insert (!(#entries seen), path, entry);
-         stats_changed := true))
-    fun source_sha seen known key hit =
+    val new_stats = ref ([] : (string * string) list)
+    val stats_lock = Mutex.mutex ()
+    fun read_stamp path prefix =
+      let
+        val hash_start = size prefix
+        val record_size = hash_start + 65
+        val (input, _) = HolbuildFileUtil.open_regular path
+        val text = HolbuildFileUtil.with_input_stream input
+          (fn input => TextIO.inputN (input, record_size + 1))
+      in
+        if size text = record_size andalso String.isPrefix prefix text andalso String.isSuffix "\n" text then
+          let val hash = String.substring (text, hash_start, 64)
+          in if HolbuildHash.valid_sha256 hash then SOME hash else NONE end
+        else NONE
+      end
+      handle IO.Io _ => NONE | OS.SysErr _ => NONE
+    fun save_stamp (path, text) =
+      HolbuildFileUtil.write_text_atomic_using OS.FileSys.rename path text
+      handle IO.Io _ => () | OS.SysErr _ => ()
+    fun source_sha key hit =
       let val path = HolbuildCache.action_manifest cache key
       in
         case HolbuildStatCache.stat_ident path of
             NONE => NONE
           | SOME ident =>
-              case Binarymap.peek (known, path) of
-                  SOME (recorded, hash) =>
-                    if HolbuildStatCache.same_ident (recorded, ident) then (hit := true; SOME hash)
-                    else hash_manifest seen key path ident
-                | NONE => hash_manifest seen key path ident
+              let
+                val stamp = path ^ ".stat-v1"
+                val prefix = HolbuildStatCache.ident_text ident ^ "\t"
+                val settled = not (HolbuildStatCache.racy_at scan_ns ident)
+                fun hash_manifest text =
+                  let val hash = HolbuildHash.string_sha256 text
+                  in
+                    Option.app
+                      (fn after =>
+                          if HolbuildStatCache.same_ident (ident, after) then
+                            let val record = prefix ^ hash ^ "\n"
+                            in
+                              Mutex.lock stats_lock;
+                              new_stats := (stamp, record) :: !new_stats;
+                              Mutex.unlock stats_lock
+                            end
+                          else ())
+                      (if settled then HolbuildStatCache.stat_ident path else NONE);
+                    hash
+                  end
+              in
+                case if settled then read_stamp stamp prefix else NONE of
+                    SOME hash => (hit := true; SOME hash)
+                  | NONE => Option.map hash_manifest (HolbuildCache.get_action cache key)
+              end
       end
-    and hash_manifest seen key path ident =
-      Option.map
-        (fn text =>
-            let val hash = HolbuildHash.string_sha256 text
-            in
-              case HolbuildStatCache.stat_ident path of
-                  SOME after =>
-                    if HolbuildStatCache.same_ident (ident, after) andalso not (HolbuildPlanRecord.racy_at scan_ns ident)
-                    then see seen path (ident, hash)
-                    else ()
-                | NONE => ();
-              hash
-            end)
-        (HolbuildCache.get_action cache key)
     (* A dependency installed from the local cache's current entry for its
        key, with the .uo this spec would write, stays. *)
-    fun kept seen known hit (stem, path, key, source, parents, mldeps, uo) =
-      source_sha seen known key hit = SOME source andalso
+    fun kept hit (stem, path, key, source, parents, mldeps, uo) =
+      source_sha key hit = SOME source andalso
       uo = manifest_hash (uo_lines stem {parents = parents, mldeps = mldeps}) andalso
       let val remapped = Base.hfs_remapped_path path
       in present (List.concat (map (fn suffix => [path ^ suffix, remapped ^ suffix]) [".sig", ".sml", ".dat", ".ui", ".uo"]))
@@ -1159,11 +1169,9 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
         in
           if List.exists (Option.isSome o #2) checks then
             let
-              val seen = load_known ()
-              val known = !(#entries seen)
               fun check (dep, candidate, keep, hit) =
                 case candidate of
-                    SOME input => keep := restorable (fn _ => kept seen known hit input) dep
+                    SOME input => keep := restorable (fn _ => kept hit input) dep
                   | NONE => ()
               val _ = Scheduling.transfer_all check checks
               val (stale, hits) = List.foldr collect ([], 0) checks
@@ -1435,9 +1443,8 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
     in
     hydrate_step "hydsave" (fn () => Resident.save resident);
     (* A stale or missing record only means a manifest is hashed again. *)
-    Option.app (fn seen =>
-        hydrate_step "hydstatsave" (fn () => HolbuildStatCache.flush seen handle _ => ()))
-        (if !stats_changed then !stats else NONE);
+    if null (!new_stats) then ()
+    else hydrate_step "hydstatsave" (fn () => Scheduling.transfer_all save_stamp (!new_stats));
     light_records
     end
   end
