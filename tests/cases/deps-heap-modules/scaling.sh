@@ -71,6 +71,37 @@ with (cache / "action-manifest-stats").open("w") as legacy:
 PY
 }
 
+trace_store_only_sweep() {
+  local size=$1 cache=$tmpdir/sweep-cache-$1 prefix=$tmpdir/sweep-$1
+  python3 - "$cache" "$size" <<'PY'
+from pathlib import Path
+import sys
+
+cache = Path(sys.argv[1])
+for n in range(int(sys.argv[2])):
+    key = f"{n:064x}"
+    entry = cache / "actions" / key
+    entry.mkdir(parents=True)
+    (entry / "manifest").write_text(f"blob dat {key}\n")
+    blob = cache / "blobs" / key
+    blob.parent.mkdir(exist_ok=True)
+    blob.write_bytes(b"data")
+family = cache / "checkpoint-store" / "family"
+family.mkdir(parents=True)
+with (family / "heap").open("wb") as heap:
+    heap.truncate(2 * 1024**3)
+PY
+  local limit name
+  for limit in 4 1; do
+    name=$prefix-$limit
+    HOLBUILD_CACHE=$cache strace -f -ff -qq -ttt -s 0 -y -e trace=getdents64 -o "$name.trace" \
+      "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" exec-action --sweep-only --cache-limit-gb "$limit" \
+      --cache-reserve-gb 0 --cache-min-free-gb 0 > "$name.log" 2>&1
+  done
+  require_no_file "$cache/checkpoint-store/family"
+  python3 "$SCRIPT_DIR/check-trace.py" "$prefix-1" store-only "$prefix-4" "$cache"
+}
+
 linked_checkpoint_blob() {
   local restored inode links
   restored=$(find "$1/checkpoints" -name deps_loaded.save -print)
@@ -98,6 +129,7 @@ trace_short_and_prefetch() (
   store=${modules%/*}
 
   for size in 20 2000; do
+    trace_store_only_sweep "$size"
     seed_scaling_store "$store" "$checkpoint_store" "$size"
     cp -p "$backup/${modules#"$worker"/}" "$modules"
     cp "$tmpdir/short.entry" "$entries/${short_entry##*/}"

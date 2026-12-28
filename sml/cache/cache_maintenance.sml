@@ -397,7 +397,8 @@ fun cache_root_id path =
 
 fun cache_roots strict include_completions cache =
   let
-    fun tree name path = {name = name, id = fn () => cache_root_id path, measure = fn () => cache_root_bytes strict path}
+    fun tree name path = {name = name, path = path, id = fn () => cache_root_id path,
+                          measure = fn () => cache_root_bytes strict path}
     val store = Checkpoints.share_store cache
     fun store_bytes () =
       if include_completions then cache_root_bytes strict store
@@ -422,8 +423,8 @@ fun cache_roots strict include_completions cache =
              sum (map HolbuildHolSharedCache.entry_dir_for_key (HolbuildHolSharedCache.toolchain_keys strict))
       end
   in
-    [{name = "store", id = fn () => cache_root_id store, measure = store_bytes},
-     {name = "toolchain", id = toolchain_id, measure = toolchain_bytes},
+    [{name = "store", path = store, id = fn () => cache_root_id store, measure = store_bytes},
+     {name = "toolchain", path = HolbuildHolSharedCache.toolchains_dir (), id = toolchain_id, measure = toolchain_bytes},
      tree "actions" (HolbuildCache.actions_dir cache), tree "blobs" (HolbuildCache.blobs_dir cache),
      tree "modules" (HolbuildCache.theory_modules_dir cache)]
   end
@@ -450,6 +451,8 @@ fun cache_sweep strict label {cache, private_root, checkpoint_root, pinned_modul
         result
       end
     val evicted_any = ref false
+    val attempted = ref (Redblackset.empty String.compare)
+    val local_tier = ref false
     fun evict_family ({evict, ...} : cache_family) =
       (case evict () of
            NONE => NONE
@@ -466,11 +469,12 @@ fun cache_sweep strict label {cache, private_root, checkpoint_root, pinned_modul
       map (fn {mtime, evict} =>
         {mtime = mtime,
          evict = fn () =>
-           case evict () of
-               NONE => NONE
-             | result as SOME bytes =>
-                 (if bytes > 0 then note name bytes else ();
-                  result)})
+           (attempted := Redblackset.add (!attempted, name);
+            case evict () of
+                NONE => NONE
+              | result as SOME bytes =>
+                  (if bytes > 0 then note name bytes else ();
+                   result))})
     (* The last walk's sizes and action and blob entry counts, for the sweep line. *)
     val resident : (Position.int list * int * int) option ref = ref NONE
     fun entries dir =
@@ -509,6 +513,7 @@ fun cache_sweep strict label {cache, private_root, checkpoint_root, pinned_modul
         if not (needs_local routine) then routine
         else
           let
+            val _ = local_tier := true
             val {entries, old_orphans, young_orphans} =
               timed "local_families" (fn () => local_cache_families_for_cap strict cache (Time.now ()))
           in
@@ -521,9 +526,47 @@ fun cache_sweep strict label {cache, private_root, checkpoint_root, pinned_modul
               end)
           end
       end
+    (* A configured root can be an alias into another measured tree. *)
+    fun disjoint_roots ids =
+      let
+        fun present path =
+          (ignore (Posix.FileSys.lstat path); true)
+          handle e as OS.SysErr (_, err) =>
+            if File.missing_entry e orelse err = SOME Posix.Error.notdir then false else raise e
+        val shared_paths = List.mapPartial
+          (fn ({path, ...}, id) => if id = "excluded" then NONE else SOME path)
+          (ListPair.zip (roots, ids))
+        val paths = case private_root of SOME path => path :: shared_paths | NONE => shared_paths
+        val paths = map FS.fullPath (List.filter present paths)
+        fun contains dir path = dir = path orelse String.isPrefix (if dir = "/" then dir else dir ^ "/") path
+        fun disjoint [] = true
+          | disjoint (path :: rest) =
+              not (List.exists (fn other => contains path other orelse contains other path) rest) andalso disjoint rest
+      in
+        disjoint paths
+      end
+      handle OS.SysErr _ => false
+    fun measure_evicted {measured, ids, sizes} =
+      case !resident of
+          SOME (_, actions, blobs) =>
+            if !local_tier orelse ids <> root_ids () orelse not (disjoint_roots ids) then measure_shared ()
+            else
+              let
+                val sizes = ListPair.map
+                  (fn ({name, measure, ...}, bytes) =>
+                    if Redblackset.member (!attempted, if name = "modules" then "module" else name)
+                    then measure () else bytes) (roots, sizes)
+              in
+                resident := SOME (sizes, actions, blobs);
+                {measured = measured, ids = ids, sizes = sizes}
+              end
+        | NONE => measure_shared ()
     (* Concurrent publication can grow a root while an explicit sweep finds
        every candidate busy, so it always walks again. *)
-    fun remeasure shared = if strict orelse !evicted_any then timed "rewalk" measure_shared else shared
+    fun remeasure shared =
+      if strict then timed "rewalk" measure_shared
+      else if !evicted_any then timed "rewalk" (fn () => measure_evicted shared)
+      else shared
     (* gc.lock is also shared by explicit cache gc. The action-root
        lock lives outside locks/ and can be container-private. *)
     val lock_path = HolbuildCache.gc_lock_path cache
