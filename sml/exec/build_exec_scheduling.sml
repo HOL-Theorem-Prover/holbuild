@@ -178,7 +178,8 @@ fun load_ahead_with_parent_wait parent_wait {tc, root, plan, base_context, view,
 fun load_ahead_locally setup action stage log_dir run =
   load_ahead_with_parent_wait (fn _ => fn _ => ()) setup action stage log_dir run
 
-fun build_speculative_observed progress {check, observe_child, current_log_dir, make_action} options tc project base_context plan keys toolchain_key run_dir view name on_outline ahead node =
+fun build_speculative_observed (watch as {progress, ...})
+    {check, observe_child, current_log_dir, make_action} options tc project base_context plan keys toolchain_key run_dir view name on_outline ahead node =
   let
     val root = Base.project_artifact_root project
     val policy = LocalBuild.speculative_policy (TheoryActions.checkpoint_policy_for_node options project node)
@@ -211,7 +212,7 @@ fun build_speculative_observed progress {check, observe_child, current_log_dir, 
             {resume = NONE, policy = policy, early_failure = NONE}
         val generated_metadata =
           case progress of
-              NONE => LocalBuild.with_outline_watch stage publish_outline run_child
+              NONE => LocalBuild.with_outline_watch_poll watch stage publish_outline run_child
             | SOME _ => run_child ()
         val _ =
           if Checkpoints.path_exists (Base.stage_finalized_marker stage) then ()
@@ -224,12 +225,12 @@ fun build_speculative_observed progress {check, observe_child, current_log_dir, 
   in
     (case progress of
          NONE => execute ()
-       | SOME _ => LocalBuild.with_outline_watch_poll progress stage publish_outline execute)
+       | SOME _ => LocalBuild.with_outline_watch_poll watch stage publish_outline execute)
     handle e => (Base.remove_tree (Checkpoints.stage_root_at root key); raise e)
   end
 
 fun build_speculative setup options tc project base_context plan keys toolchain_key run_dir view name on_outline ahead node =
-  build_speculative_observed NONE setup options tc project base_context plan keys toolchain_key run_dir view name on_outline ahead node
+  build_speculative_observed {progress = NONE, report_after_failure = true} setup options tc project base_context plan keys toolchain_key run_dir view name on_outline ahead node
 
 fun build_failure e =
   case e of
@@ -517,8 +518,9 @@ fun build_parallel build_one is_settled is_failed dat_hash_cache status (options
           else load_ahead run progress outlines late
         fun build () =
           (if #use_cache options then LocalBuild.write_proof_runtime_module tc else ();
-          build_speculative_observed progress {check = fn () => (), observe_child = fn _ => (), current_log_dir = NONE,
-                             make_action = TheoryActions.theory_action} options tc project
+          build_speculative_observed {progress = progress, report_after_failure = false}
+            {check = fn () => (), observe_child = fn _ => (), current_log_dir = NONE,
+             make_action = TheoryActions.theory_action} options tc project
             base_context plan keys toolchain_key run_dir view (Int.toString gen) (publish_theory_outline run) load (node id))
         val outcome =
           (if not (is_cold id) then Schedule.NotCold

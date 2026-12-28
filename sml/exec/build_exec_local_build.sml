@@ -1851,7 +1851,7 @@ fun install_theory_outline root plan view stage base node =
   end
 
 (* The worker can finish before the watcher observes the marker; check it again after joining. *)
-fun with_outline_watch_poll progress stage on_outline f =
+fun with_outline_watch_poll {progress, report_after_failure} stage on_outline f =
   let
     val ready = OS.Path.concat(Base.stage_outline_dir stage, "ready")
     val mutex = Mutex.mutex ()
@@ -1886,15 +1886,18 @@ fun with_outline_watch_poll progress stage on_outline f =
         Option.app (fn e => raise e)
           (locked (fn () => (finished := true; ConditionVar.broadcast changed; wait ())))
       end
-    val result = f () handle e => (join (); ignore (observe_phases ()); raise e)
+    fun finish report_outline =
+      (join ();
+       if report_outline then observe_outline () else ();
+       ignore (observe_phases ()))
+    val result = f () handle e => (finish report_after_failure; raise e)
   in
-    join ();
-    observe_outline ();
-    ignore (observe_phases ());
+    finish true;
     result
   end
 
-fun with_outline_watch stage on_outline f = with_outline_watch_poll NONE stage on_outline f
+fun with_outline_watch stage on_outline f =
+  with_outline_watch_poll {progress = NONE, report_after_failure = false} stage on_outline f
 
 exception AheadAbandoned of string
 
