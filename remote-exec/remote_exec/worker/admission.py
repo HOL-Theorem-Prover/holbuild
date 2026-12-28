@@ -24,6 +24,7 @@ class AdmissionShadow:
     spawn_us: int | None = None
     short_at_spawn: bool | None = None
     first_short_us: int | None = None
+    first_unknown_us: int | None = None
     short_seconds: float = 0.0
     would_release_us: int | None = None
     expiry_us: int | None = None
@@ -41,10 +42,16 @@ class AdmissionShadow:
     peak_anon_mb: int | None = None
     peak_rss_mb: int | None = None
 
-    def reported(self, payload: str, applied: bool | None) -> None:
+    def missing_sample(self) -> None:
+        if self.first_unknown_us is None:
+            self.first_unknown_us = now_us()
+        self.short_seconds = 0.0
+
+    def acknowledged(self, applied: bool) -> None:
         self.applied = applied
-        if applied is not None:
-            self.ack_us = now_us()
+        self.ack_us = now_us()
+
+    def reported(self, payload: str) -> None:
         with contextlib.suppress(ValueError):
             result = parse_result(payload)
             self.status = result.status
@@ -111,10 +118,10 @@ class AdmissionWait:
             return None
         except (OSError, ValueError):
             shortfall = None
-            self.shadow.short_seconds = 0.0
+            self.shadow.missing_sample()
         else:
             if shortfall is None and None in (memory.total, memory.budget, memory.available):
-                self.shadow.short_seconds = 0.0
+                self.shadow.missing_sample()
         if shortfall is None:
             self.short_seconds = 0.0
         else:

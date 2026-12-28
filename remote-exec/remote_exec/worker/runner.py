@@ -1305,7 +1305,6 @@ def run_one(
             nonlocal completed, applied
             completed = True
             lease.completing.set()
-            outcome: bool | None = None
             payload = None
             try:
                 with phases.timed("complete"):
@@ -1314,12 +1313,14 @@ def run_one(
                     )
                     if lease.admission is not None:
                         lease.admission.report_us = now_us()
-                    outcome = coordinator.complete(token, payload, claim.lease_s, start_sample=lease.start_sample)
-                    applied = outcome
+                    applied = coordinator.complete(
+                        token, payload, claim.lease_s, start_sample=lease.start_sample,
+                        on_acknowledged=lease.admission.acknowledged if lease.admission is not None else None,
+                    )
             finally:
                 lease.stop_renewing()
                 if lease.admission is not None and payload is not None:
-                    lease.admission.reported(payload, outcome)
+                    lease.admission.reported(payload)
 
         def given_back(record: str) -> str:
             # A protection refusal takes precedence for any result before launch.
