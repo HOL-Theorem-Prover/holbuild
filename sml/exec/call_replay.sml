@@ -251,19 +251,23 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
             fun publish_before (budget as {check, ...} : HolbuildFileLock.wait_budget) emit lines =
               let
                 val publish_chain = Actions.checkpoint_publisher_using (SOME budget) store family (TC.base_state tc)
-                fun publish line =
+                (* A handle goes out before the shared upload. A caller that
+                   can't open its state replays to the boundary instead. *)
+                fun keep line =
                   let
                     val reference = Actions.probe_generation_reference (String.fields (fn c => c = #"\t") line)
                     val _ = check ()
                     val _ = Actions.publish_probe_reference_using (SOME budget) store family publish_chain ancestry points reference
                       {announce = fn () => (), before_install = check}
-                    val _ =
-                      case remote of
-                          NONE => ignore (Actions.probe_generation store family reference)
-                        | SOME cache => HolbuildRemoteCallState.publish_for_attempt cache tc modules
-                            {store = store, family = family, handles = [line], stop = check} attempt
-                  in check (); emit line end
-              in List.app publish lines end
+                    val _ = Actions.probe_generation store family reference
+                    val _ = check ()
+                    val _ = emit (line ^ "\treplay=" ^ Option.getOpt (statement, "-"))
+                  in line end
+                val kept = map keep lines
+              in
+                Option.app (fn cache => HolbuildRemoteCallState.publish_for_attempt cache tc modules
+                  {store = store, family = family, handles = kept, stop = check} attempt) remote
+              end
           in launch validation {directory = stage, state = TC.base_state tc, chain = chain,
                      environment = environment, script = script, setup = setup,
                      publish = publish, publish_before = Option.map (fn _ => publish_before) save_before} end

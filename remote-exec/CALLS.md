@@ -27,7 +27,8 @@ per line.
   dependency identity the caller expects. For a handle from a failed edit
   verdict, supply `checkout`, the caller's checkout digest as used in the edit
   request. This also applies to a location call anchored on that verdict.
-- A handle with a generation opens that exact state or returns `unavailable`.
+- A handle with a generation opens that exact state or returns `unavailable`,
+  except a `before` handle with a `replay` field, described below.
   A solver opening a handle cannot rely on reading the script's own source
   by path. The temporary replay directory may have been removed.
   An unsaved handle with an empty generation requests a replay at its visit.
@@ -88,6 +89,11 @@ A follow-up opens the state with the same goal and skips replay. Saving is
 optional and leaves the solver result intact if the checkpoint cannot be
 written or published. Calls with placeholders, scratch inputs, a tool cache,
 or extra inputs or outputs continue to use locations.
+The handle is sent once the state is saved on the worker's host, before its
+shared copy is uploaded. Its `replay` field is the request's `statement`
+digest, or `-`. A follow-up on the fleet that cannot open the state, because
+the upload is unfinished or failed or the state was evicted, replays to the
+boundary instead. It reports `replay-us` and returns no new handle.
 Cursors increase in database commit order across all attempts of the call.
 
 For a scan point, each `candidate` or `checked` frame contains a JSON

@@ -757,7 +757,44 @@ fun execute (request : Request.t) worker_deadline lost connect can_write (bridge
 
 fun requested toolchain spec (request : Request.t) (fleet : fleet option) {check, stop, deadline, deliver, report, report_error, begin_before} =
   let
-    fun saved point =
+    fun replay before_saves ({file, deps, locations, placeholders, statement, origin} : Request.replay) =
+      let
+        fun launch remote attempt checkout before_admit load =
+          let
+            val tc = toolchain check
+            fun prepare dir run =
+              let val {spec, parents} = load dir
+              in
+                HolbuildCallReplay.with_source check remote tc
+                  {spec = spec, parents = parents, attempt = attempt, checkout = checkout, file = file, deps = deps,
+                   locations = locations, placeholders = placeholders, statement = statement,
+                   before_saves = before_saves} dir
+                  (fn validation => run_launch any_arrival validation locations run)
+              end
+              handle e as Inputs.ActionFailed (Inputs.InputMissing _, msg) =>
+                       if isSome remote then raise e else raise Ended (Unavailable msg)
+                   | e as Inputs.ActionFailed (Inputs.SpecRejected, msg) =>
+                       if isSome remote then raise e else raise Ended (Unavailable msg)
+          in start tc request {stop = stop, deadline = deadline, begin_before = begin_before} remote (before_admit tc) deliver report report_error prepare end
+        fun unavailable () = raise Ended (Unavailable "no local source build for the requested action and attempt")
+      in
+        case (spec, fleet) of
+            (SOME text, SOME {remote, attempt, checkout, admit, ...}) =>
+              launch (SOME remote) attempt checkout (fn tc => fn scratch =>
+                if admit {scratch = scratch, module_stores = [Base.module_store tc]}
+                then () else raise Ended MemoryRefused) (fn _ => {spec = text, parents = []})
+          | _ =>
+              (case origin of
+                   NONE => unavailable ()
+                 | SOME (identity as {attempt, ...}) =>
+                     case HolbuildBuildExecRemoteClient.local_replay_spec identity of
+                         NONE => unavailable ()
+                       | SOME {spec, parents} =>
+                           launch NONE attempt NONE (fn _ => fn _ => ()) (fn dir =>
+                             {spec = Inputs.fetch_spec_text_from NONE {hash = spec, dst = Path.concat (dir, "spec")},
+                              parents = parents}))
+      end
+    fun saved (point : Request.point, fallback) =
       let
         val ready = HolbuildToolchain.time_phase "call-find-state" (fn () => HolbuildSavedPoint.ready point)
         val _ = HolbuildToolchain.time_phase "call-wait-save" (fn () =>
@@ -792,6 +829,7 @@ fun requested toolchain spec (request : Request.t) (fleet : fleet option) {check
         fun run_pinned (state : HolbuildSavedPoint.state, provenance, stores) =
           let
             val _ = pinned "ok"
+            val _ = if isSome fleet then deliver "family" (#family point) else ()
             val _ = check ()
             val tc = toolchain check
             val _ = List.app HolbuildCache.touch stores
@@ -807,46 +845,19 @@ fun requested toolchain spec (request : Request.t) (fleet : fleet option) {check
              NONE => HolbuildSavedPoint.with_call_state check point run_pinned
            | SOME {remote, attempt, ...} =>
                HolbuildSavedPoint.with_fleet_state check remote attempt point run_pinned)
-        handle e => (if !pin_recorded then () else pinned "fail"; raise e)
+        handle e =>
+          if !pin_recorded then raise e
+          else
+            (pinned "fail";
+             case (e, fleet, fallback) of
+                 (HolbuildSavedPoint.Unavailable _, SOME _, SOME boundary) => replay false boundary
+               | _ => raise e)
       end
-    fun replay ({file, deps, locations, placeholders, statement, origin} : Request.replay) =
-      let
-        fun launch remote attempt checkout before_admit load =
-          let
-            val tc = toolchain check
-            fun prepare dir run =
-              let val {spec, parents} = load dir
-              in
-                HolbuildCallReplay.with_source check remote tc
-                  {spec = spec, parents = parents, attempt = attempt, checkout = checkout, file = file, deps = deps,
-                   locations = locations, placeholders = placeholders, statement = statement,
-                   before_saves = not (isSome fleet) orelse isSome begin_before} dir
-                  (fn validation => run_launch any_arrival validation locations run)
-              end
-              handle e as Inputs.ActionFailed (Inputs.InputMissing _, msg) =>
-                       if isSome remote then raise e else raise Ended (Unavailable msg)
-                   | e as Inputs.ActionFailed (Inputs.SpecRejected, msg) =>
-                       if isSome remote then raise e else raise Ended (Unavailable msg)
-          in start tc request {stop = stop, deadline = deadline, begin_before = begin_before} remote (before_admit tc) deliver report report_error prepare end
-        fun unavailable () = raise Ended (Unavailable "no local source build for the requested action and attempt")
-      in
-        case (spec, fleet) of
-            (SOME text, SOME {remote, attempt, checkout, admit, ...}) =>
-              launch (SOME remote) attempt checkout (fn tc => fn scratch =>
-                if admit {scratch = scratch, module_stores = [Base.module_store tc]}
-                then () else raise Ended MemoryRefused) (fn _ => {spec = text, parents = []})
-          | _ =>
-              (case origin of
-                   NONE => unavailable ()
-                 | SOME (identity as {attempt, ...}) =>
-                     case HolbuildBuildExecRemoteClient.local_replay_spec identity of
-                         NONE => unavailable ()
-                       | SOME {spec, parents} =>
-                           launch NONE attempt NONE (fn _ => fn _ => ()) (fn dir =>
-                             {spec = Inputs.fetch_spec_text_from NONE {hash = spec, dst = Path.concat (dir, "spec")},
-                              parents = parents}))
-      end
-  in case #target request of Request.Saved point => saved point | Request.Replay location => replay location end
+  in
+    case #target request of
+        Request.Saved target => saved target
+      | Request.Replay location => replay (not (isSome fleet) orelse isSome begin_before) location
+  end
 
 fun execute_local request results =
   let fun connect stop = (HolbuildCallResults.stop_when results stop; HolbuildCallResults.write results)
