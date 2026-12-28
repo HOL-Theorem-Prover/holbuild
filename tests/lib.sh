@@ -47,7 +47,7 @@ cleanup_temp_dir() {
       find "$dir" -mindepth 1 -type d \( -name checkpoint-store -o \
         \( -name cas -exec sh -c '
           marker=${1%/*}/.holbuild-test-remote-cache
-          [ ! -L "$marker" ] && [ -f "$marker" ]
+          [ ! -L "$marker" ] && [ -d "$marker" ]
         ' sh {} \; \) \) -prune -exec rm -rf {} + || true
     fi
     echo "keeping holbuild test temp dir: $dir" >&2

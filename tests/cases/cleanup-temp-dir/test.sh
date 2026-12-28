@@ -21,10 +21,9 @@ require_mode() {
 check_fixture() {
   local keep=$1 exit_code=$2 retained=$3
   local fixture=$tmpdir/fixture-$keep-$exit_code
-  mkdir -p "$fixture/readonly/closed" "$fixture/cache/checkpoint-store" \
-    "$fixture/remote/cas" "$fixture/project/cas"
+  mkdir -p "$fixture/readonly/closed" "$fixture/cache/checkpoint-store" "$fixture/project/cas"
   touch "$fixture/readonly/closed/log" "$fixture/cache/checkpoint-store/state" \
-    "$fixture/remote/cas/blob" "$fixture/project/cas/source"
+    "$fixture/project/cas/source"
   ln -s "$tmpdir/outside" "$fixture/linked-dir"
   ln -s "$tmpdir/outside" "$fixture/project/checkpoint-store"
   ln "$tmpdir/outside/shared" "$fixture/linked-file"
@@ -36,6 +35,8 @@ check_fixture() {
     source "$1"
     trap '\''cleanup_test_server "$2" "${server_pid:-}" "$?"'\'' EXIT
     start_remote_cache_server "$2/remote" "$2/server"
+    find "$2/remote" -type f -delete
+    curl -fsS -X PUT --data-binary blob "$remote_url/cas/blob" > /dev/null
     exit "$3"
   ' bash "$SCRIPT_DIR/../../lib.sh" "$fixture" "$exit_code" 2>"$tmpdir/cleanup.log" || status=$?
   [[ "$status" == "$exit_code" ]]
