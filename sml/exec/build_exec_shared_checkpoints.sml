@@ -468,7 +468,7 @@ sig
                       finished : bool, kept : bool, timing_complete : bool}
   type record = {input_key : string, attempt : string, source_hash : string, family : string, inputs : inputs option, runtime : string,
                  deps_key : string, deps_output_key : string, heap_key : string option, preload_family : string option,
-                 prefix_complete : bool, declarations : declaration list, contexts : state list, points : state list}
+                 prefix_complete : bool, declarations : declaration list, contexts : state list, points : state list, timed_out : string list}
   type evidence
   val read_evidence : string -> evidence
   val cached_evidence : (string * string) list -> evidence
@@ -518,7 +518,7 @@ sig
                        context_paths : {start : int, boundary : int, path : string} list,
                        resumed : TheoryActions.edit_resume option, resume_before : int, prefix_complete : bool, declaration_ends : int list,
                        theorem_checkpoints : HolbuildTheoryCheckpoints.checkpoint list, evidence : evidence, points : state list,
-                       deps_output_key : string, heap_key : string, timeouts : ProofSetup.proof_timeouts, preload_family : string option} -> bool
+                       timed_out : bool, deps_output_key : string, heap_key : string, timeouts : ProofSetup.proof_timeouts, preload_family : string option} -> bool
 end =
 struct
   structure Protocol = HolbuildAnalysisProtocol
@@ -539,7 +539,7 @@ struct
                       finished : bool, kept : bool, timing_complete : bool}
   type record = {input_key : string, attempt : string, source_hash : string, family : string, inputs : inputs option, runtime : string,
                  deps_key : string, deps_output_key : string, heap_key : string option, preload_family : string option,
-                 prefix_complete : bool, declarations : declaration list, contexts : state list, points : state list}
+                 prefix_complete : bool, declarations : declaration list, contexts : state list, points : state list, timed_out : string list}
 
   fun with_slot cache checkout source f =
     let
@@ -768,7 +768,8 @@ struct
                          kind "context-ref" (timed_state module_list_ref Context),
               points = kind "failed-step" (timed_state SavedModules FailedStep) @
                        kind "failed-point" (timed_state SavedModules FailedPoint) @
-                       kind "hole" (state SavedModules Hole)} : record)
+                       kind "hole" (state SavedModules Hole),
+              timed_out = values "timed-out"} : record)
       end) slot
 
   fun with_record_family ({store, path} : slot) family f =
@@ -912,7 +913,7 @@ struct
 
   fun write_index_with write path generation inputs
       ({input_key, attempt, source_hash, family, runtime, deps_key, deps_output_key, heap_key, preload_family,
-        contexts, points, declarations, prefix_complete, ...} : record) =
+        contexts, points, declarations, prefix_complete, timed_out, ...} : record) =
     let
       fun declaration_row ({start, boundary, elapsed_us, finished, prefix, kept, ...} : declaration) =
         row "declaration" [Int.toString start, Int.toString boundary, prefix, LargeInt.toString elapsed_us,
@@ -947,7 +948,7 @@ struct
                     "prefix_complete=" ^ Bool.toString prefix_complete, "untimed=" ^ String.concatWith "," untimed] @
           (case heap_key of SOME heap => ["heap_key=" ^ heap] | NONE => []) @
           (case preload_family of SOME heap => ["preload_family=" ^ heap] | NONE => []) @
-          ["runtime=" ^ runtime] @ getOpt (Option.map input_rows inputs, []) @
+          ["runtime=" ^ runtime] @ rows "timed-out" timed_out @ getOpt (Option.map input_rows inputs, []) @
           state_lines @ map declaration_row declarations @ rev (!module_rows))
     in write path index end
 
@@ -1040,6 +1041,9 @@ struct
   type edit_state =
     {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, parents : (string * string) list, id : string}
 
+  fun timeout_hashes (checkpoints : HolbuildTheoryCheckpoints.checkpoint list) ({heavy, ...} : ProofSetup.proof_timeouts) start =
+    map (ProofSetup.timeout_inputs_hash heavy) (List.filter (fn c => #theorem_start c = start) checkpoints)
+
   fun with_edit_resume (slot as {store, ...} : slot) base
         {action, source, first_changed, deps_output_key, heap_key, declaration_ends, requested_timeouts, theorem_checkpoints,
          parents_match} run =
@@ -1062,10 +1066,14 @@ struct
                 if #boundary state > getOpt (Option.map #boundary best, 0) andalso parents_match (#parents state)
                 then SOME state else best
             in List.foldl deepest NONE candidates end
+          fun already_timed_out start =
+            List.exists (fn hash => List.exists (fn timed_out => timed_out = hash) (#timed_out prior))
+              (timeout_hashes theorem_checkpoints requested_timeouts start)
           fun failed_resume ({start, reference, kind, parents, ...} : state, best) =
             case kind of
                 FailedStep _ =>
-                  if start > first_changed orelse start < #1 best orelse not (parents_match parents) then best
+                  if start > first_changed orelse start < #1 best orelse not (parents_match parents) orelse
+                     already_timed_out start then best
                   else
                     (let val {continuation_ok, timeouts, source_name_key, states, modules, parents} =
                            TheoryActions.probe_generation store family reference
@@ -1164,7 +1172,8 @@ struct
              deps_key = #deps_key record, deps_output_key = #deps_output_key record, heap_key = #heap_key record,
              preload_family = #preload_family record, prefix_complete = #prefix_complete record,
              declarations = map kept declarations,
-             contexts = retained :: List.filter (not o same_boundary) contexts, points = #points record}
+             contexts = retained :: List.filter (not o same_boundary) contexts, points = #points record,
+             timed_out = #timed_out record}
           val marker = Path.concat (staging, "retain-" ^ Int.toString boundary)
           val pending_dir = Path.concat (Path.dir index, ".retain-" ^ HolbuildTempPath.suffix ())
           val pending = Path.mkAbsolute {path = Path.concat (pending_dir, "index"), relativeTo = OS.FileSys.getDir ()}
@@ -1222,7 +1231,7 @@ struct
   fun write (slot as {store, path} : slot)
             {generation, carry_previous, attempt, inputs, action : Base.theory_action, base_state, source, source_hash, context_paths, resumed,
              resume_before, prefix_complete, declaration_ends, theorem_checkpoints, evidence : evidence, points,
-             deps_output_key, heap_key, timeouts, preload_family} =
+             timed_out, deps_output_key, heap_key, timeouts, preload_family} =
     let
       val family = TheoryActions.probe_family (#deps_key action) source_hash
       val directory = Path.concat (store, family)
@@ -1292,6 +1301,17 @@ struct
           val (carried_contexts, carried_points) = Option.getOpt (Option.map carried previous, ([], []))
           val contexts = fresh @ carried_contexts
           val points = points @ carried_points
+          (* Proofs that timed out while a failed step's state is kept:
+             with_edit_resume does not start them there again. *)
+          val new_timeouts =
+            if timed_out then
+              List.concat (map (timeout_hashes theorem_checkpoints timeouts o #start) (List.filter (not o #finished) declarations))
+            else []
+          val timed_out =
+            if List.exists (isSome o failed_step_start) points then
+              new_timeouts @ List.filter (fn old => not (List.exists (fn new => new = old) new_timeouts))
+                (getOpt (Option.map #timed_out previous, []))
+            else []
           val kept = Redblackset.addList (Redblackset.empty Int.compare, map #start contexts)
           val updated = Redblackset.addList (Redblackset.empty Int.compare, map #start declarations)
           val ends = Redblackset.addList (Redblackset.empty Int.compare, declaration_ends)
@@ -1323,7 +1343,7 @@ struct
           val record =
             {input_key = #input_key action, attempt = attempt, source_hash = source_hash, family = family, inputs = inputs, runtime = runtime,
              deps_key = #deps_key action, deps_output_key = deps_output_key, heap_key = SOME heap_key,
-             preload_family = preload_family, contexts = contexts, points = points,
+             preload_family = preload_family, contexts = contexts, points = points, timed_out = timed_out,
              prefix_complete = complete, declarations = prefix_rows @ declaration_rows}
         in
           write_index path generation inputs record;

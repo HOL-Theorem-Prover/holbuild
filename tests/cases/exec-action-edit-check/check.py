@@ -1307,6 +1307,27 @@ for script, seed, reason, evidence in (
     assert stopped["scan_stop"] == reason, stopped
     assert stopped["additional_failures"] == delayed_reports[1:], stopped
 
+# A proof that timed out from a failed step's state does not start there again.
+SCRIPT.write_bytes(ORIGINAL)
+build(timed_seed, "timed-edit", expected=1)
+timed_index, = (ROOT / "timed-edit" / "checkpoint-store").glob("checked-index.lease/*/current")
+
+
+def failed_step_states():
+    return {row.split(" ")[5] for row in timed_index.read_text().splitlines() if row.startswith("failed-step ")}
+
+
+stuck = ORIGINAL.replace(b'FAIL_TAC "original failure"', b"(fn g => (while true do (); ALL_TAC g))")
+seed_states = failed_step_states()
+timed = edit(stuck, timed_seed, "timed-edit")
+assert "timed out" in timed["detail"] and timed["used_state"] in seed_states, timed
+stuck_states = failed_step_states()
+below = stuck + b"\n(* below the timeout *)\n"
+timed_again = edit(below, Seed(timed["action"], timed_seed.spec), "timed-edit", previous=stuck)
+assert "timed out" in timed_again["detail"], timed_again
+assert timed_again.get("used_state") not in seed_states | stuck_states, timed_again
+discard_worker_caches("timed-edit")
+
 scan_specs = action_specs("--scan-failures", "5", "BTheory")
 assert "editcheck:BTheory" in scan_specs, scan_specs
 

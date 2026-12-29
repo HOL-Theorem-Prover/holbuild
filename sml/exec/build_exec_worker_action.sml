@@ -1526,7 +1526,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                            resumed = NONE, resume_before = size source, prefix_complete = true,
                            declaration_ends = map #2 (#spans (#declarations checkpoints)),
                            theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = Shared.Checked.cached_evidence parents,
-                           points = [], deps_output_key = deps_output_key, heap_key = heap_key, timeouts = ProofSetup.proof_timeouts policy,
+                           points = [], timed_out = false, deps_output_key = deps_output_key, heap_key = heap_key, timeouts = ProofSetup.proof_timeouts policy,
                            preload_family = preload_family})
                     in
                       Option.app (fn deps =>
@@ -2122,7 +2122,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
               end
             val verified_edit_parents = ref ([] : (string * string) list)
             fun observe_checked {publishable, context_paths, resumed, declaration_path, handles, continuations,
-                                 resume_before, prefix_complete, source_hash, saves_before_contexts} =
+                                 resume_before, prefix_complete, source_hash, saves_before_contexts, timed_out} =
               (checked_saves := !checked_saves + length context_paths + saves_before_contexts;
                finish_checked false;
                if not publishable then () else
@@ -2191,7 +2191,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                                    resumed = resumed, resume_before = resume_before, prefix_complete = prefix_complete,
                                    declaration_ends = map #2 (#spans (#declarations checkpoints)),
                                    theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = evidence,
-                                   points = points, deps_output_key = deps_output_key, heap_key = checked_heap_key (),
+                                   points = points, timed_out = timed_out, deps_output_key = deps_output_key, heap_key = checked_heap_key (),
                                    timeouts = ProofSetup.proof_timeouts policy, preload_family = preload_family}
                                    then offer_build_preparation slot else ();
                                    Option.app (fn ({request, emit, ...} : Edit.observer) =>

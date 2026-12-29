@@ -439,13 +439,18 @@ fun failed_prefix_checkpoint requested_timeout limit (checkpoint : HolbuildTheor
       | NONE => NONE
   else NONE
 
-(* HolbuildProofRuntime.repeat_timeout_marker lists, after a failed prefix's version
-   line, the hashed proof inputs that timed out resuming from it.  Only those
-   header lines are read: the rest of the .meta can be large. *)
+(* What a tactic timeout of this proof depends on.
+   HolbuildProofRuntime.repeat_timeout_marker hashes the same. *)
+fun timeout_inputs_hash heavy_timeout (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
+  HolbuildHash.string_sha256 (String.concatWith "\n"
+    [#tactic_text checkpoint, #failed_prefix_ok checkpoint, TheoryCache.timeout_text heavy_timeout])
+
+(* A failed prefix lists, after its version line, the proof inputs that timed
+   out resuming from it.  Only those header lines are read: the rest of the
+   .meta can be large. *)
 fun failed_prefix_repeats_timeout heavy_timeout (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
   let
-    val inputs = [#tactic_text checkpoint, #failed_prefix_ok checkpoint, TheoryCache.timeout_text heavy_timeout]
-    val marker = "timeout_tactic=" ^ HolbuildHash.string_sha256 (String.concatWith "\n" inputs) ^ "\n"
+    val marker = "timeout_tactic=" ^ timeout_inputs_hash heavy_timeout checkpoint ^ "\n"
     val input = TextIO.openIn (#failed_prefix_path checkpoint ^ ".meta")
     fun listed () =
       case TextIO.inputLine input of
