@@ -226,7 +226,7 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
         val preload = write_inputs staged
         val _ = Base.write_text generated
           (Setup.instrumented_source tc NONE policy NONE true (SOME timeout) (#source_name action)
-             source boundary theorem_checkpoints declaration_checkpoints termination_diagnostics declarations)
+             source boundary theorem_checkpoints declaration_checkpoints termination_diagnostics declarations true)
         val restore =
           if null restored then "val _ = use " ^ TC.sml_string preload ^ ";\n"
           else ""
@@ -330,7 +330,7 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
             (List.filter (fn cp => #boundary cp <= boundary) theorem_checkpoints) []
             (List.filter (fn t => #boundary t <= boundary) termination_diagnostics)
             {spans = List.filter (fn (_, stop) => stop <= boundary) (#spans declarations),
-             line_pragmas = List.filter (fn {offset, ...} => offset <= boundary) (#line_pragmas declarations)} ^
+             line_pragmas = List.filter (fn {offset, ...} => offset <= boundary) (#line_pragmas declarations)} true ^
            "\nval _ = HolbuildProbePoints.finish_declarations ();\n" ^
            "val _ = HolbuildCheckpointSaveRuntime.save_prepared_context " ^
            TC.sml_string save ^ " " ^ TC.sml_string timing ^ ";\n")
