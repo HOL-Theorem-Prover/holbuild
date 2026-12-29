@@ -228,6 +228,7 @@ struct
       val components = Provider.load Provider.LiveProvider
         {preparation = preparation, discovery = Index.restored_discovery packages sources}
       val plan = Plan.plan_roots components analysis (#holdir tc) sources (fn _ => List.filter is_real)
+      val _ = Plan.remember_base_loaded plan (HolbuildBuildExecWorkerRun.known_base_loaded_modules tc)
       val real_nodes = by Plan.key (List.filter is_real (Plan.selected_nodes plan))
 
       (* The new graph: base rows with the edited and new ones in place. *)

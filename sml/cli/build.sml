@@ -195,6 +195,7 @@ fun machine_plan (execution as {tc, project, resolution, targets, planner,
       let
         val keys = keys ()
         val _ = check plan
+        val _ = BP.remember_base_loaded plan (HolbuildBuildExecWorkerRun.known_base_loaded_modules tc)
         val _ = write_handoff toolchain_key
           (SOME {index = index, plan = plan, entry_plan = entry_plan, timeouts = #node_tactic_timeouts options})
       in fn () => run project options plan toolchain_key keys {entry_plan = entry_plan, generated = generated} end

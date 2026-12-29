@@ -275,8 +275,7 @@ fun preload_order_lines plan node =
   map (fn Base.LoadTheory name => "external_theory " ^ name
         | Base.LoadLibrary name => "external_lib " ^ name
         | Base.LoadObject name => "project_load " ^ name)
-      (Base.ordered_loads plan node (fn dep => Base.package dep ^ ":" ^ HolbuildBuildPlan.relative_path dep)
-                     (Base.project_preload_deps plan node))
+      (Base.preloads plan node (fn dep => Base.package dep ^ ":" ^ HolbuildBuildPlan.relative_path dep))
 
 fun project_input_line key input_key = "project " ^ key ^ " " ^ input_key
 

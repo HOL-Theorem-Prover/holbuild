@@ -695,12 +695,18 @@ fun ordered_loads plan node object deps =
         map (fn dep => (HolbuildBuildPlan.load_order plan dep, LoadObject (object dep)))
             (List.filter (fn dep => #kind (HolbuildBuildPlan.source_of dep) <> HolbuildSourceIndex.Sig) deps)))
 
-fun preload_loads root plan node =
-  ordered_loads plan node (fn dep => root_relative root (load_stem dep)) (project_preload_deps plan node)
-
 fun load_name (LoadTheory name) = name
   | load_name (LoadLibrary name) = name
   | load_name (LoadObject stem) = stem
+
+(* HOL's loader skips a module that the session starts with. *)
+fun preloads plan node object =
+  let
+    fun skipped (LoadObject _) = false
+      | skipped load = HolbuildBuildPlan.base_loaded plan (load_name load)
+  in List.filter (not o skipped) (ordered_loads plan node object (project_preload_deps plan node)) end
+
+fun preload_loads root plan node = preloads plan node (root_relative root o load_stem)
 
 fun sml_like_manifest_lines plan node stem =
   map load_name (ordered_loads plan node (stem o load_stem) (HolbuildBuildPlan.direct_project_deps plan node)) @
