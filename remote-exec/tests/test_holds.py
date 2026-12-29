@@ -1,11 +1,13 @@
+import asyncio
 from collections import deque
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
 
-from remote_exec.coordinator import holds
+from remote_exec.coordinator import Coordinator, holds
 from remote_exec.coordinator.check_wait import CheckWaitLog
 from remote_exec.coordinator.hosts import HostTracker
 from remote_exec.coordinator.models import Hold, HostReport, ReadyCheck
@@ -177,22 +179,53 @@ def test_check_hold_end_uses_the_deadline_even_before_the_timer_runs() -> None:
     assert waits.capture(check, upload, leased, hosts) is None
 
 
-def test_old_ready_refresh_records_publication_during_lease_write() -> None:
-    waits = CheckWaitLog()
-    hosts = HostTracker()
-    hosts.host_bases["a"] = 1
+@pytest.mark.parametrize("expiry_ms", [10395, 12000])
+async def test_old_ready_refresh_records_publication_during_lease_write(
+    coordinator: Coordinator, expiry_ms: int
+) -> None:
     first = ReadyCheck(UUID(int=1), "standard", "input", "pkg:a", START)
-    expiry = START + timedelta(seconds=2)
-    ready = ReadyCheck(first.batch_id, first.tier, first.input_key, first.theory, expiry)
-    upload = holds.CheckRouting("a", None, until=expiry + timedelta(seconds=2), publication=True)
-    assert waits.observe(first, upload, START, hosts) is not None
-    trace = waits.capture(ready, upload, expiry + timedelta(milliseconds=600), hosts)
+    expiry = START + timedelta(milliseconds=expiry_ms)
+    ready = replace(first, at=expiry)
+    coordinator.hosts.host_bases["a"] = 1
+    coordinator.locality_index.last_host[first.theory] = "a"
+    coordinator.holds.checks[first.key] = first
+    upload = coordinator.holds.register(
+        first.theory,
+        UUID(int=2),
+        "a",
+        expiry - timedelta(milliseconds=100),
+        asyncio.get_running_loop().time(),
+        kind="ordinary",
+    )
+    now = expiry + timedelta(milliseconds=600)
+    coordinator.clock = lambda: now
+    coordinator._wake_check(first)
+    route = coordinator._route_check(ready, now)
+    assert route.publication
+    trace = coordinator.check_waits.capture(ready, route, now, coordinator.hosts)
     assert trace is not None
     trace.versions = deque(maxlen=32)
-    finished = expiry + timedelta(milliseconds=605)
-    assert waits.observe(first, holds.CheckRouting("a", None), finished, hosts, "finished") is trace
-    assert trace.matches(ready)
+    now = expiry + timedelta(milliseconds=605)
     before = expiry + timedelta(milliseconds=603)
     after = expiry + timedelta(milliseconds=610)
+    coordinator._wake_check_at_deadline(first.key)
+    assert trace.hold_end(after) == "610:publication_taken"
+    coordinator._end_publication(upload, "finished")
+    assert trace.matches(ready)
     assert trace.at_lease(before).hold_end(before) == "603:publication_taken"
     assert trace.at_lease(after).hold_end(after) == "605:publication_released:finished"
+
+
+def test_new_readiness_without_a_saver_samples_no_old_workers() -> None:
+    hosts = HostTracker()
+    hosts.host_bases["a"] = 1
+    waits = CheckWaitLog()
+    first = ReadyCheck(UUID(int=1), "standard", "input", "pkg:a", START)
+    assert waits.observe(first, holds.CheckRouting("a", None), START, hosts) is not None
+    expiry = START + timedelta(seconds=2)
+    ready = replace(first, at=expiry)
+    trace = waits.capture(ready, holds.CheckRouting(None, None), expiry, hosts)
+    assert trace is not None
+    waits.observe(ready, holds.CheckRouting("b", None), expiry + timedelta(milliseconds=100), hosts)
+    assert trace.saver is None and trace.capacity.room is None
+    assert trace.events[0].detail.startswith("None:lost_saver")

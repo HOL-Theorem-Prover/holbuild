@@ -51,7 +51,7 @@ class OfferCounts:
 class WaitTrace:
     check: ReadyCheck
     start: datetime
-    saver: str
+    saver: str | None
     capacity: CheckCapacity
     events: list[WaitEvent] = field(default_factory=list)
     last_route: CheckRouting | None = None
@@ -90,7 +90,7 @@ class WaitTrace:
         else:
             self.tail += 1
 
-    def restart(self, check: ReadyCheck, start: datetime, saver: str, capacity: CheckCapacity) -> None:
+    def restart(self, check: ReadyCheck, start: datetime, saver: str | None, capacity: CheckCapacity) -> None:
         self.check = check
         self.start = start
         self.events = [event for event in self.events if event.at >= start]
@@ -207,12 +207,14 @@ class CheckWaitLog:
             return None
         trace = self.traces.get(check.key)
         if trace is not None and check.at is not None and check.at < trace.start:
-            if now >= trace.start:
-                trace.route(now, route, outcome)
             return trace
         if trace is not None and check.at is not None and check.at > trace.start:
-            saver = route.saver or trace.saver
-            trace.restart(check, check.at, saver, hosts.check_capacity(saver, check.tier, now))
+            capacity = (
+                hosts.check_capacity(route.saver, check.tier, now)
+                if route.saver is not None
+                else CheckCapacity(0, 0, 0, 0, None)
+            )
+            trace.restart(check, check.at, route.saver, capacity)
         if trace is None or not trace.matches(check):
             self.forget(check.key)
             if route.saver is None or check.at is None:

@@ -3492,6 +3492,12 @@ class Coordinator:
     ) -> bool:
         now = self.clock()
         route = self._route_check(check, now, check_hosts=check_hosts)
+        # A claim can see a peer lease expire before the wake timer does.
+        # Even an unchanged old route can hide the newer hold's release.
+        trace = self.check_waits.traces.get(check.key)
+        if trace is not None and check.at is not None and check.at < trace.start <= now:
+            current = self._route_check(trace.check, now, check_hosts=check_hosts)
+            trace.route(now, current, outcome)
         previous = self.check_routes.get(check.key)
         if changed_only and route == previous:
             return False
