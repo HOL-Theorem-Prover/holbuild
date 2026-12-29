@@ -2262,10 +2262,12 @@ class Coordinator:
             include_pending=include_pending,
         )
 
-    def _check_hosts_by_tier(self, now: datetime) -> _CheckHosts:
+    def _check_hosts_by_tier(self, now: datetime, *, register_waiters: bool = True) -> _CheckHosts:
         @functools.cache
         def kept(tier: str) -> set[str]:
-            return self._kept_hosts(1, tier)
+            if register_waiters:
+                return self._kept_hosts(1, tier)
+            return self._kept_hosts(1, tier, register_waiters=False)
 
         @functools.cache
         def eligible(tier: str, include_pending: bool) -> tuple[str, ...]:
@@ -3204,6 +3206,7 @@ class Coordinator:
         tier: str = "standard",
         *,
         ahead: bool = False,
+        register_waiters: bool = True,
     ) -> set[str]:
         """Pack enough hosts for the tier's live leases and ready work, leaving other burst hosts to drain.
 
@@ -3221,7 +3224,9 @@ class Coordinator:
             now,
             full,
             {(lease.host, lease.worker) for lease in ordinary},
-            self._packing_waiters(tier, ahead=ahead, burst_only=burst_only, full=full),
+            self._packing_waiters(
+                tier, ahead=ahead, burst_only=burst_only, full=full, register_waiters=register_waiters
+            ),
             leases,
             self._burst_ranks(now),
         )
@@ -3250,6 +3255,7 @@ class Coordinator:
         ahead: bool,
         burst_only: bool,
         full: set[str],
+        register_waiters: bool,
     ) -> Counter[str]:
         return Counter(
             w.rank.host_id
@@ -3259,7 +3265,7 @@ class Coordinator:
             and tier in w.tiers
             and (not burst_only or "high" in w.tiers)
             and (w.ahead or not ahead)
-            and self._waiter_available(w, full)
+            and self._waiter_available(w, full, register_waiters=register_waiters)
         )
 
     def _packing_capacity(self, host: str, packing: _HostPacking) -> _HostCapacity | None:
@@ -3440,10 +3446,11 @@ class Coordinator:
             self.holds.after_last_grant(check) and not self._route_check(check, now, check_hosts=check_hosts).hosts
         )
 
-    def _waiter_available(self, waiter: ClaimWaiter, full: set[str]) -> bool:
+    def _waiter_available(self, waiter: ClaimWaiter, full: set[str], *, register_waiters: bool = True) -> bool:
         host = waiter.rank.host_id
         if host in full:
-            self.waiting_for_room[host] = 0
+            if register_waiters:
+                self.waiting_for_room[host] = 0
             return False
         return self.hosts.quarantine(host, self.clock, kind=waiter.kind) is None
 
@@ -3496,7 +3503,10 @@ class Coordinator:
         # Even an unchanged old route can hide the newer hold's release.
         trace = self.check_waits.traces.get(check.key)
         if trace is not None and check.at is not None and check.at < trace.start <= now:
-            current = self._route_check(trace.check, now, check_hosts=check_hosts)
+            # Host packing normally registers full hosts for a later wake.
+            current = self._route_check(
+                trace.check, now, check_hosts=self._check_hosts_by_tier(now, register_waiters=False)
+            )
             trace.route(now, current, outcome)
         previous = self.check_routes.get(check.key)
         if changed_only and route == previous:

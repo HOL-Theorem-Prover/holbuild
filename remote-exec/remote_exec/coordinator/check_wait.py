@@ -151,6 +151,8 @@ class WaitTrace:
         return f"{round((at - self.start).total_seconds() * 1000)}:{self.hold}_{cause}"
 
     def route(self, now: datetime, route: CheckRouting, outcome: PublicationEnd | None = None) -> None:
+        if route == self.last_route:
+            return
         self.checkpoint(now)
         reason = self._reason(route)
         hold = "preferred" if route.ordinary_hold and not route.publication else reason
@@ -163,10 +165,9 @@ class WaitTrace:
         elif self.deadline is not None and now < self.deadline and self.release is None:
             cause = outcome if self.hold == "publication" and outcome else reason
             self.release = now, f"released:{cause}"
-        if route != self.last_route:
-            detail = f"{route.saver!r}:{reason}:{hold}"
-            self.event(WaitEvent(now, detail, route.until, route.unavailable or "available"))
-            self.last_route = route
+        detail = f"{route.saver!r}:{reason}:{hold}"
+        self.event(WaitEvent(now, detail, route.until, route.unavailable or "available"))
+        self.last_route = route
 
 
 class CheckWaitLog:

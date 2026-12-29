@@ -7,10 +7,10 @@ from uuid import UUID
 
 import pytest
 
-from remote_exec.coordinator import Coordinator, holds
-from remote_exec.coordinator.check_wait import CheckWaitLog
+from remote_exec.coordinator import ClaimWaiter, Coordinator, holds
+from remote_exec.coordinator.check_wait import CheckWaitLog, WaitTrace
 from remote_exec.coordinator.hosts import HostTracker
-from remote_exec.coordinator.models import Hold, HostReport, ReadyCheck
+from remote_exec.coordinator.models import Hold, HostReport, Publication, ReadyCheck
 from remote_exec.formats import WorkerKind
 
 START = datetime(2026, 1, 1, tzinfo=UTC)
@@ -179,10 +179,9 @@ def test_check_hold_end_uses_the_deadline_even_before_the_timer_runs() -> None:
     assert waits.capture(check, upload, leased, hosts) is None
 
 
-@pytest.mark.parametrize("expiry_ms", [10395, 12000])
-async def test_old_ready_refresh_records_publication_during_lease_write(
-    coordinator: Coordinator, expiry_ms: int
-) -> None:
+def capture_upload(
+    coordinator: Coordinator, expiry_ms: int, now: datetime
+) -> tuple[ReadyCheck, Publication, WaitTrace]:
     first = ReadyCheck(UUID(int=1), "standard", "input", "pkg:a", START)
     expiry = START + timedelta(milliseconds=expiry_ms)
     ready = replace(first, at=expiry)
@@ -197,13 +196,38 @@ async def test_old_ready_refresh_records_publication_during_lease_write(
         asyncio.get_running_loop().time(),
         kind="ordinary",
     )
-    now = expiry + timedelta(milliseconds=600)
     coordinator.clock = lambda: now
     coordinator._wake_check(first)
     route = coordinator._route_check(ready, now)
     assert route.publication
     trace = coordinator.check_waits.capture(ready, route, now, coordinator.hosts)
     assert trace is not None
+    return first, upload, trace
+
+
+async def test_diagnostic_refresh_does_not_park_an_ordinary_waiter(coordinator: Coordinator) -> None:
+    now = START + timedelta(milliseconds=12200)
+    _, upload, trace = capture_upload(coordinator, 12000, now)
+    coordinator.hosts.host_bases["full"] = 0
+    rank = coordinator._waiter_rank(["standard"], "full", 0)
+    waiter = ClaimWaiter(["standard"], rank, asyncio.get_running_loop().create_future(), False)
+    coordinator.claim_waiters.append(waiter)
+    coordinator._end_publication(upload, "finished")
+    assert "full" not in coordinator.waiting_for_room
+    assert not waiter.wake.done()
+    assert trace.release is not None
+    coordinator._kept_hosts(1, "standard")
+    assert "full" in coordinator.waiting_for_room
+
+
+@pytest.mark.parametrize("expiry_ms", [10395, 12000])
+async def test_old_ready_refresh_records_publication_during_lease_write(
+    coordinator: Coordinator, expiry_ms: int
+) -> None:
+    expiry = START + timedelta(milliseconds=expiry_ms)
+    now = expiry + timedelta(milliseconds=600)
+    first, upload, trace = capture_upload(coordinator, expiry_ms, now)
+    coordinator.clock = lambda: now
     trace.versions = deque(maxlen=32)
     now = expiry + timedelta(milliseconds=605)
     before = expiry + timedelta(milliseconds=603)
@@ -211,7 +235,11 @@ async def test_old_ready_refresh_records_publication_during_lease_write(
     coordinator._wake_check_at_deadline(first.key)
     assert trace.hold_end(after) == "610:publication_taken"
     coordinator._end_publication(upload, "finished")
-    assert trace.matches(ready)
+    for _ in range(32):
+        now += timedelta(milliseconds=1)
+        coordinator._refresh_check_wakes()
+    assert trace.matches(replace(first, at=expiry))
+    assert all(event.at <= before for event in trace.at_lease(before).events)
     assert trace.at_lease(before).hold_end(before) == "603:publication_taken"
     assert trace.at_lease(after).hold_end(after) == "605:publication_released:finished"
 
