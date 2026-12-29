@@ -35,8 +35,6 @@ fun die_with_debug_artifacts msg artifacts =
   if HolbuildStatus.debug_artifacts_empty artifacts then die msg
   else raise ErrorWithDebugArtifacts (msg, artifacts)
 
-fun member x xs = List.exists (fn y => x = y) xs
-
 fun read_lines path = HolbuildKVCodec.lines (File.read_text_by_line path)
 
 fun write_text path text =
@@ -215,10 +213,19 @@ fun run_one package dep_results generator =
     ((HolbuildProject.generator_name generator, result), ran)
   end
 
-fun duplicate_name names =
-  case names of
-      [] => NONE
-    | name :: rest => if member name rest then SOME name else duplicate_name rest
+fun index_generators generators =
+  let
+    (* Index from the right to keep the first definition and first repeated name. *)
+    fun add (generator, (by_name, duplicate)) =
+      let
+        val name = HolbuildProject.generator_name generator
+        val duplicate = if isSome (Binarymap.peek(by_name, name)) then SOME name else duplicate
+      in
+        (Binarymap.insert(by_name, name, generator), duplicate)
+      end
+  in
+    List.foldr add (Binarymap.mkDict String.compare, NONE) generators
+  end
 
 fun duplicate_output generators =
   let
@@ -239,14 +246,10 @@ fun duplicate_output generators =
     duplicate
   end
 
-fun generator_named generators name =
-  List.find (fn generator => HolbuildProject.generator_name generator = name) generators
-
-fun validate_generators generators =
+fun validate_generators generators (by_name, duplicate) =
   let
-    val names = map HolbuildProject.generator_name generators
     val _ =
-      case duplicate_name names of
+      case duplicate of
           NONE => ()
         | SOME name => die ("duplicate generator name: " ^ name)
     val _ =
@@ -255,7 +258,7 @@ fun validate_generators generators =
         | SOME (output, first, second) =>
             die ("generator output " ^ output ^ " is produced by both " ^ first ^ " and " ^ second)
     fun validate_dep generator dep =
-      case generator_named generators dep of
+      case Binarymap.peek(by_name, dep) of
           SOME _ => ()
         | NONE => die ("generator " ^ HolbuildProject.generator_name generator ^ " depends on unknown generator " ^ dep)
     val _ = List.app (fn generator => List.app (validate_dep generator) (HolbuildProject.generator_deps generator)) generators
@@ -263,9 +266,9 @@ fun validate_generators generators =
     ()
   end
 
-fun topo_sort generators =
+fun topo_sort_indexed generators (indexed as (by_name, _)) =
   let
-    val _ = validate_generators generators
+    val _ = validate_generators generators indexed
     fun unique_deps deps =
       let
         fun add (dep, (seen, kept)) =
@@ -275,7 +278,7 @@ fun topo_sort generators =
       in
         rev kept
       end
-    fun add_generator (generator, (by_name, indegrees, dependents)) =
+    fun add_generator (generator, (indegrees, dependents)) =
       let
         val name = HolbuildProject.generator_name generator
         val deps = unique_deps (HolbuildProject.generator_deps generator)
@@ -283,17 +286,12 @@ fun topo_sort generators =
           let val existing = Option.getOpt(Binarymap.peek(dict, dep), [])
           in Binarymap.insert(dict, dep, name :: existing) end
       in
-        (Binarymap.insert(by_name, name, generator),
-         Binarymap.insert(indegrees, name, length deps),
+        (Binarymap.insert(indegrees, name, length deps),
          List.foldl add_dependent dependents deps)
       end
-    val (by_name, initial_indegrees, dependents) =
+    val (initial_indegrees, dependents) =
       List.foldl add_generator
-        (Binarymap.mkDict String.compare, Binarymap.mkDict String.compare, Binarymap.mkDict String.compare)
-        generators
-        : (string, HolbuildProject.generator) Binarymap.dict *
-          (string, int) Binarymap.dict *
-          (string, string list) Binarymap.dict
+        (Binarymap.mkDict String.compare, Binarymap.mkDict String.compare) generators
     fun indegree dict name = Option.getOpt(Binarymap.peek(dict, name), 0)
     fun ready_names () =
       List.foldr
@@ -321,39 +319,37 @@ fun topo_sort generators =
     fun generator_for name =
       Binarymap.find(by_name, name)
       handle Binarymap.NotFound => die ("internal missing generator: " ^ name)
-    fun loop done ordered count indegrees queue =
+    fun loop ordered count indegrees queue =
       case pop_queue queue of
           NONE =>
             if count = length generators then rev ordered
             else die "generator dependency cycle"
         | SOME (name, queue') =>
-            if Binaryset.member(done, name) then
-              loop done ordered count indegrees queue'
-            else
-              let
-                val generator = generator_for name
-                val done' = Binaryset.add(done, name)
-                val newly_unblocked = rev (Option.getOpt(Binarymap.peek(dependents, name), []))
-                val (indegrees', queue'') =
-                  List.foldl process_dependent (indegrees, queue') newly_unblocked
-              in
-                loop done' (generator :: ordered) (count + 1) indegrees' queue''
-              end
+            let
+              val generator = generator_for name
+              val newly_unblocked = rev (Option.getOpt(Binarymap.peek(dependents, name), []))
+              val (indegrees', queue'') =
+                List.foldl process_dependent (indegrees, queue') newly_unblocked
+            in
+              loop (generator :: ordered) (count + 1) indegrees' queue''
+            end
   in
-    loop (Binaryset.empty String.compare) [] 0 initial_indegrees (ready_names (), [])
+    loop [] 0 initial_indegrees (ready_names (), [])
   end
 
-fun selected_generator_names generators requested =
+fun topo_sort generators = topo_sort_indexed generators (index_generators generators)
+
+fun selected_generator_names by_name requested =
   let
     fun add (name, selected) =
-      if List.exists (fn existing => existing = name) selected then selected
+      if Binaryset.member(selected, name) then selected
       else
-        case generator_named generators name of
+        case Binarymap.peek(by_name, name) of
             NONE => die ("unknown generator " ^ name)
           | SOME generator =>
-              List.foldl add (name :: selected) (HolbuildProject.generator_deps generator)
+              List.foldl add (Binaryset.add(selected, name)) (HolbuildProject.generator_deps generator)
   in
-    List.foldl add [] requested
+    List.foldl add (Binaryset.empty String.compare) requested
   end
 
 fun run_selected package requested =
@@ -362,10 +358,11 @@ fun run_selected package requested =
     if null requested then 0
     else
       let
-        val selected = selected_generator_names generators requested
-        val ordered = topo_sort generators
+        val indexed as (by_name, _) = index_generators generators
+        val selected = selected_generator_names by_name requested
+        val ordered = topo_sort_indexed generators indexed
         fun wanted generator =
-          List.exists (fn name => name = HolbuildProject.generator_name generator) selected
+          Binaryset.member(selected, HolbuildProject.generator_name generator)
         fun run (generator, state as (dep_results, count)) =
           if wanted generator then
             let val (result, ran) = run_one package dep_results generator
