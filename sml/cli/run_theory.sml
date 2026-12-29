@@ -1533,7 +1533,9 @@ local
           fun finish () =
             let
               val {stage, generated_metadata, log_dir, ...} = result
-              val _ = LateParents.confirm attempt stage
+              val {load_wait_ms, final_wait_ms} = LateParents.confirm attempt stage
+              val _ = if load_wait_ms > 0 then Report.metric report "loadparentwait" load_wait_ms else ()
+              val _ = if final_wait_ms > 0 then Report.metric report "finalswait" final_wait_ms else ()
               val hol_export = Report.pipelined_verdict report record_verdict (Cache.stage_build_output stage)
                 (fn () => if null pending then () else index_cone run report)
               val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
