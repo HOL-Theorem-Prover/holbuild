@@ -5,6 +5,7 @@ from uuid import UUID
 import pytest
 
 from remote_exec.coordinator import holds
+from remote_exec.coordinator.check_wait import CheckWaitLog
 from remote_exec.coordinator.hosts import HostTracker
 from remote_exec.coordinator.models import Hold, HostReport, ReadyCheck
 from remote_exec.formats import WorkerKind
@@ -116,3 +117,37 @@ def test_repeat_uses_the_freshest_saver_memory_report(
     else:
         assert route.released == "target_short"
         assert route.offers("away", "ordinary")
+
+
+def test_lease_capture_skips_the_wait_before_a_peer_lease_expired() -> None:
+    waits = CheckWaitLog()
+    first = ReadyCheck(UUID(int=1), "standard", "input", "pkg:a", START)
+    expiry = START + timedelta(seconds=2)
+    ready = ReadyCheck(first.batch_id, first.tier, first.input_key, first.theory, expiry)
+    route = holds.CheckRouting("a", None)
+    hosts = HostTracker()
+    hosts.host_bases["a"] = 1
+    assert waits.observe(first, route, START, hosts) is not None
+    assert waits.capture(ready) is None
+    refreshed = waits.observe(ready, route, expiry, hosts)
+    assert refreshed is not None and waits.capture(ready) is refreshed
+
+
+def test_check_hold_end_uses_the_deadline_even_before_the_timer_runs() -> None:
+    waits = CheckWaitLog()
+    hosts = HostTracker()
+    hosts.host_bases["a"] = 1
+    check = ReadyCheck(UUID(int=1), "standard", "input", "pkg:a", START)
+    deadline = START + timedelta(milliseconds=500)
+    trace = waits.observe(check, holds.CheckRouting("a", None, until=deadline), START, hosts)
+    assert trace is not None
+    leased = deadline + timedelta(milliseconds=3)
+    assert trace.hold_end(leased) == "500:saver_expired"
+    upload = holds.CheckRouting("a", None, until=START + timedelta(seconds=3), publication=True)
+    trace.route(START + timedelta(milliseconds=200), upload)
+    assert trace.hold_end(leased) == "503:publication_taken"
+    trace.route(START + timedelta(milliseconds=700), holds.CheckRouting("a", None))
+    assert trace.hold_end(START + timedelta(seconds=4)) == "700:publication_released:expired"
+    hosts.host_bases.clear()
+    assert waits.observe(check, upload, leased, hosts) is None
+    assert waits.capture(check) is None

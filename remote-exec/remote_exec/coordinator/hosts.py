@@ -153,6 +153,15 @@ class _HostEntries[K, V: _Hosted](MutableMapping[K, V]):
         return self.values() if host is None else self._by_host.get(host, {}).values()
 
 
+@dataclass(frozen=True, slots=True)
+class CheckCapacity:
+    claiming: int
+    idle: int
+    revoked: int
+    cleanup: int
+    room: int | None
+
+
 class HostTracker:
     def __init__(self, checks_above_base_per_32: int = 3, checks_above_base_min: int = 0) -> None:
         self.reports: dict[str, HostObservation] = {}
@@ -516,16 +525,12 @@ class HostTracker:
     ) -> SaverUnavailable | None:
         if not self.observed_up(host, now, kind="check", include_pending=include_pending, failure_probe=failure_probe):
             return "target_down"
-        if not (workers := self.check_workers.get(host)):
+        if not self.check_workers.get(host):
             return "no_check_worker"
         active = Counter(
             lease.worker for lease in self._active_children(now, host=host, include_pending=include_pending)
         )
-        live = {
-            worker for worker, sighting in workers.items()
-            if tier in sighting.tiers and not sighting.draining
-            and (worker in active or self._active(host, worker, now))
-        }
+        live = self._live_checks(host, tier, now, active)
         if not live:
             return "target_down"
         if not self.has_memory_reading(host, now):
@@ -534,6 +539,26 @@ class HostTracker:
         if limit is not None and active.total() >= limit:
             return "target_full"
         return None if live.difference(active) else "target_busy"
+
+    def _live_checks(self, host: str, tier: str, now: datetime, active: Counter[str]) -> set[str]:
+        workers = self.check_workers.get(host, {})
+        return {
+            worker for worker, sighting in workers.items()
+            if tier in sighting.tiers and not sighting.draining
+            and (worker in active or self._active(host, worker, now))
+        }
+
+    def check_capacity(self, host: str, tier: str, now: datetime) -> CheckCapacity:
+        active = Counter(child.worker for child in self._active_children(now, host=host, include_pending=True))
+        free = self._live_checks(host, tier, now, active).difference(active)
+        claiming = sum(self.activity[host, worker].claims > 0 for worker in free)
+        finishing = [
+            action for action in self.finishing.values_for(host)
+            if action.kind == "check" and action.expires_at > now
+        ]
+        revoked = sum(action.revoked for action in finishing)
+        return CheckCapacity(claiming, len(free) - claiming, revoked, len(finishing) - revoked,
+                             self.free_room(host, "check", now))
 
     def live_leases(self, now: datetime) -> Iterator[HostLease]:
         return (

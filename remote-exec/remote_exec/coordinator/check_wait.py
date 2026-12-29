@@ -1,0 +1,168 @@
+"""Local wake history for repeat checks that outwait the locality hold."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from logging import Logger
+from typing import TYPE_CHECKING
+from uuid import UUID
+
+from .holds import LOCALITY_HOLD_SECONDS, CheckRouting
+from .hosts import CheckCapacity, HostTracker
+from .locality import remember_recent
+from .records import Grant
+
+if TYPE_CHECKING:
+    from .models import ClaimObservation, ReadyCheck
+
+
+@dataclass(frozen=True, slots=True)
+class CheckGrant:
+    grant: Grant
+    leased: datetime
+    captured: WaitTrace | None
+
+
+@dataclass(slots=True)
+class WaitTrace:
+    check: ReadyCheck
+    start: datetime
+    saver: str
+    capacity: CheckCapacity
+    events: list[str] = field(default_factory=list)
+    last_route: str = ""
+    release: tuple[datetime, str] | None = None
+    empty: int = 0
+    omitted: int = 0
+    deadline: datetime | None = None
+    hold: str = "open"
+    tail: int = 0
+
+    def matches(self, check: ReadyCheck) -> bool:
+        return self.check.at == check.at and self.check.last_claimed_at == check.last_claimed_at
+
+    def event(self, now: datetime, detail: str) -> None:
+        if len(self.events) == 32:
+            del self.events[1]
+            self.omitted += 1
+        self.events.append(f"{round((now - self.start).total_seconds() * 1000)}:{detail}")
+
+    def wake(self, now: datetime, host: str, worker: str, kind: str) -> None:
+        self.event(now, f"wake:{host!r}:{worker!r}:{kind}")
+
+    @staticmethod
+    def _reason(route: CheckRouting) -> str:
+        if route.publication:
+            reason = "publication"
+        elif route.saver is None:
+            reason = "lost_saver"
+        elif route.refusing_host == route.saver:
+            reason = "memory_refused"
+        elif route.released:
+            reason = route.released
+        elif route.until is not None:
+            reason = "saver"
+        else:
+            reason = "expired"
+        return reason
+
+    def hold_end(self, leased: datetime) -> str:
+        if self.deadline is None:
+            return "none"
+        if self.release is not None and self.release[0] <= leased:
+            at, cause = self.release
+        elif leased >= self.deadline:
+            at, cause = self.deadline, "expired"
+        else:
+            at, cause = leased, "taken"
+        return f"{round((at - self.start).total_seconds() * 1000)}:{self.hold}_{cause}"
+
+    def route(self, now: datetime, route: CheckRouting) -> None:
+        reason = self._reason(route)
+        hold = "preferred" if route.ordinary_hold and not route.publication else reason
+        if route.until is None:
+            hold = "open"
+        if route.until is not None:
+            self.deadline = route.until
+            self.hold = hold
+            self.release = None
+        elif self.deadline is not None and now < self.deadline and self.release is None:
+            self.release = now, f"released:{reason}"
+        until = round((route.until - self.start).total_seconds() * 1000) if route.until else "-"
+        detail = f"{route.saver!r}:{reason}:{hold}:{until}:{route.unavailable or 'available'}"
+        if detail != self.last_route:
+            self.event(now, detail)
+            self.last_route = detail
+
+
+class CheckWaitLog:
+    def __init__(self) -> None:
+        self.traces: dict[tuple[UUID, str], WaitTrace] = {}
+
+    def capture(self, check: ReadyCheck | None, *, tracked: bool = True) -> WaitTrace | None:
+        if check is None:
+            return None
+        if not tracked:
+            self.forget(check.key)
+            return None
+        trace = self.traces.get(check.key)
+        return trace if trace is not None and trace.matches(check) else None
+
+    def forget(self, key: tuple[UUID, str]) -> WaitTrace | None:
+        return self.traces.pop(key, None)
+
+    def close_batches(self, closed: set[UUID]) -> None:
+        for key in list(self.traces):
+            if key[0] in closed:
+                self.forget(key)
+
+    def observe(self, check: ReadyCheck, route: CheckRouting, now: datetime, hosts: HostTracker) -> WaitTrace | None:
+        if not hosts.host_bases:
+            self.forget(check.key)
+            return None
+        trace = self.traces.get(check.key)
+        if trace is None or not trace.matches(check):
+            self.forget(check.key)
+            if route.saver is None or check.at is None:
+                return None
+            capacity = hosts.check_capacity(route.saver, check.tier, now)
+            trace = WaitTrace(check, check.at, route.saver, capacity)
+            remember_recent(self.traces, check.key, trace, limit=8192)
+        trace.route(now, route)
+        return trace
+
+    def settle(self, check: ReadyCheck, observation: ClaimObservation | None, logger: Logger) -> None:
+        trace = self.forget(check.key)
+        if observation is None or observation.check_grant is None:
+            return
+        sample = observation.check_grant
+        grant, leased, captured = sample.grant, sample.leased, sample.captured
+        trace = captured if grant.saver is None else captured or trace
+        if trace is not None and not trace.matches(check):
+            trace = None
+        if grant.ready is None or (grant.saver is None and trace is None):
+            return
+        wait = leased - grant.ready
+        if wait <= timedelta(seconds=LOCALITY_HOLD_SECONDS):
+            return
+        history = "untracked"
+        if trace is not None and trace.start == grant.ready:
+            c = trace.capacity
+            history = (
+                f"initial={trace.saver!r} claiming={c.claiming} idle={c.idle} revoked={c.revoked} "
+                f"cleanup={c.cleanup} room={c.room} empty={trace.empty} tail={trace.tail} omitted={trace.omitted} "
+                f"hold_end={trace.hold_end(leased)} events={','.join(trace.events)}"
+            )
+        logger.info(
+            "repeat wait batch=%s leased=%s saver=%r %s host=%r worker=%r kind=%s dispatch=%s wait_ms=%.3f",
+            grant.batch,
+            leased.isoformat(),
+            grant.saver,
+            history,
+            grant.reading.host,
+            grant.worker,
+            grant.kind,
+            grant.dispatch,
+            wait.total_seconds() * 1000,
+        )

@@ -360,7 +360,7 @@ async def wait_until(condition: Callable[[], bool], timeout: float | None = None
 async def contention_lines(coordinator: Coordinator, caplog: pytest.LogCaptureFixture) -> list[str]:
     """The claim contention lines logged, once those still reading their counts are."""
     await asyncio.gather(*coordinator.contention_logs)
-    return [r.getMessage() for r in caplog.records if r.name == "uvicorn.claims"]
+    return [r.getMessage() for r in caplog.records if r.name == "uvicorn.claims" and r.getMessage().startswith("claim contention ")]
 
 
 async def submit_as(
