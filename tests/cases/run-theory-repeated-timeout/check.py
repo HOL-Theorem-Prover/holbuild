@@ -23,6 +23,19 @@ QED
 {after}"""
 
 
+class ScratchSession(Session):
+    """A session whose tools read a scratch file."""
+
+    def run_command(self, descriptor):
+        return [*super().run_command(descriptor), "--scratch-input", str(self.scratch)]
+
+    def give(self, text):
+        self.scratch = self.dir / text
+        self.scratch.write_text(text)
+        # The next check starts with no state made with this file.
+        self.saved = None
+
+
 def check(text, *, failure="tactic_timeout"):
     """Whether the check resumed at the step that failed last."""
     verdict = session.check(text, expected=1 if failure else 0)
@@ -47,3 +60,11 @@ assert not check(script(SLOW)), "resumed a step that timed out where another tac
 
 session.flags = LARGER_LIMIT
 assert check(script(SLOW), failure=None), "a larger limit didn't resume"
+
+session = ScratchSession(project, "scratch", *LIMIT)
+session.give("first")
+check(script("ACCEPT_TAC TRUTH"), failure=None)
+check(script(STUCK))
+session.give("second")
+check(script(FAILING), failure="proof")
+assert check(script(STUCK)), "a timeout with another scratch file counted"

@@ -1307,10 +1307,13 @@ struct
             if timed_out then
               List.concat (map (timeout_hashes theorem_checkpoints timeouts o #start) (List.filter (not o #finished) declarations))
             else []
+          val previous_timeouts =
+            case previous of
+                SOME prior => if matches_prior (ProofSetup.runtime_identity ()) prior then #timed_out prior else []
+              | NONE => []
           val timed_out =
             if List.exists (isSome o failed_step_start) points then
-              new_timeouts @ List.filter (fn old => not (List.exists (fn new => new = old) new_timeouts))
-                (getOpt (Option.map #timed_out previous, []))
+              new_timeouts @ List.filter (fn old => not (List.exists (fn new => new = old) new_timeouts)) previous_timeouts
             else []
           val kept = Redblackset.addList (Redblackset.empty Int.compare, map #start contexts)
           val updated = Redblackset.addList (Redblackset.empty Int.compare, map #start declarations)
