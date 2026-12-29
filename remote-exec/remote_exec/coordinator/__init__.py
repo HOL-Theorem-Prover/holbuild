@@ -613,12 +613,6 @@ class _PackingRead:
 
 
 @dataclass(frozen=True, slots=True)
-class _QueueRead:
-    counts: QueueCounts
-    ready_calls: int
-
-
-@dataclass(frozen=True, slots=True)
 class _BurstDemandSample:
     workers: int
     blocked_warm: int
@@ -4060,14 +4054,13 @@ class Coordinator:
         self._refresh_check_wakes()
         self._wake_freed_room(host_id)
 
-    def _sample_burst_demand(self, read: _QueueRead, now: datetime) -> _BurstDemandSample:
+    def _sample_burst_demand(self, counts: QueueCounts, now: datetime) -> _BurstDemandSample:
         warm, burst = self.hosts.quarantined_workers(lambda: now)
         blocked = self.hosts.memory_blocked_workers(now, self.claiming.keys())
-        counts = read.counts
         claimable = (
             counts.claimable_standard
             or counts.claimable_high
-            or read.ready_calls
+            or counts.ready_calls
             or (counts.ready_run and counts.running_run < self.settings.run_slots)
         )
         blocked_burst = blocked.burst if claimable else 0
@@ -5303,10 +5296,10 @@ class Coordinator:
         """Unfinished actions, the burst target including current demand, recent hosts, and the last scale run."""
         async with self.engine.connect() as conn:
             samples = await self._burst_samples(conn, self.clock())
-            read = await self._read_counts(conn, sql.COUNT_UNFINISHED)
+            counts = await self._read_counts(conn, sql.COUNT_UNFINISHED)
         now = self.clock()
         self._forget_silent_hosts(now)
-        samples.append((now, self._sample_burst_demand(read, now).workers))
+        samples.append((now, self._sample_burst_demand(counts, now).workers))
         desired = self._held_burst_target(samples, now)
         hosts = [
             HostStatus(
@@ -5319,7 +5312,7 @@ class Coordinator:
             for host_id, observation in self.hosts.reports.items()
         ]
         return QueueStatus(
-            read.counts,
+            counts,
             desired,
             sorted(hosts, key=lambda h: h.report.id),
             self._phase_totals(now),
@@ -5353,7 +5346,7 @@ class Coordinator:
         if forgotten or gone:
             self._refresh_check_wakes()
 
-    async def _read_counts(self, conn: AsyncConnection, statement: sa.TextClause) -> _QueueRead:
+    async def _read_counts(self, conn: AsyncConnection, statement: sa.TextClause) -> QueueCounts:
         now = self.clock()
         tracked = self.holds.checks.copy()
         check_hosts = self._check_hosts_by_tier(now)
@@ -5371,7 +5364,12 @@ class Coordinator:
             self.packing_reads.remove(read)
         self._count_ready(counts, read)
         total = await self.calls.count_work(conn, counts)
-        return _QueueRead(total, ready_calls=total.ready_standard - counts.ready_standard)
+        return replace(
+            total,
+            ready_calls=total.ready_standard - counts.ready_standard,
+            held_checks_standard=read.held["standard"],
+            held_checks_high=read.held["high"],
+        )
 
     async def _counts(
         self,
@@ -5477,12 +5475,11 @@ class Coordinator:
         """Sample demand and apply its held target, serialized with intake and periodic checks."""
         async with self.scale_lock:
             async with self.engine.connect() as conn:
-                read = await self._read_counts(conn, sql.COUNT_ACTIVE)
-                counts = read.counts
+                counts = await self._read_counts(conn, sql.COUNT_ACTIVE)
                 now = self.clock()
                 await self._report_ready_starvation(conn, counts, now)
             self._forget_silent_hosts(now)
-            demand = self._sample_burst_demand(read, now)
+            demand = self._sample_burst_demand(counts, now)
             async with self.engine.begin() as conn:
                 await conn.execute(
                     sa.text(
