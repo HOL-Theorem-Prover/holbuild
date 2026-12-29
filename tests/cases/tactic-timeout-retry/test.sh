@@ -181,10 +181,10 @@ val SOME found = List.find (fn n => n = left) [left, right];
 Type timing_num = ``:num``
 Overload timing_zero = ``0:num``
 Inductive timing_zero_rel:
-  [~zero:] timing_zero_rel (0:num)
+  timing_zero_rel (0:num)
 End
 CoInductive timing_greatest:
-  [~step:] !n:num. timing_greatest (SUC n) ==> timing_greatest n
+  !n:num. timing_greatest (SUC n) ==> timing_greatest n
 End
 Definition count_down_def:
   count_down n = if n = 0 then 0 else count_down (n - 1)
