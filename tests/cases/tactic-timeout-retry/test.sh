@@ -181,7 +181,7 @@ val SOME found = List.find (fn n => n = left) [left, right];
 Type timing_num = ``:num``
 Overload timing_zero = ``0:num``
 Inductive timing_zero_rel:
-  timing_zero_rel (0:num)
+  !n:num. n = 0 ==> timing_zero_rel n
 End
 CoInductive timing_greatest:
   !n:num. timing_greatest (SUC n) ==> timing_greatest n
