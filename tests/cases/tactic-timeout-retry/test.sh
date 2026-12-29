@@ -177,6 +177,11 @@ val full_quote = ``^(load "numLib"; numSyntax.zero_tm)``;
 val short_quote = `^(load "numLib"; numSyntax.zero_tm)`;
 val (left, right) = (1, 2);
 val SOME found = List.find (fn n => n = left) [left, right];
+datatype mode = Enabled | Disabled;
+val (Enabled, Result) = (Enabled, 1);
+val {mode = Enabled, count} = {mode = Enabled, count = 2};
+fun Enabled x = x;
+val (Enabled, after_shadow) = (1, 2);
 
 Type timing_num = ``:num``
 Overload timing_zero = ``0:num``
@@ -222,6 +227,9 @@ expected = {
     "short_quote": "load",
     "left,right": "val",
     "found": "val",
+    "Result": "val",
+    "count": "val",
+    "Enabled,after_shadow": "val",
     "timing_num": "type",
     "timing_zero": "overload",
     "timing_zero_rel": "inductive",
@@ -232,6 +240,9 @@ expected = {
 }
 actual = {row.name: row.kind for row in run.timings}
 assert expected.items() <= actual.items(), (expected, actual)
+excluded = tuple(row for row in run.timings if row.name in
+                 {"load", "full_quote", "short_quote", "timing_zero"})
+assert deducted_script_time_us(excluded, source.index(b"val loader")) == 0
 local, = (row for row in run.timings if row.kind == "local")
 change = source.index(b"val visible")
 assert local.start_byte < change < local.end_byte

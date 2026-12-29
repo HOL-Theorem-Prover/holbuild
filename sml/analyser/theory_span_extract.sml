@@ -174,24 +174,61 @@ fun head_name (AST.Ident {id = (_, name), ...}) = SOME name
   | head_name (AST.Typed {exp, ...}) = head_name exp
   | head_name _ = NONE
 
-fun pattern_names (AST.Ident {id = (_, name), ...}) =
-      if String.isSubstring "." name orelse
-         List.exists (fn constructor => name = constructor) ["false", "true", "nil", "NONE", "LESS", "EQUAL", "GREATER"]
-      then [] else [name]
-  | pattern_names (AST.App (_, arg)) = pattern_names arg
-  | pattern_names (AST.Infix {left, right, ...}) = pattern_names left @ pattern_names right
-  | pattern_names (AST.Parens {exp, ...}) = pattern_names exp
-  | pattern_names (AST.Typed {exp, ...}) = pattern_names exp
-  | pattern_names (AST.Tuple {elems = {args, ...}, ...}) = List.concat (map pattern_names args)
-  | pattern_names (AST.List {elems = {args, ...}, ...}) = List.concat (map pattern_names args)
-  | pattern_names (AST.Record {elems = {args, ...}, ...}) = List.concat (map row_pattern_names args)
-  | pattern_names (AST.Layered {id = (_, name), pat, ...}) = name :: pattern_names pat
-  | pattern_names (AST.Or {args = first :: _, ...}) = pattern_names first
-  | pattern_names _ = []
-and row_pattern_names (AST.LabEq {exp, ...}) = pattern_names exp
-  | row_pattern_names (AST.LabAs {id = (_, name), aspat, ...}) =
-      name :: (case aspat of NONE => [] | SOME {exp, ...} => pattern_names exp)
-  | row_pattern_names _ = []
+val basis_constructors = ["false", "true", "nil", "NONE", "LESS", "EQUAL", "GREATER"]
+
+fun pattern_names constructors pat =
+  let
+    fun names (AST.Ident {id = (_, name), ...}) =
+          if String.isSubstring "." name orelse List.exists (fn constructor => constructor = name) constructors
+          then [] else [name]
+      | names (AST.App (_, arg)) = names arg
+      | names (AST.Infix {left, right, ...}) = names left @ names right
+      | names (AST.Parens {exp, ...}) = names exp
+      | names (AST.Typed {exp, ...}) = names exp
+      | names (AST.Tuple {elems = {args, ...}, ...}) = List.concat (map names args)
+      | names (AST.List {elems = {args, ...}, ...}) = List.concat (map names args)
+      | names (AST.Record {elems = {args, ...}, ...}) = List.concat (map row_names args)
+      | names (AST.Layered {id = (_, name), pat, ...}) = name :: names pat
+      | names (AST.Or {args = first :: _, ...}) = names first
+      | names _ = []
+    and row_names (AST.LabEq {exp, ...}) = names exp
+      | row_names (AST.LabAs {id = (_, name), aspat, ...}) =
+          name :: (case aspat of NONE => [] | SOME {exp, ...} => names exp)
+      | row_names _ = []
+  in names pat end
+
+fun function_names bindings =
+  let fun name ([] : AST.fvalarm list) = NONE
+        | name ({pat, ...} :: _) = head_name pat
+  in List.mapPartial name bindings end
+
+fun recursive_bindings ([] : AST.valbind list) = []
+  | recursive_bindings (binding :: rest) =
+      if isSome (#rec_ binding) then binding :: rest else recursive_bindings rest
+
+fun constructor_scope (declaration, constructors) =
+  let
+    fun datatype_names ({rhs = AST.DatvalElems names, ...} : AST.datbind) = map (#2 o #id) names
+      | datatype_names _ = []
+    fun exception_name (AST.ExnNew {id, ...}) = #2 id
+      | exception_name (AST.ExnReplicate {id, ...}) = #2 id
+    fun shadow (name, scope) =
+      if List.exists (fn constructor => constructor = name) scope
+      then List.filter (fn constructor => constructor <> name) scope else scope
+  in
+    case declaration of
+        AST.DecDatatype {datbind = {args, ...}, ...} =>
+          List.concat (map datatype_names args) @ constructors
+      | AST.DecException {elems = {args, ...}, ...} =>
+          map exception_name args @ constructors
+      | AST.DecFun {fvalbind = {args, ...}, ...} =>
+          List.foldl shadow constructors (function_names args)
+      | AST.DecVal {elems = {args, ...}, ...} =>
+          List.foldl shadow constructors (List.mapPartial (head_name o #pat) (recursive_bindings args))
+      | AST.DecLocal {dec2, ...} => List.foldl constructor_scope constructors dec2
+      | AST.DecAbstype {dec, ...} => List.foldl constructor_scope constructors dec
+      | _ => constructors
+  end
 
 fun infrastructure_name name =
   case List.last (String.fields (fn c => c = #".") name) of
@@ -244,7 +281,7 @@ and infrastructure_dec (AST.DecVal {elems = {args, ...}, ...}) =
   | infrastructure_dec (AST.DecExp exp) = infrastructure_call exp
   | infrastructure_dec _ = NONE
 
-fun declaration_label start dec =
+fun declaration_label constructors start dec =
   let
     fun label kind names =
       (kind, case names of [] => kind ^ "@" ^ Int.toString start | _ => String.concatWith "," names)
@@ -252,12 +289,15 @@ fun declaration_label start dec =
     fun named kind (_, name) = (kind, name)
     fun type_name (AST.UnquotedId (_, name)) = name
       | type_name (AST.QuotedId (_, name)) = name
-    fun value_names ({pat, eq, ...} : AST.valbind) =
-      case pattern_names pat of
-          [] => (case eq of SOME {exp, ...} => List.mapPartial head_name [exp] | NONE => [])
-        | names => names
-    fun fun_name ([] : AST.fvalarm list) = NONE
-      | fun_name ({pat, ...} :: _) = head_name pat
+    fun value_names _ [] = []
+      | value_names in_rec (({pat, eq, rec_} : AST.valbind) :: rest) =
+          let
+            val recursive = in_rec orelse isSome rec_
+            val binding = if recursive then List.mapPartial head_name [pat] else pattern_names constructors pat
+            val names = case binding of
+                            [] => (case eq of SOME {exp, ...} => List.mapPartial head_name [exp] | NONE => [])
+                          | _ => binding
+          in names @ value_names recursive rest end
   in
     case dec of
         AST.HOLDefinition {id, termination, ...} =>
@@ -272,8 +312,8 @@ fun declaration_label start dec =
       | AST.HOLFinalise {id, ...} => named "finalise" id
       | AST.HOLTheory {id, ...} => named "theory" id
       | AST.HOLTheoryEnd _ => label "theory-end" []
-      | AST.DecVal {elems = {args, ...}, ...} => ml "val" (List.concat (map value_names args))
-      | AST.DecFun {fvalbind = {args, ...}, ...} => label "fun" (List.mapPartial fun_name args)
+      | AST.DecVal {elems = {args, ...}, ...} => ml "val" (value_names false args)
+      | AST.DecFun {fvalbind = {args, ...}, ...} => label "fun" (function_names args)
       | AST.DecExp exp => ml "expression" (List.mapPartial head_name [exp])
       | AST.DecLocal _ => label "local" []
       | AST.DecOpen {elems, ...} => label "open" (map #2 elems)
@@ -289,6 +329,7 @@ fun scan_spans source_path source {boundaries = mode, terminations = want_termin
   let val errors = ref []
       val error_count = ref 0
       val declarations = ref ([] : declaration list)
+      val constructors = ref basis_constructors
       fun error_text (loc, span, msg) = parse_error_text source_path source loc span msg
       (* A parse error fails a strict request, so it stops the parse. *)
       val fatal = mode = SOME Strict orelse (want_terminations andalso mode <> SOME Recovering)
@@ -336,9 +377,10 @@ fun scan_spans source_path source {boundaries = mode, terminations = want_termin
             let val (start, stop) = HOLSourceAST.decSpan declaration
             in
               if start < stop then
-                let val (kind, name) = declaration_label start declaration
-                in declarations := {start = start, stop = statement_boundary source stop, kind = kind, name = name}
-                                   :: !declarations end
+                let val (kind, name) = declaration_label (!constructors) start declaration
+                    val _ = declarations := {start = start, stop = statement_boundary source stop,
+                                             kind = kind, name = name} :: !declarations
+                in constructors := constructor_scope (declaration, !constructors) end
               else ()
             end
       fun loop (acc as (bs, ts)) =
