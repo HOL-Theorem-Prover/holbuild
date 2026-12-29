@@ -11,7 +11,7 @@ from uuid import UUID
 from pydantic import Field, Json, SecretStr, TypeAdapter, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from .records import ClaimReading, MemoryRetry
+from .records import ClaimReading, Grant, MemoryRetry
 
 from remote_exec.cache import cache_nodes
 from remote_exec.call_work import ClaimTrace
@@ -609,6 +609,7 @@ class ClaimObservation:
     reading: ClaimReading
     token: UUID | None = None
     held_check: bool = False
+    check_grant: tuple[Grant, datetime] | None = None
     last_claimed_at: datetime | None = None
 
 
