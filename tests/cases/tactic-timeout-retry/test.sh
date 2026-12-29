@@ -163,6 +163,82 @@ assert deducted_script_time_us(None, 0) is None
 
 PY
 
+# Exercise the receipt kinds through a marked build of real declarations.
+write_manifest "$tmpdir/timing"
+cat > "$tmpdir/timing/src/TimingScript.sml" <<'SML'
+Theory Timing
+Ancestors arithmetic
+Libs numLib
+
+val loader = load;
+fun declare_loader () = load "numLib";
+val _ = (load "numLib");
+val full_quote = ``^(load "numLib"; numSyntax.zero_tm)``;
+val short_quote = `^(load "numLib"; numSyntax.zero_tm)`;
+val (left, right) = (1, 2);
+val SOME found = List.find (fn n => n = left) [left, right];
+
+Type timing_num = ``:num``
+Overload timing_zero = ``0:num``
+Inductive timing_zero_rel:
+  [~zero:] timing_zero_rel (0:num)
+End
+CoInductive timing_greatest:
+  [~step:] !n:num. timing_greatest (SUC n) ==> timing_greatest n
+End
+Definition count_down_def:
+  count_down n = if n = 0 then 0 else count_down (n - 1)
+Termination
+  WF_REL_TAC `measure I` >> simp[]
+End
+
+local
+  val hidden = 0
+in
+  val visible = hidden
+end;
+open Theory;
+val _ = export_theory ();
+SML
+(cd "$tmpdir/timing" && "$HOLBUILD_BIN" build --probes-may-follow TimingTheory) > "$tmpdir/timing.log" 2>&1 ||
+  { cat "$tmpdir/timing.log" >&2; exit 1; }
+PYTHONPATH="$HOLBUILD_ROOT/python" python3 - "$tmpdir/timing/src/TimingScript.sml" \
+  "$tmpdir/timing/.holbuild/logs/current/retry/TimingTheory/build.log" <<'PY'
+import sys
+from pathlib import Path
+
+from holbuild_checkout import DeclarationRun, deducted_script_time_us
+
+source = Path(sys.argv[1]).read_bytes()
+log = Path(sys.argv[2]).read_text()
+run_id = log.rsplit("\nholbuild proof-executions-v1\t", 1)[1].splitlines()[0]
+run = DeclarationRun.from_log(log, run_id=run_id)
+assert run is not None
+expected = {
+    "loader": "val",
+    "declare_loader": "fun",
+    "load": "load",
+    "full_quote": "load",
+    "short_quote": "load",
+    "left,right": "val",
+    "found": "val",
+    "timing_num": "type",
+    "timing_zero": "overload",
+    "timing_zero_rel": "inductive",
+    "timing_greatest": "coinductive",
+    "count_down_def": "definition-with-termination",
+    "Theory": "open",
+    "export_theory": "export-theory",
+}
+actual = {row.name: row.kind for row in run.timings}
+assert expected.items() <= actual.items(), (expected, actual)
+local, = (row for row in run.timings if row.kind == "local")
+change = source.index(b"val visible")
+assert local.start_byte < change < local.end_byte
+assert deducted_script_time_us(run.timings, source.index(b"CoInductive ")) == 0
+assert deducted_script_time_us(run.timings, change) == 0
+PY
+
 # A selector whose matching scan itself times out reports its last attempt.
 write_manifest "$tmpdir/selector"
 cat > "$tmpdir/selector/src/PickerScript.sml" <<'SML'

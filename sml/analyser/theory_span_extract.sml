@@ -174,6 +174,25 @@ fun head_name (AST.Ident {id = (_, name), ...}) = SOME name
   | head_name (AST.Typed {exp, ...}) = head_name exp
   | head_name _ = NONE
 
+fun pattern_names (AST.Ident {id = (_, name), ...}) =
+      if String.isSubstring "." name orelse
+         List.exists (fn constructor => name = constructor) ["false", "true", "nil", "NONE", "LESS", "EQUAL", "GREATER"]
+      then [] else [name]
+  | pattern_names (AST.App (_, arg)) = pattern_names arg
+  | pattern_names (AST.Infix {left, right, ...}) = pattern_names left @ pattern_names right
+  | pattern_names (AST.Parens {exp, ...}) = pattern_names exp
+  | pattern_names (AST.Typed {exp, ...}) = pattern_names exp
+  | pattern_names (AST.Tuple {elems = {args, ...}, ...}) = List.concat (map pattern_names args)
+  | pattern_names (AST.List {elems = {args, ...}, ...}) = List.concat (map pattern_names args)
+  | pattern_names (AST.Record {elems = {args, ...}, ...}) = List.concat (map row_pattern_names args)
+  | pattern_names (AST.Layered {id = (_, name), pat, ...}) = name :: pattern_names pat
+  | pattern_names (AST.Or {args = first :: _, ...}) = pattern_names first
+  | pattern_names _ = []
+and row_pattern_names (AST.LabEq {exp, ...}) = pattern_names exp
+  | row_pattern_names (AST.LabAs {id = (_, name), aspat, ...}) =
+      name :: (case aspat of NONE => [] | SOME {exp, ...} => pattern_names exp)
+  | row_pattern_names _ = []
+
 fun infrastructure_name name =
   case List.last (String.fields (fn c => c = #".") name) of
       "load" => SOME "load"
@@ -213,8 +232,12 @@ fun infrastructure_call exp =
           first_some infrastructure_call (exp1 :: exp2 :: List.mapPartial (Option.map #exp3) [else_])
       | AST.While {exp1, exp2, ...} => both (exp1, exp2)
       | AST.Raise {exp, ...} => infrastructure_call exp
+      | AST.HOLFullQuote {quote, ...} => first_some antiquote_call quote
+      | AST.HOLQuote {quote, ...} => first_some antiquote_call quote
       | _ => NONE
   end
+and antiquote_call (AST.QuoteAntiq {exp, ...}) = infrastructure_call exp
+  | antiquote_call _ = NONE
 and infrastructure_dec (AST.DecVal {elems = {args, ...}, ...}) =
       first_some (fn ({eq, ...} : AST.valbind) => Option.mapPartial (infrastructure_call o #exp) eq) args
   | infrastructure_dec (AST.DecLocal {dec1, dec2, ...}) = first_some infrastructure_dec (dec1 @ dec2)
@@ -229,10 +252,10 @@ fun declaration_label start dec =
     fun named kind (_, name) = (kind, name)
     fun type_name (AST.UnquotedId (_, name)) = name
       | type_name (AST.QuotedId (_, name)) = name
-    fun value_name ({pat, eq, ...} : AST.valbind) =
-      case head_name pat of
-          NONE => Option.mapPartial (head_name o #exp) eq
-        | name => name
+    fun value_names ({pat, eq, ...} : AST.valbind) =
+      case pattern_names pat of
+          [] => (case eq of SOME {exp, ...} => List.mapPartial head_name [exp] | NONE => [])
+        | names => names
     fun fun_name ([] : AST.fvalarm list) = NONE
       | fun_name ({pat, ...} :: _) = head_name pat
   in
@@ -240,16 +263,16 @@ fun declaration_label start dec =
         AST.HOLDefinition {id, termination, ...} =>
           named (if isSome termination then "definition-with-termination" else "definition") id
       | AST.HOLDatatype _ => label "datatype" []
-      | AST.HOLInductiveDecl {id, ...} => named "inductive" id
+      | AST.HOLInductiveDecl {id, co, ...} => named (if co then "coinductive" else "inductive") id
       | AST.HOLQuoteDecl {id, ...} => named "quote" id
-      | AST.HOLType {id, ...} => ("type", type_name id)
+      | AST.HOLType {id, overload, ...} => (if overload then "overload" else "type", type_name id)
       | AST.HOLTheoremDecl {id, ...} => named "theorem" id
       | AST.HOLSimpleThm {id, ...} => named "theorem" id
       | AST.HOLResume {id = (_, name), attrs, ...} => ("resume", #name (resume_label_and_attrs name attrs))
       | AST.HOLFinalise {id, ...} => named "finalise" id
       | AST.HOLTheory {id, ...} => named "theory" id
       | AST.HOLTheoryEnd _ => label "theory-end" []
-      | AST.DecVal {elems = {args, ...}, ...} => ml "val" (List.mapPartial value_name args)
+      | AST.DecVal {elems = {args, ...}, ...} => ml "val" (List.concat (map value_names args))
       | AST.DecFun {fvalbind = {args, ...}, ...} => label "fun" (List.mapPartial fun_name args)
       | AST.DecExp exp => ml "expression" (List.mapPartial head_name [exp])
       | AST.DecLocal _ => label "local" []
