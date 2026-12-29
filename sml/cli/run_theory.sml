@@ -374,11 +374,16 @@ local
     let val policy = Descriptor.policy descriptor
     in if #failed_prefix_only request then Proof.without_checkpoint_target policy else policy end
 
+  (* A repeated timeout may save no new state, but the one it started from is kept. *)
+  fun from_failed_point (SOME (Actions.CheckedFailedPoint _)) = true
+    | from_failed_point _ = false
+
   fun record_checked send failed_prefix_only {checkpoint_cache, checkout, identity, action, tc, start, carry_previous, source,
                       declaration_ends, theorem_checkpoints, heap_key, policy, parents_match, deps_output_key}
       {publishable, context_paths, resumed, declaration_path, handles, continuations, resume_before,
-       prefix_complete, source_hash, saves_before_contexts = _} =
-    if not publishable orelse (failed_prefix_only andalso null continuations) then ()
+       prefix_complete, source_hash, saves_before_contexts = _, timed_out} =
+    if not publishable orelse
+       (failed_prefix_only andalso null continuations andalso not (timed_out andalso from_failed_point resumed)) then ()
     else
       let
         val store = Storage.share_store checkpoint_cache
@@ -396,7 +401,7 @@ local
                source = source, source_hash = source_hash, context_paths = context_paths,
                resumed = resumed, resume_before = resume_before, prefix_complete = prefix_complete,
                declaration_ends = declaration_ends,
-               theorem_checkpoints = theorem_checkpoints, evidence = evidence, points = points,
+               theorem_checkpoints = theorem_checkpoints, evidence = evidence, points = points, timed_out = timed_out,
                deps_output_key = deps_output_key, heap_key = heap_key, timeouts = Proof.proof_timeouts policy,
                preload_family = NONE})
            andalso failed_prefix_only

@@ -318,7 +318,9 @@ A `verdict` has:
 - `--probes-may-follow` keeps the states of failed steps and puts their handles in the
   verdict.
 - `--edit-base-sha SHA256` names the script you ran last, to resume from its states.
-  If they don't fit, the script runs from the start.
+  If they don't fit, the script runs from the start. A proof that already timed out isn't
+  started again at the step that failed, but from an earlier state or the start, until
+  you change the proof or its time limits.
 - `--first-changed-byte N` says where the edit begins. `required_steps_ms` then counts
   the steps after it. An offset beyond the end is refused.
 - `--descriptor FILE --cone-index PATH --holdir PATH` runs a script in a directory that

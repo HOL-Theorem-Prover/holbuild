@@ -190,6 +190,12 @@ for mode, follow in ((full, full_with_descriptor), (cold, saved)):
     # A step that times out keeps its prefix too.
     events, slow = run(mode, session, script(HANGS), resume=again, expected=1)
     assert events["verdict"]["failure"] == "tactic_timeout", events
+    resumed(events, "failed_prefix")
+    assert_saved(events, slow)
+
+    # The same proof doesn't start where it timed out, but a changed one still does.
+    events, slow = run(mode, session, script(HANGS), resume=slow, expected=1)
+    resumed(events, None)
     assert_saved(events, slow)
     events, _ = run(mode, session, script(PASSES), resume=slow)
     resumed(events, "failed_prefix")
