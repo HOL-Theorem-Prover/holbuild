@@ -1759,6 +1759,7 @@ class Coordinator:
             return None
         key = theory_key(row.theory, row.checkout)
         saver = self.locality_index.last_host.get(key)
+        captured = self.check_waits.traces.get((row.batch_id, row.input_key))
         room = None
         if reading.host is not None:
             admission = self._admit_lease(
@@ -1774,7 +1775,7 @@ class Coordinator:
             grant = self._grant_record(
                 token, row, row_state, ctx, reading, route, room, key, saver, ahead=bool(ahead_parents)
             )
-            leased_at = await self._record_lease(conn, grant, ctx.observation)
+            leased_at = await self._record_lease(conn, grant, ctx.observation, captured)
         except BaseException:
             if ctx.observation is None:
                 self._rollback_grant(token)
@@ -1801,10 +1802,11 @@ class Coordinator:
         conn: AsyncConnection,
         grant: records.Grant,
         observation: ClaimObservation | None,
+        captured: WaitTrace | None,
     ) -> datetime:
         leased_at = await records.record_grant(conn, grant, self.settings.lease_seconds)
         if observation is not None:
-            observation.check_grant = grant, leased_at, self.check_waits.traces.get((grant.batch, grant.key))
+            observation.check_grant = grant, leased_at, captured
         return leased_at
 
     def _note_grant(
@@ -2924,8 +2926,7 @@ class Coordinator:
         trace = self.check_waits.holder(head, hold.theory)
         if trace is not None:
             trace.end_hold(self.clock(), "released" if released else "expired")
-        if waiter is not None:
-            self._signal_claim(waiter, Wake(tier, False, batch_id, hold[2]), trace)
+        self._signal_claim(waiter, Wake(tier, False, batch_id, hold[2]), trace)
 
     def _put_back_hold(self, key: tuple[UUID, str], hold: Hold) -> None:
         """Clamp ended or memory-short publication holds and replay expired holds' wakes."""
@@ -2935,9 +2936,10 @@ class Coordinator:
             publication.token not in self.holds.publications.get(publication.key, {})
             or self.hosts.memory_short(publication.host, self.clock)
         )
+        released = end_now and now < hold.until
         hold = self.holds.restore(key, hold, now, end_now=end_now)
         if now >= hold.until:
-            self._wake_at_hold_end(key, hold)
+            self._wake_at_hold_end(key, hold, released=released)
 
     def _wake_holders(
         self,
@@ -2978,11 +2980,9 @@ class Coordinator:
             key=lambda w: w.rank,
             default=None,
         )
-        if waiter is None:
+        trace = self.check_waits.holder((batch_id, tier), theory)
+        if not self._signal_claim(waiter, Wake(tier, False, batch_id, theory), trace):
             return False
-        self._signal_claim(
-            waiter, Wake(tier, False, batch_id, theory), self.check_waits.holder((batch_id, tier), theory)
-        )
         self.locality.wakes += 1
         return True
 
@@ -3583,10 +3583,11 @@ class Coordinator:
                 check = ReadyCheck(batch_id, row.tier, row.input_key, theory, row.claimable_at, row.last_claimed_at)
                 saver = self.locality_index.last_host.get(theory)
                 trace = self.check_waits.observe(
-                    check, CheckRouting(saver, None, released="no_check_worker"), self.clock(), self.hosts
+                    check,
+                    CheckRouting(saver, None, unavailable="no_check_worker", released="no_check_worker"),
+                    self.clock(),
+                    self.hosts,
                 )
-                if trace is not None:
-                    self.check_waits.ordinary[check.head] = check.key
             self._wake_claim(row.tier, batch_id=batch_id, theory=theory, ready=ready, trace=trace)
 
     def _wake_freed_room(self, host: str | None) -> None:
@@ -3638,13 +3639,8 @@ class Coordinator:
         if new_ready and not ahead:
             self.made_ready += 1
         waiter = self._ordinary_waiter(tier, theory, ready, ahead=ahead)
-        if waiter is None:
-            if trace is not None:
-                trace.empty += 1
-            return False
-        leased = self._build_leases(tier) if ready > 1 else 0
-        self._signal_claim(waiter, Wake(tier, ahead, batch_id, theory, ready, leased), trace)
-        return True
+        leased = self._build_leases(tier) if waiter is not None and ready > 1 else 0
+        return self._signal_claim(waiter, Wake(tier, ahead, batch_id, theory, ready, leased), trace)
 
     def _ordinary_waiter(
         self,
@@ -3678,11 +3674,16 @@ class Coordinator:
                 self.locality.wakes += 1
         return waiter
 
-    def _signal_claim(self, waiter: ClaimWaiter, wake: Wake, trace: WaitTrace | None) -> None:
+    def _signal_claim(self, waiter: ClaimWaiter | None, wake: Wake, trace: WaitTrace | None) -> bool:
+        if waiter is None:
+            if trace is not None:
+                trace.empty += 1
+            return False
         if trace is not None:
             trace.wake(self.clock(), waiter.rank.host_id, waiter.worker, waiter.kind)
         waiter.wake.set_result(wake)
         self.claim_waiters.remove(waiter)
+        return True
 
     def _preferred_waiter(
         self,

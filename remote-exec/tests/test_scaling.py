@@ -4008,4 +4008,4 @@ async def test_slow_repeat_records_ordinary_offer_without_check_workers(
     assert picked["batch_id"] == str(batch)
     line, = [line for line in caplog.messages if line.startswith("repeat wait ")]
     assert "empty=1" in line
-    assert "no_check_worker:open" in line and "worker='home-ordinary'" in line
+    assert "no_check_worker:open:-:no_check_worker" in line and "worker='home-ordinary'" in line

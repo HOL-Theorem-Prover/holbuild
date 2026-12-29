@@ -54,6 +54,10 @@ class WaitTrace:
         return reason
 
     def ordinary_hold(self, now: datetime, hold: Hold, tick: float) -> None:
+        if self.hold == "upload" and hold.publication is None:
+            self.end_hold(now, "released")
+            if hold.until <= tick:
+                return
         self.hold = "upload" if hold.publication else "locality"
         self.deadline = now + timedelta(seconds=hold.until - tick)
         self.event(now, f"{self.hold}_until:{round((self.deadline - self.start).total_seconds() * 1000)}")
@@ -86,16 +90,16 @@ class CheckWaitLog:
     def __init__(self) -> None:
         self.traces: dict[tuple[UUID, str], WaitTrace] = {}
 
-        self.ordinary: dict[tuple[UUID, str], tuple[UUID, str]] = {}
+        self.by_theory: dict[tuple[UUID, str, str], tuple[UUID, str]] = {}
 
     def forget(self, key: tuple[UUID, str]) -> WaitTrace | None:
         trace = self.traces.pop(key, None)
-        if trace is not None and self.ordinary.get(trace.check.head) == key:
-            del self.ordinary[trace.check.head]
+        if trace is not None and self.by_theory.get((*trace.check.head, trace.check.theory)) == key:
+            del self.by_theory[*trace.check.head, trace.check.theory]
         return trace
 
     def holder(self, head: tuple[UUID, str], theory: str) -> WaitTrace | None:
-        key = self.ordinary.get(head)
+        key = self.by_theory.get((*head, theory))
         trace = self.traces.get(key) if key is not None else None
         return trace if trace is not None and trace.check.theory == theory else None
 
@@ -119,6 +123,7 @@ class CheckWaitLog:
             if len(self.traces) >= 8192:
                 self.forget(next(iter(self.traces)))
             self.traces[check.key] = trace
+            self.by_theory[*check.head, check.theory] = check.key
         trace.route(now, route)
         return trace
 
