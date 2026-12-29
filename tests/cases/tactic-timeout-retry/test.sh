@@ -83,9 +83,13 @@ require_grep $'^holbuild slow-proof-step\tt\t[0-9]*\tstep\tok\t[0-9.]*\t1000.000
 
 PYTHONPATH="$HOLBUILD_ROOT/python" python3 - "$tmpdir/stalled/src/AScript.sml" "$build_log" <<'PY'
 import sys
+from dataclasses import replace
 from pathlib import Path
 
-from holbuild_checkout import ProofExecutionOutcome, ProofRun, deducted_proof_time_us
+from holbuild_checkout import (
+    DeclarationRun, DeclarationTiming, ProofExecutionOutcome, ProofRun,
+    deducted_proof_time_us, deducted_script_time_us,
+)
 
 script = Path(sys.argv[1]).read_bytes()
 log = Path(sys.argv[2]).read_text()
@@ -130,6 +134,32 @@ assert [step.outcome for step in rolled_back] == [
 ], rolled_back
 winner = rolled_back[-1]
 assert deducted_proof_time_us(run.executions, rollback_start) == winner.ended_us - winner.began_us
+
+declarations = DeclarationRun.from_log(log, run_id=run_id)
+assert declarations is not None
+theorem, = (row for row in declarations.timings if row.name == "rollback")
+assert theorem.kind == "theorem" and theorem.elapsed_us and theorem.finished
+assert deducted_script_time_us(declarations.timings, script.index(b"Theorem t:")) == 0
+assert DeclarationRun.from_log(log, run_id=run_id + "-other") is None
+assert DeclarationRun.from_log(log.replace("holbuild declaration-timings-end\n", ""), run_id=run_id) is None
+assert DeclarationRun.from_log(log.replace("\ttrue\nholbuild declaration-timings-end", "\tunknown\nholbuild declaration-timings-end"),
+                               run_id=run_id) is None
+
+local = DeclarationTiming("local", "local@0", 0, 30, 100, True)
+termination = DeclarationTiming("definition-with-termination", "recursive", 30, 50, 100, True)
+open_decl = DeclarationTiming("open", "Theory", 50, 60, 100, True)
+export = DeclarationTiming("export-theory", "export_theory", 60, 70, 100, True)
+definition = DeclarationTiming("definition", "ready", 70, 80, 11, True)
+named_call = DeclarationTiming("val", "cv_auto_trans", 80, 90, 19, True)
+excluded = (local, termination, open_decl, export)
+assert deducted_script_time_us(excluded, 15) == 0
+assert deducted_script_time_us(excluded + (definition, named_call), 70) == 30
+assert deducted_script_time_us(excluded + (definition, named_call), 71) == 19
+assert deducted_script_time_us((replace(definition, elapsed_us=None), named_call), 71) == 19
+assert deducted_script_time_us((replace(definition, elapsed_us=None), named_call), 70) is None
+assert deducted_script_time_us((replace(theorem, finished=False),), 0) is None
+assert deducted_script_time_us((replace(definition, finished=False),), 0) is None
+assert deducted_script_time_us(None, 0) is None
 
 PY
 

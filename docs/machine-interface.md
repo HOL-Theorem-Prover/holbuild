@@ -652,6 +652,19 @@ Otherwise the record can go into an
 [edit check](../remote-exec/CALLS.md#edit-check-receipts), for which the module has
 `edit_check_request` and `validate_edit_check_result`.
 
+The log from an ordinary marked build can include a named declaration timing block
+for its proof attempt. Read it with `DeclarationRun.from_log(log, run_id=attempt)`.
+An edit check can include the same block in `declaration_rows`. Pass that field to
+`EditCheckResult` and call `declaration_timings(record)` to read it after checkout
+validation. Each row gives a kind, name or source label, start and end bytes,
+elapsed microseconds and whether the declaration finished. A restored declaration
+has no elapsed time. An absent, malformed or truncated block is unavailable.
+
+`deducted_script_time_us(run.timings, first_changed_byte)` sums eligible non-proof
+declarations starting at or after the change, or returns `None` if a needed duration
+is unavailable or a declaration is unfinished. Apply the deduction to passing
+checks only.
+
 There is no record after `--no-cache`. As with
 [the plan record](caches.md#the-plan-record), files added by hand to a pinned
 dependency go unnoticed. The script's own dependencies aren't checked either.

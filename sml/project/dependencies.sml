@@ -726,7 +726,7 @@ local
       fun collect (row, (deps, spans)) =
         if List.exists (fn tag => String.isPrefix tag row)
              ["boundary ", "termination ", "begin-proof-ir ", "parse-error ",
-              "terminations-error ", "declaration ", "line-pragma "] then
+              "terminations-error ", "declaration ", "declaration-name ", "line-pragma "] then
           (deps, diagnostics_path (!staged) "" (P.split row) :: spans)
         else (row :: deps, spans)
       val (deps, spans) = List.foldl collect ([], []) (HolbuildKVCodec.lines text)

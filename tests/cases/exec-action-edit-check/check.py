@@ -17,7 +17,8 @@ from time import monotonic, sleep, time_ns
 from uuid import uuid4
 
 from holbuild_checkout import (
-    CheckoutRecord, EditCheckResult, ProofRun, checkout_identity, deducted_proof_time_us, edit_check_request,
+    CheckoutRecord, DeclarationRun, EditCheckResult, ProofRun, checkout_identity,
+    deducted_proof_time_us, deducted_script_time_us, edit_check_request,
 )
 
 BINARY, TMP, REMOTE = sys.argv[1:]
@@ -120,6 +121,18 @@ def command(cache, *args, expected=0):
 def build(seed, cache="worker", expected=0, options=()):
     return command(cache, "exec-action", seed.spec, "--checkout", CHECKOUT, "--cone-records", "--share-heaps",
             "--cache-limit-gb", "100", *options, expected=expected)
+
+
+def compare_declarations(result_path: Path, edit_block: str) -> DeclarationRun:
+    fields = dict(line.split("=", 1) for line in result_path.read_text().splitlines() if "=" in line)
+    log = (CAS / fields["log"].split()[0]).read_text()
+    ordinary = DeclarationRun.from_log(log, run_id=fields["proof-attempt"])
+    edited = DeclarationRun.from_block(edit_block)
+    assert ordinary is not None and edited is not None, (ordinary, edited)
+    assert [replace(row, elapsed_us=0) for row in ordinary.timings] == [
+        replace(row, elapsed_us=0) for row in edited.timings
+    ], (ordinary, edited)
+    return edited
 
 
 def discard_worker_caches(*caches: str) -> None:
@@ -492,6 +505,7 @@ val _ =
         capped_edit = capped.replace(b"Theorem first:\n  T", b"Theorem first:\n  F")
         result = edit(capped_edit, capped_seed, "prepare-cold", previous=capped, prepare=False)
         assert result["verdict"] == "failed" and "used_state" not in result, result
+        assert "declaration_rows" not in result, result
         capped_replay = result["statistics"]["phases_ms"]["replay"]
         assert capped_replay >= 150, result["statistics"]
         print(f"edit replay after declaration evidence cap: {capped_replay} ms")
@@ -691,6 +705,10 @@ assert "truncated after 4095 bytes" in full_failure["goal_log"]
 assert len(full_failure["goal_log"].encode()) > 500
 assert full_failure["goal_log"].encode() == ordinary_multi[start_at:end_at]
 assert full_failure["handles"]
+failed_declarations = compare_declarations(multi_result, full_failure["declaration_rows"])
+assert all(not row.restored for row in failed_declarations.timings)
+assert any(not row.finished and row.kind == "theorem" for row in failed_declarations.timings)
+assert deducted_script_time_us(failed_declarations.timings, 0) is None
 
 diff_source = multi.replace(
     rb"T /\ T" + b"\nProof\n  CONJ_TAC",
@@ -821,6 +839,11 @@ ordinary = dict(line.split("=", 1) for line in ordinary_result.read_text().split
 assert json.loads(ordinary["outputs"]) == passed["publication"]["outputs"]
 assert ordinary["toolchain-exact"] == passed["publication"]["toolchain_exact"]
 assert passing_entry.is_file()
+passing_declarations = compare_declarations(ordinary_result, passed["declaration_rows"])
+restored_theorem, = (row for row in passing_declarations.timings if row.name == "first")
+assert restored_theorem.restored and restored_theorem.finished
+checked_theorem, = (row for row in passing_declarations.timings if row.name == "edited")
+assert checked_theorem.finished and not checked_theorem.restored
 
 # Lose an unused dependency's signature after the proof passes. Publication
 # needs to install C, while the checked context must survive the refusal.

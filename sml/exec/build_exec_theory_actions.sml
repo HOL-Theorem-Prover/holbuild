@@ -1555,6 +1555,7 @@ exception RetryMissingLoad
 
 type verdict_event =
   {log : string, handles : string list, run_id : string, executions : string, parents : (string * string) list,
+   declaration_rows : string option,
    failure : string option, scan : HolbuildStatus.scan_summary option,
    replay_timing_path : string, resumed_declaration : int option}
 (* With CONFIRM, HOL loads its saved state and waits before the script until
@@ -1706,9 +1707,10 @@ fun validate_attempt ({state, observer, log, declaration_path, ...} : verdict) p
     (Option.mapPartial #validate observer)
 
 fun report_verdict ({record, log, run_id, replay_timing_path, resumed_declaration, ...} : verdict)
-                   report (handles, executions) {parents, failure, scan} =
+                   report ({handles, executions, declaration_rows} : RunLog.receipt) {parents, failure, scan} =
   report record
     {log = log, handles = handles, run_id = run_id, executions = executions,
+     declaration_rows = declaration_rows,
      replay_timing_path = replay_timing_path, resumed_declaration = resumed_declaration,
      parents = parents, failure = failure, scan = scan}
 
@@ -2172,6 +2174,7 @@ fun prepare direct_resume
        marked = marked, recording = recording, time_steps = time_steps, preparation_timing = preparation_timing,
        observes_checked = isSome observe_checked, needs_validation = isSome (Option.mapPartial #validate on_verdict),
        probe_attempt = probe_attempt, source_hash = source_hash, deps_key = deps_key,
+       declarations = declarations, resume_before = #resume_before run_spec,
        probes = {point_saves = point_saves, observe = observe, report_declaration_timings = report_declaration_timings,
                  publish_handle = publish_probe_handle probe_store family publish_chain ancestry probe_points_dir,
                  publish_continuations = fn () =>

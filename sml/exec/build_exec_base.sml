@@ -431,23 +431,44 @@ fun fold_sidecar_lines f initial text =
     scan (Substring.full text) initial
   end
 
-fun read_declaration_timings path parents =
+fun declaration_timings path allow_aborted parents =
   let
     val text = read_probe_sidecar path probe_metadata_limit "checked declaration evidence exceeds 16 MiB"
     val invalid = Error "invalid checked declaration evidence"
-    fun number parse value = case parse value of SOME n => n | NONE => raise invalid
-    fun add (line, rows : HolbuildStatus.declaration_timing list) =
-      case String.fields (fn c => c = #"\t") (Substring.string line) of
-          ["declaration", start, boundary, elapsed, finished] =>
-            {start = number Int.fromString start, boundary = number Int.fromString boundary,
-             elapsed_us = number LargeInt.fromString elapsed, finished = finished = "true"} :: rows
-        | "parents" :: start :: fields => (parents (SOME (number Int.fromString start)) fields; rows)
-        | "final-parents" :: fields => (parents NONE fields; rows)
-        | ["complete"] => rows
-        | _ => raise invalid
+    fun number parse value =
+      if value <> "" andalso CharVector.all Char.isDigit value then
+        (case parse value of SOME n => n | NONE => raise invalid)
+      else raise invalid
+    fun fields row = String.fields (fn c => c = #"\t") row
+    fun finished "true" = true
+      | finished "false" = false
+      | finished _ = raise invalid
+    fun scan previous (row :: parent :: rest) acc =
+          (case (fields row, fields parent) of
+               (["declaration", first, last, elapsed, state], "parents" :: owner :: names) =>
+                 let
+                   val start = number Int.fromString first
+                   val boundary = number Int.fromString last
+                   val elapsed_us = number LargeInt.fromString elapsed
+                   val complete = finished state
+                   val _ = if start < previous orelse start >= boundary orelse first <> owner then raise invalid else ()
+                   val _ = parents (SOME start) names
+                   val acc = {start = start, boundary = boundary, elapsed_us = elapsed_us, finished = complete} :: acc
+                 in
+                   if allow_aborted andalso not complete andalso rest = [""] then SOME (rev acc)
+                   else scan boundary rest acc
+                 end
+             | ("final-parents" :: names, ["complete"]) =>
+                 if rest = [""] then (parents NONE names; SOME (rev acc)) else raise invalid
+             | _ => raise invalid)
+      | scan _ _ _ = raise invalid
   in
-    if String.isSuffix "complete\n" text then SOME (rev (fold_sidecar_lines add [] text)) else NONE
+    if String.isSuffix "\ncomplete\n" text orelse (allow_aborted andalso String.isSuffix "\n" text) then
+      scan 0 (String.fields (fn c => c = #"\n") text) []
+    else NONE
   end
+
+fun read_declaration_timings path = declaration_timings path false
 
 fun read_proof_executions path =
   let
@@ -573,12 +594,18 @@ val probe_block_marker = "holbuild probe-points:"
 val probe_block_end = "holbuild probe-points-end"
 val proof_execution_marker = "holbuild proof-executions-v1\t"
 val proof_execution_end = "holbuild proof-executions-end"
+val declaration_timing_marker = "holbuild declaration-timings-v1\t"
+val declaration_timing_end = "holbuild declaration-timings-end"
+val declaration_row_prefix = "holbuild declaration-timing\t"
 
 fun probe_block handles =
   String.concat (map (fn line => "\n" ^ line) (probe_block_marker :: handles @ [probe_block_end]))
 
 fun proof_execution_block run_id rows =
   String.concat ["\n", proof_execution_marker, run_id, "\n", rows, proof_execution_end, "\n"]
+
+fun declaration_timing_block run_id rows =
+  String.concat ["\n", declaration_timing_marker, run_id, "\n", rows, declaration_timing_end, "\n"]
 
 fun last_log_block opens close log =
   let
@@ -601,8 +628,9 @@ fun proof_execution_run log =
   Option.map (fn (header, rows) => (String.extract (header, size proof_execution_marker, NONE), rows))
     (last_log_block (String.isPrefix proof_execution_marker) proof_execution_end log)
 
-val proof_log_row_prefixes = [probe_handle_prefix, "holbuild proof-execution\t", proof_execution_marker]
-val proof_log_delimiters = [probe_block_marker, probe_block_end, proof_execution_end]
+val proof_log_row_prefixes =
+  [probe_handle_prefix, "holbuild proof-execution\t", proof_execution_marker, declaration_timing_marker, declaration_row_prefix]
+val proof_log_delimiters = [probe_block_marker, probe_block_end, proof_execution_end, declaration_timing_end]
 
 fun may_have_proof_log_metadata text =
   List.exists (fn fragment => String.isSubstring fragment text) (proof_log_row_prefixes @ proof_log_delimiters)

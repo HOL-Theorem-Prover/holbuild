@@ -339,7 +339,7 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
             (String.substring (source, 0, boundary)) before_byte
             (List.filter (fn cp => #boundary cp <= boundary) theorem_checkpoints) []
             (List.filter (fn t => #boundary t <= boundary) termination_diagnostics)
-            {spans = List.filter (fn (_, stop) => stop <= boundary) (#spans declarations),
+            {spans = List.filter (fn (_, stop) => stop <= boundary) (#spans declarations), names = [],
              line_pragmas = List.filter (fn {offset, ...} => offset <= boundary) (#line_pragmas declarations)} ^
            "\nval _ = HolbuildProbePoints.finish_declarations ();\n" ^
            "val _ = HolbuildCheckpointSaveRuntime.save_prepared_context " ^
