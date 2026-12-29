@@ -657,8 +657,10 @@ for its proof attempt. Read it with `DeclarationRun.from_log(log, run_id=attempt
 An edit check can include the same block in `declaration_rows`. Pass that field to
 `EditCheckResult` and call `declaration_timings(record)` to read it after checkout
 validation. Each row gives a kind, name or source label, start and end bytes,
-elapsed microseconds and whether the declaration finished. A restored declaration
-has no elapsed time. An absent, malformed or truncated block is unavailable.
+elapsed microseconds and whether the declaration finished. A compound `val`
+pattern uses its source text as the label, with whitespace collapsed and long
+labels shortened. A restored declaration has no elapsed time. An absent,
+malformed or truncated block is unavailable.
 
 `deducted_script_time_us(run.timings, first_changed_byte)` sums eligible non-proof
 declarations starting at or after the change, or returns `None` if a needed duration

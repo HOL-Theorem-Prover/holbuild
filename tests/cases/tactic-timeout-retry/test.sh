@@ -180,8 +180,22 @@ val SOME found = List.find (fn n => n = left) [left, right];
 datatype mode = Enabled | Disabled;
 val (Enabled, Result) = (Enabled, 1);
 val {mode = Enabled, count} = {mode = Enabled, count = 2};
+val {Enabled, short_count} = {Enabled = Enabled, short_count = 2};
 fun Enabled x = x;
 val (Enabled, after_shadow) = (1, 2);
+local
+  datatype hidden_mode = HiddenEnabled | HiddenDisabled
+in
+  datatype visible_mode = datatype hidden_mode
+end;
+val (HiddenEnabled, replicated) = (HiddenEnabled, 1);
+datatype token = Plus | Minus;
+infix 6 Plus;
+fun (x Plus y) z = x + y + z;
+nonfix Plus;
+val (Plus, infix_shadow) = (1, 2);
+val (encoded, (* source-bytes *) other) = (1, 2);
+val (clip_left, (* clipped-comment *) clip_right) = (1, 2);
 
 Type timing_num = ``:num``
 Overload timing_zero = ``0:num``
@@ -205,6 +219,17 @@ end;
 open Theory;
 val _ = export_theory ();
 SML
+python3 - "$tmpdir/timing/src/TimingScript.sml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+source = path.read_bytes()
+prefix = b"(clip_left, (* "
+comment = b"x" * (96 - len(prefix)) + "é after the cutoff".encode()
+path.write_bytes(source.replace(b"source-bytes", b"\xc3\xa9 \xff\r\n\t\xed\xa0\x80")
+                       .replace(b"clipped-comment", comment))
+PY
 (cd "$tmpdir/timing" && "$HOLBUILD_BIN" build --probes-may-follow TimingTheory) > "$tmpdir/timing.log" 2>&1 ||
   { cat "$tmpdir/timing.log" >&2; exit 1; }
 PYTHONPATH="$HOLBUILD_ROOT/python" python3 - "$tmpdir/timing/src/TimingScript.sml" \
@@ -225,11 +250,16 @@ expected = {
     "load": "load",
     "full_quote": "load",
     "short_quote": "load",
-    "left,right": "val",
-    "found": "val",
-    "Result": "val",
-    "count": "val",
-    "Enabled,after_shadow": "val",
+    "(left, right)": "val",
+    "SOME found": "val",
+    "(Enabled, Result)": "val",
+    "{mode = Enabled, count}": "val",
+    "{Enabled, short_count}": "val",
+    "(Enabled, after_shadow)": "val",
+    "(HiddenEnabled, replicated)": "val",
+    "Plus": "fun",
+    "(Plus, infix_shadow)": "val",
+    "(encoded, (* é ? ? *) other)": "val",
     "timing_num": "type",
     "timing_zero": "overload",
     "timing_zero_rel": "inductive",
@@ -240,10 +270,14 @@ expected = {
 }
 actual = {row.name: row.kind for row in run.timings}
 assert expected.items() <= actual.items(), (expected, actual)
+prefix = "(clip_left, (* "
+assert actual[prefix + "x" * (96 - len(prefix)) + "..."] == "val"
 excluded = tuple(row for row in run.timings if row.name in
                  {"load", "full_quote", "short_quote", "timing_zero"})
 assert deducted_script_time_us(excluded, source.index(b"val loader")) == 0
-local, = (row for row in run.timings if row.kind == "local")
+local_start = source.index(b"local\n  val hidden")
+local, = (row for row in run.timings if row.start_byte == local_start)
+assert local.kind == "local"
 change = source.index(b"val visible")
 assert local.start_byte < change < local.end_byte
 assert deducted_script_time_us(run.timings, source.index(b"CoInductive ")) == 0
