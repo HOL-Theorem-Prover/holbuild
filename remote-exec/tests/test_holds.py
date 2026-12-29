@@ -128,9 +128,18 @@ def test_lease_capture_skips_the_wait_before_a_peer_lease_expired() -> None:
     route = holds.CheckRouting("a", None)
     hosts = HostTracker()
     hosts.host_bases["a"] = 1
-    assert waits.observe(first, route, START, hosts) is not None
+    upload = holds.CheckRouting("a", None, until=expiry + timedelta(seconds=2), publication=True)
+    prior = waits.observe(first, upload, START, hosts)
+    assert prior is not None
+    released = expiry + timedelta(milliseconds=597)
+    prior.route(released, route, "finished")
+    prior.wake(released, "a", "w", "ordinary")
     refreshed = waits.capture(ready, route, expiry, hosts)
     assert refreshed is not None and refreshed.start == expiry
+    assert refreshed.hold_end(expiry + timedelta(milliseconds=601)) == "597:publication_released:finished"
+    assert refreshed.events[-1].render(expiry).startswith("597:wake:")
+    assert waits.observe(first, route, released, hosts) is refreshed
+    assert refreshed.matches(ready)
 
 
 def test_check_hold_end_uses_the_deadline_even_before_the_timer_runs() -> None:
@@ -148,10 +157,13 @@ def test_check_hold_end_uses_the_deadline_even_before_the_timer_runs() -> None:
     assert trace.hold_end(leased) == "503:publication_taken"
     trace.versions = deque(maxlen=32)
     trace.route(START + timedelta(milliseconds=700), holds.CheckRouting("a", None), "finished")
+    for _ in range(48):
+        trace.checkpoint(START + timedelta(milliseconds=700))
+        trace.tail += 1
     trace.wake(START + timedelta(milliseconds=701), "a", "w", "ordinary")
     frozen = trace.at_lease(leased)
     assert frozen.hold_end(leased) == "503:publication_taken"
-    assert frozen.events == trace.events[:-2]
+    assert frozen.events == trace.events[:-2] and frozen.tail == 0
     assert trace.hold_end(START + timedelta(seconds=4)) == "700:publication_released:finished"
     hosts.host_bases.clear()
     assert waits.observe(check, upload, leased, hosts) is None
