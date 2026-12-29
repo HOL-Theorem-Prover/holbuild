@@ -40,6 +40,13 @@ class WaitEvent:
         return f"{round((self.at - start).total_seconds() * 1000)}:{detail}"
 
 
+@dataclass(frozen=True, slots=True)
+class OfferCounts:
+    at: datetime
+    empty: int
+    tail: int
+
+
 @dataclass(slots=True)
 class WaitTrace:
     check: ReadyCheck
@@ -54,10 +61,11 @@ class WaitTrace:
     deadline: datetime | None = None
     hold: str = "open"
     tail: int = 0
+    offers: deque[OfferCounts] = field(default_factory=lambda: deque(maxlen=32))
     versions: deque[tuple[datetime, WaitTrace]] | None = None
 
     def snapshot(self) -> WaitTrace:
-        return replace(self, events=self.events.copy(), versions=None)
+        return replace(self, events=self.events.copy(), offers=self.offers.copy(), versions=None)
 
     def checkpoint(self, now: datetime) -> None:
         if self.versions is not None and (not self.versions or self.versions[-1][0] != now):
@@ -73,11 +81,33 @@ class WaitTrace:
     def matches(self, check: ReadyCheck) -> bool:
         return self.check.at == check.at and self.check.last_claimed_at == check.last_claimed_at
 
-    def restart(self, check: ReadyCheck, start: datetime) -> None:
+    def offer(self, now: datetime, *, empty: bool) -> None:
+        self.checkpoint(now)
+        if not self.offers or self.offers[-1].at != now:
+            self.offers.append(OfferCounts(now, self.empty, self.tail))
+        if empty:
+            self.empty += 1
+        else:
+            self.tail += 1
+
+    def restart(self, check: ReadyCheck, start: datetime, saver: str, capacity: CheckCapacity) -> None:
         self.check = check
         self.start = start
         self.events = [event for event in self.events if event.at >= start]
-        self.empty = self.tail = self.omitted = 0
+        self.saver = saver
+        self.capacity = capacity
+        self.omitted = 0
+        while self.offers and self.offers[0].at < start:
+            self.offers.popleft()
+        if self.offers:
+            first = self.offers[0]
+            self.empty -= first.empty
+            self.tail -= first.tail
+            self.offers = deque(
+                (OfferCounts(o.at, o.empty - first.empty, o.tail - first.tail) for o in self.offers), maxlen=32
+            )
+        else:
+            self.empty = self.tail = 0
         if self.deadline is not None and self.deadline <= start or self.release is not None and self.release[0] < start:
             self.deadline = self.release = None
         if not self.events:
@@ -177,9 +207,12 @@ class CheckWaitLog:
             return None
         trace = self.traces.get(check.key)
         if trace is not None and check.at is not None and check.at < trace.start:
+            if now >= trace.start:
+                trace.route(now, route, outcome)
             return trace
         if trace is not None and check.at is not None and check.at > trace.start:
-            trace.restart(check, check.at)
+            saver = route.saver or trace.saver
+            trace.restart(check, check.at, saver, hosts.check_capacity(saver, check.tier, now))
         if trace is None or not trace.matches(check):
             self.forget(check.key)
             if route.saver is None or check.at is None:

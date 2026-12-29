@@ -3526,8 +3526,7 @@ class Coordinator:
         chosen = self._check_waiter(check, route, now, saver_only=saver_only) if self.claim_waiters else None
         if chosen is None:
             if trace is not None:
-                trace.checkpoint(now)
-                trace.empty += 1
+                trace.offer(now, empty=True)
             return False
         if trace is not None:
             trace.wake(now, chosen.rank.host_id, chosen.worker, chosen.kind)
@@ -3561,8 +3560,7 @@ class Coordinator:
             if w.kind == "check" or not self._tail_host(w.rank, kept) or route.ordinary_bypass(w.rank.host_id):
                 return True
             if trace is not None:
-                trace.checkpoint(now)
-                trace.tail += 1
+                trace.offer(now, empty=False)
             return False
 
         return min(

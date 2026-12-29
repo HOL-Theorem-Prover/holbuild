@@ -132,7 +132,13 @@ def test_lease_capture_skips_the_wait_before_a_peer_lease_expired() -> None:
     prior = waits.observe(first, upload, START, hosts)
     assert prior is not None
     released = expiry + timedelta(milliseconds=597)
+    prior.offer(START, empty=True)
     prior.route(released, route, "finished")
+    for _ in range(48):
+        prior.offer(released, empty=False)
+    prior.offer(released, empty=True)
+    hosts.seen("a", "w", ["standard"], lambda: released, kind="check")
+    hosts.claim_started("a", "w", 0, ["standard"], released, kind="check")
     prior.wake(released, "a", "w", "ordinary")
     refreshed = waits.capture(ready, route, expiry, hosts)
     assert refreshed is not None and refreshed.start == expiry
@@ -140,6 +146,8 @@ def test_lease_capture_skips_the_wait_before_a_peer_lease_expired() -> None:
     assert refreshed.events[-1].render(expiry).startswith("597:wake:")
     assert waits.observe(first, route, released, hosts) is refreshed
     assert refreshed.matches(ready)
+    assert refreshed.capacity.claiming == 1 and prior.capacity.idle == 0
+    assert refreshed.tail == 48 and refreshed.empty == 1
 
 
 def test_check_hold_end_uses_the_deadline_even_before_the_timer_runs() -> None:
@@ -158,8 +166,7 @@ def test_check_hold_end_uses_the_deadline_even_before_the_timer_runs() -> None:
     trace.versions = deque(maxlen=32)
     trace.route(START + timedelta(milliseconds=700), holds.CheckRouting("a", None), "finished")
     for _ in range(48):
-        trace.checkpoint(START + timedelta(milliseconds=700))
-        trace.tail += 1
+        trace.offer(START + timedelta(milliseconds=700), empty=False)
     trace.wake(START + timedelta(milliseconds=701), "a", "w", "ordinary")
     frozen = trace.at_lease(leased)
     assert frozen.hold_end(leased) == "503:publication_taken"
@@ -168,3 +175,24 @@ def test_check_hold_end_uses_the_deadline_even_before_the_timer_runs() -> None:
     hosts.host_bases.clear()
     assert waits.observe(check, upload, leased, hosts) is None
     assert waits.capture(check, upload, leased, hosts) is None
+
+
+def test_old_ready_refresh_records_publication_during_lease_write() -> None:
+    waits = CheckWaitLog()
+    hosts = HostTracker()
+    hosts.host_bases["a"] = 1
+    first = ReadyCheck(UUID(int=1), "standard", "input", "pkg:a", START)
+    expiry = START + timedelta(seconds=2)
+    ready = ReadyCheck(first.batch_id, first.tier, first.input_key, first.theory, expiry)
+    upload = holds.CheckRouting("a", None, until=expiry + timedelta(seconds=2), publication=True)
+    assert waits.observe(first, upload, START, hosts) is not None
+    trace = waits.capture(ready, upload, expiry + timedelta(milliseconds=600), hosts)
+    assert trace is not None
+    trace.versions = deque(maxlen=32)
+    finished = expiry + timedelta(milliseconds=605)
+    assert waits.observe(first, holds.CheckRouting("a", None), finished, hosts, "finished") is trace
+    assert trace.matches(ready)
+    before = expiry + timedelta(milliseconds=603)
+    after = expiry + timedelta(milliseconds=610)
+    assert trace.at_lease(before).hold_end(before) == "603:publication_taken"
+    assert trace.at_lease(after).hold_end(after) == "605:publication_released:finished"
