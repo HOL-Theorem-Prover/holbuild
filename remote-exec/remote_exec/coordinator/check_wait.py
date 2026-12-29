@@ -7,8 +7,7 @@ from uuid import UUID
 
 from .holds import LOCALITY_HOLD_SECONDS, CheckRouting
 from .hosts import CheckCapacity, HostTracker
-from .locality import remember_recent
-from .models import ClaimObservation, ReadyCheck
+from .models import ClaimObservation, Hold, ReadyCheck
 
 
 @dataclass(slots=True)
@@ -54,6 +53,17 @@ class WaitTrace:
             reason = "expired"
         return reason
 
+    def ordinary_hold(self, now: datetime, hold: Hold, tick: float) -> None:
+        self.hold = "upload" if hold.publication else "locality"
+        self.deadline = now + timedelta(seconds=hold.until - tick)
+        self.event(now, f"{self.hold}_until:{round((self.deadline - self.start).total_seconds() * 1000)}")
+
+    def end_hold(self, now: datetime, cause: str) -> None:
+        if self.deadline is not None:
+            self.hold_end = f"{round((now - self.start).total_seconds() * 1000)}:{self.hold}_{cause}"
+            self.event(now, f"{self.hold}_{cause}")
+            self.deadline = None
+
     def route(self, now: datetime, route: CheckRouting) -> None:
         reason = self._reason(route)
         hold = "preferred" if route.ordinary_hold and not route.publication else reason
@@ -66,7 +76,7 @@ class WaitTrace:
         self.deadline = route.until
         self.hold = hold
         until = round((route.until - self.start).total_seconds() * 1000) if route.until else "-"
-        detail = f"{route.saver!r}:{reason}:{hold}:{until}"
+        detail = f"{route.saver!r}:{reason}:{hold}:{until}:{route.unavailable or 'available'}"
         if detail != self.last_route:
             self.event(now, detail)
             self.last_route = detail
@@ -76,29 +86,48 @@ class CheckWaitLog:
     def __init__(self) -> None:
         self.traces: dict[tuple[UUID, str], WaitTrace] = {}
 
+        self.ordinary: dict[tuple[UUID, str], tuple[UUID, str]] = {}
+
+    def forget(self, key: tuple[UUID, str]) -> WaitTrace | None:
+        trace = self.traces.pop(key, None)
+        if trace is not None and self.ordinary.get(trace.check.head) == key:
+            del self.ordinary[trace.check.head]
+        return trace
+
+    def holder(self, head: tuple[UUID, str], theory: str) -> WaitTrace | None:
+        key = self.ordinary.get(head)
+        trace = self.traces.get(key) if key is not None else None
+        return trace if trace is not None and trace.check.theory == theory else None
+
+    def record_hold(self, head: tuple[UUID, str], hold: Hold, now: datetime, tick: float) -> None:
+        if (trace := self.holder(head, hold.theory)) is not None:
+            trace.ordinary_hold(now, hold, tick)
+
     def close_batches(self, closed: set[UUID]) -> None:
         for key in list(self.traces):
             if key[0] in closed:
-                del self.traces[key]
+                self.forget(key)
 
     def observe(self, check: ReadyCheck, route: CheckRouting, now: datetime, hosts: HostTracker) -> WaitTrace | None:
         trace = self.traces.get(check.key)
         if trace is None or not trace.matches(check):
-            self.traces.pop(check.key, None)
+            self.forget(check.key)
             if route.saver is None or check.at is None:
                 return None
             capacity = hosts.check_capacity(route.saver, check.tier, now)
             trace = WaitTrace(check, check.at, route.saver, capacity)
-            remember_recent(self.traces, check.key, trace, limit=8192)
+            if len(self.traces) >= 8192:
+                self.forget(next(iter(self.traces)))
+            self.traces[check.key] = trace
         trace.route(now, route)
         return trace
 
     def settle(self, check: ReadyCheck, observation: ClaimObservation | None, logger: Logger) -> None:
-        trace = self.traces.pop(check.key, None)
+        trace = self.forget(check.key)
         if observation is None or observation.check_grant is None:
             return
         grant, leased, captured = observation.check_grant
-        trace = captured or trace
+        trace = captured if grant.saver is None else captured or trace
         if trace is not None and not trace.matches(check):
             trace = None
         if grant.ready is None or (grant.saver is None and trace is None):

@@ -2823,6 +2823,8 @@ class Coordinator:
         now = loop.time()
         pending = self._pending_for(theory, entry.tier, kept)
         hold, changed = self.holds.update(head, theory, now, pending)
+        if changed:
+            self.check_waits.record_hold(head, hold, self.clock(), now)
         if changed and now < hold.until:
             loop.call_at(hold.until, self._wake_at_hold_end, head, hold)
         if now >= hold.until:
@@ -2906,7 +2908,7 @@ class Coordinator:
                 best, most = e, n
         return best
 
-    def _wake_at_hold_end(self, head: tuple[UUID, str], hold: Hold) -> None:
+    def _wake_at_hold_end(self, head: tuple[UUID, str], hold: Hold, *, released: bool = False) -> None:
         if self.holds.builds.get(head) != hold:
             return
         batch_id, tier = head
@@ -2919,9 +2921,11 @@ class Coordinator:
             kept = self._kept_hosts(1, tier)
             compatible = [w for w in compatible if not self._tail_host(w[1], kept)]
         waiter = min(compatible, key=lambda w: w[1], default=None)
+        trace = self.check_waits.holder(head, hold.theory)
+        if trace is not None:
+            trace.end_hold(self.clock(), "released" if released else "expired")
         if waiter is not None:
-            waiter[2].set_result(Wake(tier, False, batch_id, hold[2]))
-            self.claim_waiters.remove(waiter)
+            self._signal_claim(waiter, Wake(tier, False, batch_id, hold[2]), trace)
 
     def _put_back_hold(self, key: tuple[UUID, str], hold: Hold) -> None:
         """Clamp ended or memory-short publication holds and replay expired holds' wakes."""
@@ -2976,8 +2980,9 @@ class Coordinator:
         )
         if waiter is None:
             return False
-        waiter.wake.set_result(Wake(tier, False, batch_id, theory))
-        self.claim_waiters.remove(waiter)
+        self._signal_claim(
+            waiter, Wake(tier, False, batch_id, theory), self.check_waits.holder((batch_id, tier), theory)
+        )
         self.locality.wakes += 1
         return True
 
@@ -3123,6 +3128,7 @@ class Coordinator:
                     self._release_hold(head)
                     continue
                 hold = self.holds.replace_publication(head, hold, publication, cap)
+                self.check_waits.record_hold(head, hold, self.clock(), now)
                 loop.call_at(hold.until, self._wake_at_hold_end, head, hold)
             if hold.theory == key or self.locality_index.deps_key(hold.theory) == key:
                 self._wake_holder(tier, batch_id, hold.theory, {host_id})
@@ -3163,7 +3169,7 @@ class Coordinator:
         """Count early release as ready so in-flight claims revisit the build."""
         hold = self.holds.release(head, asyncio.get_running_loop().time())
         self.made_ready += 1
-        self._wake_at_hold_end(head, hold)
+        self._wake_at_hold_end(head, hold, released=True)
 
     def _end_quarantined_publications(self, host_id: str) -> None:
         if not self.holds.publications:
@@ -3579,6 +3585,8 @@ class Coordinator:
                 trace = self.check_waits.observe(
                     check, CheckRouting(saver, None, released="no_check_worker"), self.clock(), self.hosts
                 )
+                if trace is not None:
+                    self.check_waits.ordinary[check.head] = check.key
             self._wake_claim(row.tier, batch_id=batch_id, theory=theory, ready=ready, trace=trace)
 
     def _wake_freed_room(self, host: str | None) -> None:
@@ -3629,6 +3637,23 @@ class Coordinator:
         """Wake the best compatible waiter, using locality only inside the scale-in line."""
         if new_ready and not ahead:
             self.made_ready += 1
+        waiter = self._ordinary_waiter(tier, theory, ready, ahead=ahead)
+        if waiter is None:
+            if trace is not None:
+                trace.empty += 1
+            return False
+        leased = self._build_leases(tier) if ready > 1 else 0
+        self._signal_claim(waiter, Wake(tier, ahead, batch_id, theory, ready, leased), trace)
+        return True
+
+    def _ordinary_waiter(
+        self,
+        tier: str,
+        theory: str | None,
+        ready: int,
+        *,
+        ahead: bool,
+    ) -> ClaimWaiter | None:
         full = self.hosts.hosts_at_base(self.clock(), include_pending=True)
         compatible = [
             w
@@ -3651,11 +3676,7 @@ class Coordinator:
             if local is not None:
                 waiter = local
                 self.locality.wakes += 1
-        if waiter is None:
-            return False
-        leased = self._build_leases(tier) if ready > 1 else 0
-        self._signal_claim(waiter, Wake(tier, ahead, batch_id, theory, ready, leased), trace)
-        return True
+        return waiter
 
     def _signal_claim(self, waiter: ClaimWaiter, wake: Wake, trace: WaitTrace | None) -> None:
         if trace is not None:
@@ -3777,7 +3798,7 @@ class Coordinator:
         self.packing_installed = read.number
         for key in read.tracked.keys() - read.observed:
             if self.holds.checks.get(key) is read.tracked[key]:
-                self.check_waits.traces.pop(key, None)
+                self.check_waits.forget(key)
                 self.holds.checks.pop(key)
                 self._clear_check_wake(key)
         since, held = read.leased, read.held
@@ -3854,6 +3875,9 @@ class Coordinator:
             if (check := self.holds.checks.get(wake.check.key)) is not None:
                 self._wake_check(check)
             return
+        trace = None
+        if wake.batch_id is not None and wake.theory is not None:
+            trace = self.check_waits.holder((wake.batch_id, wake.tier), wake.theory)
         taken = self._build_leases(wake.tier) - wake.leases_at_dispatch
         self._wake_claim(
             wake.tier,
@@ -3861,6 +3885,7 @@ class Coordinator:
             batch_id=wake.batch_id,
             theory=wake.theory,
             ready=max(1, wake.ready - taken),
+            trace=trace,
             new_ready=False,
         )
 
@@ -3983,7 +4008,7 @@ class Coordinator:
             if (missing := self.missing_inputs.get(batch_id)) is not None:
                 missing.pop(input_key, None)
         for key in retired:
-            self.check_waits.traces.pop(key, None)
+            self.check_waits.forget(key)
             self.holds.checks.pop(key, None)
             self._clear_check_wake(key)
             self._forget_ranked_check(key)
