@@ -52,7 +52,7 @@ from .call_protocol import (
 )
 from .call_receipt import read_call_receipt
 from .calls import CallCoordinator, CallMetrics, EditBuildRelease
-from .check_wait import CheckWaitLog
+from .check_wait import CheckWaitLog, WaitTrace
 from .database import BatchTurns, DatabaseAuth, create_database_engine, is_auth_failure
 from .holds import LOCALITY_HOLD_SECONDS, CheckRouting, Holds, publication_cap
 from .hosts import (
@@ -1803,8 +1803,8 @@ class Coordinator:
         observation: ClaimObservation | None,
     ) -> datetime:
         leased_at = await records.record_grant(conn, grant, self.settings.lease_seconds)
-        if observation is not None and grant.saver is not None:
-            observation.check_grant = grant, leased_at
+        if observation is not None:
+            observation.check_grant = grant, leased_at, self.check_waits.traces.get((grant.batch, grant.key))
         return leased_at
 
     def _note_grant(
@@ -3572,7 +3572,14 @@ class Coordinator:
                 new_ready=True,
             )
         else:
-            self._wake_claim(row.tier, batch_id=batch_id, theory=theory, ready=ready)
+            trace = None
+            if row.check_mark is not None:
+                check = ReadyCheck(batch_id, row.tier, row.input_key, theory, row.claimable_at, row.last_claimed_at)
+                saver = self.locality_index.last_host.get(theory)
+                trace = self.check_waits.observe(
+                    check, CheckRouting(saver, None, released="no_check_worker"), self.clock(), self.hosts
+                )
+            self._wake_claim(row.tier, batch_id=batch_id, theory=theory, ready=ready, trace=trace)
 
     def _wake_freed_room(self, host: str | None) -> None:
         if host is None or host not in self.waiting_for_room:
@@ -3617,6 +3624,7 @@ class Coordinator:
         theory: str | None = None,
         ready: int = 1,
         new_ready: bool = True,
+        trace: WaitTrace | None = None,
     ) -> bool:
         """Wake the best compatible waiter, using locality only inside the scale-in line."""
         if new_ready and not ahead:
@@ -3646,9 +3654,14 @@ class Coordinator:
         if waiter is None:
             return False
         leased = self._build_leases(tier) if ready > 1 else 0
-        waiter[2].set_result(Wake(tier, ahead, batch_id, theory, ready, leased))
-        self.claim_waiters.remove(waiter)
+        self._signal_claim(waiter, Wake(tier, ahead, batch_id, theory, ready, leased), trace)
         return True
+
+    def _signal_claim(self, waiter: ClaimWaiter, wake: Wake, trace: WaitTrace | None) -> None:
+        if trace is not None:
+            trace.wake(self.clock(), waiter.rank.host_id, waiter.worker, waiter.kind)
+        waiter.wake.set_result(wake)
+        self.claim_waiters.remove(waiter)
 
     def _preferred_waiter(
         self,
@@ -3958,6 +3971,7 @@ class Coordinator:
         for batch_id in effects.closed:
             self.missing_inputs.pop(batch_id, None)
         if effects.closed:
+            self.check_waits.close_batches(effects.closed)
             effects.terminal.update(key for key in self.holds.check_keys() if key[0] in effects.closed)
         retired = effects.unready | effects.terminal
         for read in self.check_wake_reads:

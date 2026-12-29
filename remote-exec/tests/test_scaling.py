@@ -3995,3 +3995,16 @@ async def test_repeat_wait_log_only_after_the_saver_deadline(
         assert "wake:'away':'away':ordinary" in line and "worker='away' kind=ordinary" in line
     else:
         assert not lines
+
+
+async def test_slow_repeat_records_ordinary_offer_without_check_workers(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, caplog: pytest.LogCaptureFixture,
+) -> None:
+    await save_repeat(http, cache)
+    caplog.set_level("INFO", logger="uvicorn.claims")
+    batch = await submit_as(http, "edit", "repeat")
+    await asyncio.sleep(0.55)
+    picked = await claim(http, worker="home-ordinary", host=asdict(make_host_report("home")))
+    assert picked["batch_id"] == str(batch)
+    line, = [line for line in caplog.messages if line.startswith("repeat wait ")]
+    assert "no_check_worker:open" in line and "worker='home-ordinary'" in line

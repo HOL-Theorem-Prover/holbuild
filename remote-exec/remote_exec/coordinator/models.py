@@ -5,11 +5,14 @@ import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Annotated, Literal, NamedTuple
+from typing import TYPE_CHECKING, Annotated, Literal, NamedTuple
 from uuid import UUID
 
 from pydantic import Field, Json, SecretStr, TypeAdapter, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+if TYPE_CHECKING:
+    from .check_wait import WaitTrace
 
 from .records import ClaimReading, Grant, MemoryRetry
 
@@ -609,7 +612,7 @@ class ClaimObservation:
     reading: ClaimReading
     token: UUID | None = None
     held_check: bool = False
-    check_grant: tuple[Grant, datetime] | None = None
+    check_grant: tuple[Grant, datetime, "WaitTrace | None"] | None = None
     last_claimed_at: datetime | None = None
 
 

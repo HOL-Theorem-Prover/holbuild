@@ -549,7 +549,7 @@ class HostTracker:
         }
 
     def check_capacity(self, host: str, tier: str, now: datetime) -> CheckCapacity:
-        active = Counter(child.worker for child in self._active_children(now, host=host))
+        active = Counter(child.worker for child in self._active_children(now, host=host, include_pending=True))
         free = self._live_checks(host, tier, now, active).difference(active)
         claiming = sum(self.activity[host, worker].claims > 0 for worker in free)
         finishing = [

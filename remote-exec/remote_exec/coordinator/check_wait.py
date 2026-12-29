@@ -18,6 +18,8 @@ class WaitTrace:
     saver: str
     capacity: CheckCapacity
     events: list[str] = field(default_factory=list)
+    last_route: str = ""
+    hold_end: str = "none"
     empty: int = 0
     omitted: int = 0
     deadline: datetime | None = None
@@ -28,15 +30,16 @@ class WaitTrace:
         return self.check.at == check.at and self.check.last_claimed_at == check.last_claimed_at
 
     def event(self, now: datetime, detail: str) -> None:
-        if len(self.events) < 32:
-            self.events.append(f"{round((now - self.start).total_seconds() * 1000)}:{detail}")
-        else:
+        if len(self.events) == 32:
+            del self.events[1]
             self.omitted += 1
+        self.events.append(f"{round((now - self.start).total_seconds() * 1000)}:{detail}")
 
     def wake(self, now: datetime, host: str, worker: str, kind: str) -> None:
         self.event(now, f"wake:{host!r}:{worker!r}:{kind}")
 
-    def route(self, now: datetime, route: CheckRouting) -> None:
+    @staticmethod
+    def _reason(route: CheckRouting) -> str:
         if route.publication:
             reason = "publication"
         elif route.saver is None:
@@ -49,52 +52,69 @@ class WaitTrace:
             reason = "saver"
         else:
             reason = "expired"
+        return reason
+
+    def route(self, now: datetime, route: CheckRouting) -> None:
+        reason = self._reason(route)
         hold = "preferred" if route.ordinary_hold and not route.publication else reason
         if route.until is None:
             hold = "open"
         if self.deadline is not None and (self.deadline != route.until or self.hold != hold):
             end = "expired" if now >= self.deadline else "released"
+            self.hold_end = f"{round((now - self.start).total_seconds() * 1000)}:{self.hold}_{end}:{reason}"
             self.event(now, f"{self.hold}_{end}")
         self.deadline = route.until
         self.hold = hold
         until = round((route.until - self.start).total_seconds() * 1000) if route.until else "-"
-        self.event(now, f"{route.saver!r}:{reason}:{hold}:{until}")
+        detail = f"{route.saver!r}:{reason}:{hold}:{until}"
+        if detail != self.last_route:
+            self.event(now, detail)
+            self.last_route = detail
 
 
 class CheckWaitLog:
     def __init__(self) -> None:
         self.traces: dict[tuple[UUID, str], WaitTrace] = {}
 
-    def observe(self, check: ReadyCheck, route: CheckRouting, now: datetime, hosts: HostTracker) -> None:
+    def close_batches(self, closed: set[UUID]) -> None:
+        for key in list(self.traces):
+            if key[0] in closed:
+                del self.traces[key]
+
+    def observe(self, check: ReadyCheck, route: CheckRouting, now: datetime, hosts: HostTracker) -> WaitTrace | None:
         trace = self.traces.get(check.key)
         if trace is None or not trace.matches(check):
             self.traces.pop(check.key, None)
             if route.saver is None or check.at is None:
-                return
+                return None
             capacity = hosts.check_capacity(route.saver, check.tier, now)
             trace = WaitTrace(check, check.at, route.saver, capacity)
             remember_recent(self.traces, check.key, trace, limit=8192)
         trace.route(now, route)
+        return trace
 
     def settle(self, check: ReadyCheck, observation: ClaimObservation | None, logger: Logger) -> None:
         trace = self.traces.pop(check.key, None)
         if observation is None or observation.check_grant is None:
             return
-        grant, leased = observation.check_grant
-        if grant.saver is None or grant.ready is None:
+        grant, leased, captured = observation.check_grant
+        trace = captured or trace
+        if trace is not None and not trace.matches(check):
+            trace = None
+        if grant.ready is None or (grant.saver is None and trace is None):
             return
         wait = leased - grant.ready
         if wait <= timedelta(seconds=LOCALITY_HOLD_SECONDS):
             return
         history = "history=unknown"
-        if trace is not None and trace.matches(check) and trace.start == grant.ready:
+        if trace is not None and trace.start == grant.ready:
             if trace.deadline is not None and leased >= trace.deadline:
                 trace.event(trace.deadline, f"{trace.hold}_expired_before_refresh")
             c = trace.capacity
             history = (
                 f"initial={trace.saver!r} claiming={c.claiming} idle={c.idle} revoked={c.revoked} "
                 f"cleanup={c.cleanup} room={c.room} empty={trace.empty} tail={trace.tail} omitted={trace.omitted} "
-                f"events={','.join(trace.events)}"
+                f"hold_end={trace.hold_end} events={','.join(trace.events)}"
             )
         logger.info(
             "repeat wait batch=%s leased=%s saver=%r %s host=%r worker=%r kind=%s dispatch=%s wait_ms=%.3f",
