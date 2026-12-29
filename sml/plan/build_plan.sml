@@ -1283,7 +1283,7 @@ fun input_hash (plan as {input_hashes, ...} : t) path =
 fun base_loaded ({base_loaded, ...} : t) name = Binaryset.member (!base_loaded, name)
 
 fun remember_base_loaded ({base_loaded, ...} : t) names =
-  base_loaded := Binaryset.addList (!base_loaded, names)
+  base_loaded := Binaryset.addList (Binaryset.empty String.compare, names)
 
 fun remember_input_hash ({input_hashes, ...} : t) path hash =
   input_hashes := Binarymap.insert(!input_hashes, path, hash)

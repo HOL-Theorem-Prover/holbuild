@@ -1,8 +1,10 @@
+import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
-from machine_plan import load_plan, run_cli
+from machine_plan import load_plan, run_cli, slice_for
 from theory_session import Project, Session
 
 work = Path(sys.argv[2])
@@ -37,22 +39,45 @@ for proof in (PRINTS, FAILS):
     assert verdict["resume_kind"] == "failed_prefix", (proof, verdict)
 
 
-# Without the list of those modules a plan leaves nothing out, and doesn't start HOL to find them.
+def holbuild(cache, *args, **options):
+    return run_cli([project.binary, "--cache-dir", str(work / cache), *args], ".", **options)
+
+
 def plan(cache):
-    planned = load_plan(run_cli([project.binary, "--cache-dir", str(work / cache), "plan", "--json", "TargetTheory"], "."))
+    return load_plan(holbuild(cache, "plan", "--json", "TargetTheory"))
+
+
+def target(planned):
     node, = (node for node in planned["nodes"] if node["target"])
     loads, = (row.split("\x01")[1:] for row in node["descriptor"].splitlines() if row.startswith("L\x01"))
     return node, dict(zip(("preload", "action", "script"), (field.split("\x02") for field in loads)))
 
 
-def lists():
-    return list((work / "bare").glob("hol-toolchains/*/analysers/.base-loaded/*"))
+def replan(cache, base):
+    """The plan of an edit against BASE."""
+    file = work / "slice.json"
+    file.write_text(json.dumps(slice_for(base, [{"path": str(project.script), "kind": "modified"}])))
+    return json.loads(holbuild(cache, "plan", "--json", "--base-slice", str(file), "TargetTheory"))
 
 
-project.script.write_text(script(PRINTS, "Libs wordsLib\n"))
-known, known_loads = plan("cache")
-unknown, unknown_loads = plan("bare")
-assert not lists()
+def run(cache, node):
+    """A run that plans in full and takes NODE's descriptor."""
+    file = work / "descriptor"
+    file.write_text(node["descriptor"])
+    holdir = work / cache / Path(project.holdir).relative_to(work / "cache")
+    holbuild(cache, "run-theory", "--event-fd", "1", "--holdir", str(holdir), "--target", "TargetTheory",
+             "--input-key", node["input_key"], "--descriptor", str(file))
+
+
+def lists(cache):
+    return list((work / cache).glob("hol-toolchains/*/analysers/.base-loaded/*"))
+
+
+# Without the list of those modules a plan leaves nothing out, and doesn't start HOL to find them.
+PRINTS_PASS = 'goalStack.print_tac "here" >> ACCEPT_TAC TRUTH'
+project.script.write_text(script(PRINTS_PASS, "Libs wordsLib\n"))
+(known, known_loads), (unknown, unknown_loads) = target(plan("cache")), target(plan("bare"))
+assert not lists("bare")
 assert (known["input_key"], known["self_key"]) == (unknown["input_key"], unknown["self_key"])
 assert known_loads["script"] == unknown_loads["script"] and "library goalStack" in known_loads["script"], known_loads
 assert known["deps_key"] != unknown["deps_key"]
@@ -61,6 +86,25 @@ for field, lib in ("preload", "external_lib"), ("action", "library"):
     assert f"{lib} goalStack" in left_out, (known_loads, unknown_loads)
     assert any("wordsLib" in load for load in known_loads[field]), known_loads
 
-run_cli([project.binary, "--cache-dir", str(work / "bare"), "buildhol"], ".")
-assert lists(), "buildhol didn't write the list"
-assert plan("bare")[0]["deps_key"] == known["deps_key"]
+record = work / "record.json"
+subprocess.run(["sh", "-c", 'export HOLBUILD_COMMAND_RECORD_PID=$$; exec "$@"', "sh",
+                project.binary, "--cache-dir", str(work / "bare"), "buildhol"],
+               check=True, env=dict(os.environ, HOLBUILD_COMMAND_RECORD=str(record)))
+assert lists("bare"), "buildhol didn't write the list"
+assert json.loads(record.read_text())["local_hol_starts"] == 1, record.read_text()
+assert target(plan("bare"))[0]["deps_key"] == known["deps_key"]
+
+# A run takes a descriptor from a plan made without the list, or with one that its cache lacks.
+project.script.write_text(script(PRINTS_PASS))
+known, unknown = plan("bare"), plan("moved")
+assert target(known)[0]["deps_key"] != target(unknown)[0]["deps_key"]
+run("bare", target(unknown)[0])
+assert not lists("moved")
+run("moved", target(known)[0])
+
+# An edit is planned in full when the plan it starts from was made without the list.
+project.script.write_text(script("goalStack.print_tac \"there\" >> ACCEPT_TAC TRUTH"))
+stale, edited = replan("bare", unknown), replan("bare", known)
+assert (stale["type"], stale.get("reason")) == ("fallback", "toolchain_changed"), stale
+assert edited["type"] == "delta", edited
+assert [node["deps_key"] for node in edited["nodes"]] == [target(known)[0]["deps_key"]], edited

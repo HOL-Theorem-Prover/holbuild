@@ -616,7 +616,9 @@ the start: HOL's loader skips them, and naming one in a proof
 (`goalStack.print_tac`) would otherwise change the preload, and with it the key
 of every saved state. `buildhol` finds them by starting the HOL it built or
 restored once, and keeps the list in the cache under the toolchain's exact key.
-Without that list a plan names them all. Input keys and `.uo` manifests always do.
+Without that list a plan names them all, and an edit planned against it once the
+list exists falls back to a full plan. Input keys and `.uo` manifests always name
+them.
 
 ## Invalidation and action keys
 

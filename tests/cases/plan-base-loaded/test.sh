@@ -17,10 +17,12 @@ holdir=$("$HOLBUILD_BIN" --cache-dir "$tmp/cache" buildhol)
 
 # The same HOL without what holbuild wrote beside it later.
 entry=$(dirname "$holdir")
-bare=$tmp/bare/hol-toolchains/$(basename "$entry")
-mkdir -p "$bare/analysers"
-ln -s "$entry"/* "$bare" 2> /dev/null || true
-ln -s "$entry"/analysers/* "$bare/analysers"
-ln -s "$tmp/cache/toolchain-trust" "$tmp/bare/toolchain-trust"
+for cache in bare moved; do
+  bare=$tmp/$cache/hol-toolchains/$(basename "$entry")
+  mkdir -p "$bare/analysers"
+  ln -s "$entry"/* "$bare" 2> /dev/null || true
+  ln -s "$entry"/analysers/* "$bare/analysers"
+  ln -s "$tmp/cache/toolchain-trust" "$tmp/$cache/toolchain-trust"
+done
 
 python3 "$SCRIPT_DIR/check.py" "$HOLBUILD_BIN" "$tmp" "$holdir"

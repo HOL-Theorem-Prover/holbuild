@@ -85,7 +85,7 @@ fun base_loaded_modules_reserved reserve {check_cancelled, record_phase} (tc : H
       let
         val dir = HolbuildTempPath.temporary "base-loaded"
         fun remove () = HolbuildRemoveTree.remove_untrusted dir handle _ => ()
-        val run = HolbuildProcessGroup.run_shell_inheriting lease
+        val run = HolbuildProcessGroup.run_shell_inheriting_checked NONE lease HolbuildHolSharedCache.note_hol_start
       in
         (FS.mkDir dir;
          result (dir, run (HolbuildActionSandbox.child_shell (script dir))) before remove ())

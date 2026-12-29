@@ -126,7 +126,7 @@ requests_before=$(wc -l < "$request_log")
 expect_remote_only ready 0 --remote-cache "$remote_url" buildhol --remote-only
 [[ $(< "$tmpdir/ready.out") == "$published_holdir" ]]
 : > "$tmpdir/restore-ready.git"
-GIT_TRACE="$tmpdir/restore-ready.git" expect_toolchain_command restore-ready 0 0 \
+GIT_TRACE="$tmpdir/restore-ready.git" expect_toolchain_command restore-ready 0 1 \
   --remote-cache "$remote_url" buildhol --restore-only
 [[ $(< "$tmpdir/restore-ready.out") == "$published_holdir" ]]
 require_no_grep 'git status' "$tmpdir/restore-ready.git"
@@ -187,7 +187,7 @@ PY
   expect_toolchain_command restore-rejected 75 0 --remote-cache "$remote_url" buildhol --restore-only
   require_no_file "$entry"
   mv "$tmpdir/hidden-action" "${action_files[0]}"
-  expect_toolchain_command restore-present 0 1 --remote-cache "$remote_url" buildhol --restore-only
+  expect_toolchain_command restore-present 0 2 --remote-cache "$remote_url" buildhol --restore-only
   [[ $(< "$tmpdir/restore-present.out") == "$published_holdir" ]]
   mv "$entry/theory-toolchain" "$tmpdir/hidden-theory-toolchain"
   mv "${action_files[0]}" "$tmpdir/hidden-action"
@@ -198,7 +198,7 @@ PY
   mv "$tmpdir/hidden-theory-toolchain" "$entry/theory-toolchain"
 
   rm "$entry/hol-source.manifest.toml"
-  expect_toolchain_command restore-missing-manifest 0 1 --remote-cache "$remote_url" buildhol --restore-only
+  expect_toolchain_command restore-missing-manifest 0 2 --remote-cache "$remote_url" buildhol --restore-only
   expect_remote_only restore-now-ready 0 --remote-cache "$remote_url" buildhol --remote-only
   # A restore for a remote-only client starts no HOL, and then no HOL starts
   # here until a command that prepares it to run here has loaded the heap.
@@ -228,11 +228,11 @@ PY
   done
   expect_toolchain_command unchecked-archive 0 0 buildhol --remote-only --archive-out "$tmpdir/unchecked.tar"
   [[ $(wc -l < "$request_log") == "$requests" ]]
-  expect_toolchain_command unchecked-first-use 0 1 --offline buildhol
+  expect_toolchain_command unchecked-first-use 0 2 --offline buildhol
   require_no_file "$unchecked"
-  expect_toolchain_command unchecked-second-use 0 0 --offline buildhol
+  expect_toolchain_command unchecked-second-use 0 1 --offline buildhol
   mv "$entry" "$tmpdir/before-unchecked-archive"
-  expect_toolchain_command unchecked-archive-restore 0 1 --offline \
+  expect_toolchain_command unchecked-archive-restore 0 2 --offline \
     buildhol --restore-only --archive "$tmpdir/unchecked.tar"
   require_no_file "$unchecked"
 
@@ -263,7 +263,7 @@ PY
   require_file "$unchecked"
   touch "$tmpdir/unstartable-release"
   wait $!
-  expect_toolchain_command unstartable-replaced 0 3 "${remote_cache[@]}" buildhol --restore-only
+  expect_toolchain_command unstartable-replaced 0 4 "${remote_cache[@]}" buildhol --restore-only
   require_no_file "$unchecked"
   [[ $(wc -l < "$build_count") -eq 1 ]]
   [[ $(grep -c '^PUT ' "$request_log") -eq "$published_put_count" ]]
@@ -328,7 +328,7 @@ PY
   PATH=$tmpdir/failing-git:$PATH expect_refused archive-unchecked 1 1 "$archive"
   require_grep 'git is broken' "$tmpdir/archive-unchecked.err"
 
-  expect_toolchain_command archive-restore 0 1 --offline buildhol --restore-only --archive hol:v1.tar
+  expect_toolchain_command archive-restore 0 2 --offline buildhol --restore-only --archive hol:v1.tar
   [[ $(< "$tmpdir/archive-restore.out") == "$published_holdir" ]]
   rm "$project/hol:v1.tar"
   require_no_file "$entry/archive-blob"

@@ -18,6 +18,7 @@ local
   structure LocalBuild = HolbuildBuildExecLocalBuild
   structure Schedule = HolbuildBuildExecScheduling
   structure Modules = HolbuildBuildExecWorkerModules
+  structure WorkerRun = HolbuildBuildExecWorkerRun
   structure RuntimeModule = HolbuildProofRuntimeModule
   structure Failure = HolbuildBuildExecWorkerInputs
   structure Diagnostics = HolbuildBuildExecWorkerDiagnostics
@@ -1121,6 +1122,19 @@ local
     {run : Planned.planned_run, dependencies : Planned.t, checkpoint_cache : string,
      session_modules : string option, forced : bool}
 
+  (* The descriptor may come from a plan that knew more or less of what HOL starts with. *)
+  fun follow_preloads control tc plan node descriptor =
+    let
+      val {preloads, ...} = Descriptor.dependency_context descriptor
+      val named = Proof.preloads_module preloads
+      val planned = Proof.preload_order_lines plan node
+      val loaded =
+        if List.all (fn line => List.exists (fn preload => preload = line) preloads) planned
+        then WorkerRun.known_base_loaded_modules tc
+        else WorkerRun.base_loaded_modules
+               {check_cancelled = fn () => Control.check control, record_phase = ignore} tc
+    in Plan.remember_base_loaded plan (List.filter (not o named) loaded) end
+
   fun resolve_planned (request : request)
       ({key, write_cone, descriptor, discovery_holdir, tc, start, context, options, project, plan,
         toolchain_key, keys, control} : planned_input) : planned_setup =
@@ -1149,6 +1163,7 @@ local
         if isSome descriptor orelse isSome write_cone
         then SOME (Descriptor.plan_load_index 1 {root = root, holdir = discovery_holdir} plan)
         else NONE
+      val _ = Option.app (follow_preloads control tc plan node) descriptor
       val _ = Option.app (fn expected =>
         if Descriptor.run_contract (descriptor_policy request expected) = Descriptor.run_contract policy andalso
            #deps_key (Descriptor.action expected) = Proof.dependency_input_context_key toolchain_key plan keys node andalso

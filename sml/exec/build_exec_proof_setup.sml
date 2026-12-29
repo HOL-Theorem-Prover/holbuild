@@ -277,6 +277,14 @@ fun preload_order_lines plan node =
         | Base.LoadObject name => "project_load " ^ name)
       (Base.preloads plan node (fn dep => Base.package dep ^ ":" ^ HolbuildBuildPlan.relative_path dep))
 
+(* Whether preload_order_lines names a HOL module. *)
+fun preloads_module lines =
+  let val lines = Binaryset.addList (Binaryset.empty String.compare, lines)
+  in
+    fn name => Binaryset.member (lines, "external_theory " ^ name) orelse
+               Binaryset.member (lines, "external_lib " ^ name)
+  end
+
 fun project_input_line key input_key = "project " ^ key ^ " " ^ input_key
 
 fun dependency_input_line keys dep =
