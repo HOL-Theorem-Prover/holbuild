@@ -8,7 +8,8 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../lib.sh"
 
 # Steps naming metis, BV_DECIDE_TAC or a search tactic get twice the tactic
-# timeout, or --heavy-tactic-timeout, which reaches a remote worker through one spec line.
+# timeout, or --heavy-tactic-timeout, which reaches a remote worker through one
+# spec line.
 
 tmpdir=$(make_temp_dir)
 server_pid=""
