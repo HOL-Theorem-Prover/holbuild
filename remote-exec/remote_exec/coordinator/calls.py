@@ -43,7 +43,7 @@ from .call_protocol import (
     TheoryReady,
 )
 from .call_state import CallAnchor, CallControl, CallStatus, EditScan, StoredEditReceipt
-from .call_timing import ClaimAdmissionTimer, PendingClaimTimings
+from .call_timing import ClaimAdmissionTimer, EditSubmitTimer, PendingClaimTimings
 from .database import BatchTurns
 from .holds import Holds
 from .hosts import HostLease, HostTracker
@@ -358,33 +358,59 @@ class CallCoordinator:
                     raise CallError("invocation_conflict", 409)
                 return existing.join(digest)
             await conn.execute(q.PUT_REQUEST, vars(_RequestWrite(call_id, digest, body)))
-            # A waiting carrier supplies the lease foreign key. It has no release edge or ordinary claim.
-            edit = isinstance(request, EditRequest)
-            control = CallControl(
-                target=anchor.host,
-                producer_wait=producer_wait,
-                edit=edit,
-                goal_differences=edit and request.goal_differences == "true",
-                edit_seed=anchor if edit else None,
-                probe_source=anchor.probe_source,
-                point_ready=anchor.point_ready,
+            submit_timer = await self._create_carrier(
+                conn, call_id, request, digest, anchor, producer_wait=producer_wait
             )
-            carrier = r.EDIT_CALL_ACTION if edit else r.CALL_ACTION
-            theory = request.theory if edit else "call"
-            ready_at = _time.validate_python(
-                await conn.scalar(
-                    q.CREATE_CARRIER, vars(_CarrierWrite(call_id, digest, control.model_dump_json(), carrier, theory))
-                )
-            )
-            refusal = await self._edit_refusal(conn, control) if edit else None
-            if refusal is not None:
-                call = await self._locked(conn, call_id)
-                await self._refuse_edit(conn, call, refusal)
-            elif not producer_wait:
-                await self._notify_ready(conn, call_id, control, ready_at=ready_at)
+        if submit_timer is not None:
+            submit_timer.submitted(call_id)
         if producer_wait:
             await self.release_producers(call_id)
         return CallId(call_id=call_id)
+
+    async def _create_carrier(
+        self,
+        conn: AsyncConnection,
+        call_id: UUID,
+        request: CallRequest | EditRequest,
+        digest: str,
+        anchor: CallAnchor,
+        *,
+        producer_wait: bool,
+    ) -> EditSubmitTimer | None:
+        # A waiting carrier supplies the lease foreign key. It has no release edge or ordinary claim.
+        edit = isinstance(request, EditRequest)
+        control = CallControl(
+            target=anchor.host,
+            producer_wait=producer_wait,
+            edit=edit,
+            goal_differences=edit and request.goal_differences == "true",
+            edit_seed=anchor if edit else None,
+            probe_source=anchor.probe_source,
+            point_ready=anchor.point_ready,
+        )
+        carrier = r.EDIT_CALL_ACTION if edit else r.CALL_ACTION
+        theory = request.theory if edit else "call"
+        # ready_at is PostgreSQL's statement timestamp inside CREATE_CARRIER.
+        # The full insert timer also includes the time before PostgreSQL receives it.
+        submit_timer = EditSubmitTimer() if edit else None
+        ready_at = _time.validate_python(
+            await conn.scalar(
+                q.CREATE_CARRIER, vars(_CarrierWrite(call_id, digest, control.model_dump_json(), carrier, theory))
+            )
+        )
+        if submit_timer is not None:
+            submit_timer.carrier_inserted(ready_at)
+        refusal = await self._edit_refusal(conn, control) if edit else None
+        if submit_timer is not None:
+            submit_timer.refusal_checked()
+        if refusal is not None:
+            call = await self._locked(conn, call_id)
+            await self._refuse_edit(conn, call, refusal)
+        elif not producer_wait:
+            await self._notify_ready(conn, call_id, control, ready_at=ready_at)
+        if submit_timer is not None:
+            submit_timer.branch_finished(refused=refusal is not None)
+        return submit_timer
 
     async def release_producers(self, call_id: UUID | None = None) -> None:
         query = q.PRODUCER_WAITERS if call_id is None else q.PRODUCER_WAITERS.where(r.batch_id == call_id)
