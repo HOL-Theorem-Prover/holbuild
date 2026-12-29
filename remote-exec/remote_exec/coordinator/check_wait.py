@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from logging import Logger
 from typing import TYPE_CHECKING
@@ -14,7 +15,7 @@ from .locality import remember_recent
 from .records import Grant
 
 if TYPE_CHECKING:
-    from .models import ClaimObservation, ReadyCheck
+    from .models import ClaimObservation, PublicationEnd, ReadyCheck
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +39,21 @@ class WaitTrace:
     deadline: datetime | None = None
     hold: str = "open"
     tail: int = 0
+    versions: deque[tuple[datetime, WaitTrace]] | None = None
+
+    def snapshot(self) -> WaitTrace:
+        return replace(self, events=self.events.copy(), versions=None)
+
+    def checkpoint(self, now: datetime) -> None:
+        if self.versions is not None:
+            self.versions.append((now, self.snapshot()))
+
+    def at_lease(self, leased: datetime) -> WaitTrace:
+        if self.versions:
+            for at, version in self.versions:
+                if at > leased:
+                    return version
+        return self.snapshot()
 
     def matches(self, check: ReadyCheck) -> bool:
         return self.check.at == check.at and self.check.last_claimed_at == check.last_claimed_at
@@ -49,6 +65,7 @@ class WaitTrace:
         self.events.append(f"{round((now - self.start).total_seconds() * 1000)}:{detail}")
 
     def wake(self, now: datetime, host: str, worker: str, kind: str) -> None:
+        self.checkpoint(now)
         self.event(now, f"wake:{host!r}:{worker!r}:{kind}")
 
     @staticmethod
@@ -78,7 +95,8 @@ class WaitTrace:
             at, cause = leased, "taken"
         return f"{round((at - self.start).total_seconds() * 1000)}:{self.hold}_{cause}"
 
-    def route(self, now: datetime, route: CheckRouting) -> None:
+    def route(self, now: datetime, route: CheckRouting, outcome: PublicationEnd | None = None) -> None:
+        self.checkpoint(now)
         reason = self._reason(route)
         hold = "preferred" if route.ordinary_hold and not route.publication else reason
         if route.until is None:
@@ -88,7 +106,8 @@ class WaitTrace:
             self.hold = hold
             self.release = None
         elif self.deadline is not None and now < self.deadline and self.release is None:
-            self.release = now, f"released:{reason}"
+            cause = outcome if self.hold == "publication" and outcome else reason
+            self.release = now, f"released:{cause}"
         until = round((route.until - self.start).total_seconds() * 1000) if route.until else "-"
         detail = f"{route.saver!r}:{reason}:{hold}:{until}:{route.unavailable or 'available'}"
         if detail != self.last_route:
@@ -100,14 +119,18 @@ class CheckWaitLog:
     def __init__(self) -> None:
         self.traces: dict[tuple[UUID, str], WaitTrace] = {}
 
-    def capture(self, check: ReadyCheck | None, *, tracked: bool = True) -> WaitTrace | None:
+    def capture(
+        self, check: ReadyCheck | None, route: CheckRouting | None, now: datetime, hosts: HostTracker
+    ) -> WaitTrace | None:
         if check is None:
             return None
-        if not tracked:
+        if not hosts.host_bases:
             self.forget(check.key)
             return None
         trace = self.traces.get(check.key)
-        return trace if trace is not None and trace.matches(check) else None
+        if trace is not None and trace.matches(check):
+            return trace
+        return self.observe(check, route, now, hosts) if route is not None else None
 
     def forget(self, key: tuple[UUID, str]) -> WaitTrace | None:
         return self.traces.pop(key, None)
@@ -117,7 +140,14 @@ class CheckWaitLog:
             if key[0] in closed:
                 self.forget(key)
 
-    def observe(self, check: ReadyCheck, route: CheckRouting, now: datetime, hosts: HostTracker) -> WaitTrace | None:
+    def observe(
+        self,
+        check: ReadyCheck,
+        route: CheckRouting,
+        now: datetime,
+        hosts: HostTracker,
+        outcome: PublicationEnd | None = None,
+    ) -> WaitTrace | None:
         if not hosts.host_bases:
             self.forget(check.key)
             return None
@@ -129,7 +159,7 @@ class CheckWaitLog:
             capacity = hosts.check_capacity(route.saver, check.tier, now)
             trace = WaitTrace(check, check.at, route.saver, capacity)
             remember_recent(self.traces, check.key, trace, limit=8192)
-        trace.route(now, route)
+        trace.route(now, route, outcome)
         return trace
 
     def settle(self, check: ReadyCheck, observation: ClaimObservation | None, logger: Logger) -> None:
@@ -138,7 +168,7 @@ class CheckWaitLog:
             return
         sample = observation.check_grant
         grant, leased, captured = sample.grant, sample.leased, sample.captured
-        trace = captured if grant.saver is None else captured or trace
+        trace = captured
         if trace is not None and not trace.matches(check):
             trace = None
         if grant.ready is None or (grant.saver is None and trace is None):

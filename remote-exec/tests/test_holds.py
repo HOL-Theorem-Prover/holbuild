@@ -1,3 +1,4 @@
+from collections import deque
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 from uuid import UUID
@@ -128,9 +129,8 @@ def test_lease_capture_skips_the_wait_before_a_peer_lease_expired() -> None:
     hosts = HostTracker()
     hosts.host_bases["a"] = 1
     assert waits.observe(first, route, START, hosts) is not None
-    assert waits.capture(ready) is None
-    refreshed = waits.observe(ready, route, expiry, hosts)
-    assert refreshed is not None and waits.capture(ready) is refreshed
+    refreshed = waits.capture(ready, route, expiry, hosts)
+    assert refreshed is not None and refreshed.start == expiry
 
 
 def test_check_hold_end_uses_the_deadline_even_before_the_timer_runs() -> None:
@@ -146,8 +146,13 @@ def test_check_hold_end_uses_the_deadline_even_before_the_timer_runs() -> None:
     upload = holds.CheckRouting("a", None, until=START + timedelta(seconds=3), publication=True)
     trace.route(START + timedelta(milliseconds=200), upload)
     assert trace.hold_end(leased) == "503:publication_taken"
-    trace.route(START + timedelta(milliseconds=700), holds.CheckRouting("a", None))
-    assert trace.hold_end(START + timedelta(seconds=4)) == "700:publication_released:expired"
+    trace.versions = deque(maxlen=32)
+    trace.route(START + timedelta(milliseconds=700), holds.CheckRouting("a", None), "finished")
+    trace.wake(START + timedelta(milliseconds=701), "a", "w", "ordinary")
+    frozen = trace.at_lease(leased)
+    assert frozen.hold_end(leased) == "503:publication_taken"
+    assert frozen.events == trace.events[:-2]
+    assert trace.hold_end(START + timedelta(seconds=4)) == "700:publication_released:finished"
     hosts.host_bases.clear()
     assert waits.observe(check, upload, leased, hosts) is None
-    assert waits.capture(check) is None
+    assert waits.capture(check, upload, leased, hosts) is None
