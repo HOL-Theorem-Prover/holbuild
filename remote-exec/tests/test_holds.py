@@ -143,3 +143,22 @@ def test_saver_refresh_does_not_end_an_ordinary_hold() -> None:
     assert trace.hold_end == "none"
     trace.end_hold(START + timedelta(milliseconds=500), "expired")
     assert trace.hold_end == "500:locality_expired"
+    upload = holds.CheckRouting("b", None, until=START + timedelta(seconds=4), publication=True)
+    trace.route(START + timedelta(seconds=1), upload)
+    trace.route(START + timedelta(seconds=3), holds.CheckRouting("b", None))
+    assert trace.hold_end == "3000:publication_released:expired"
+
+
+def test_taking_a_hold_before_the_lease_write_preserves_the_take_time() -> None:
+    waits = CheckWaitLog()
+    check = ReadyCheck(UUID(int=1), "standard", "input", "pkg:a", START)
+    trace = waits.observe(check, holds.CheckRouting("a", None), START, HostTracker())
+    assert trace is not None
+    hold = Hold(0.0, 0.5, check.theory, None)
+    waits.record_hold(check.head, hold, START, 0.0)
+    waits.record_take(check.head, hold, lambda: START + timedelta(milliseconds=490))
+    trace.record_expiry(START + timedelta(milliseconds=520))
+    assert trace.hold_end == "490:locality_taken"
+    waits.record_hold(check.head, hold, START + timedelta(milliseconds=495), 0.495)
+    trace.end_hold(START + timedelta(milliseconds=500), "expired")
+    assert trace.hold_end == "500:locality_expired"

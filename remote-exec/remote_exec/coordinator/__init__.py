@@ -2559,6 +2559,7 @@ class Coordinator:
             del self.passed_over[next(iter(self.passed_over))]
         # Take the hold before the lock can yield to another claim.
         hold = self.holds.take(key)
+        self.check_waits.record_take(key, hold, self.clock)
         try:
             # Never lock a batch after an action: batch writers take those locks in the opposite order.
             locked = await self._lock_unleased(
@@ -2938,6 +2939,8 @@ class Coordinator:
         )
         released = end_now and now < hold.until
         hold = self.holds.restore(key, hold, now, end_now=end_now)
+        if self.holds.builds.get(key) == hold:
+            self.check_waits.record_hold(key, hold, self.clock(), now)
         if now >= hold.until:
             self._wake_at_hold_end(key, hold, released=released)
 

@@ -1,5 +1,6 @@
 """Local wake history for repeat checks that outwait the locality hold."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from logging import Logger
@@ -71,6 +72,7 @@ class WaitTrace:
             self.hold_end = f"{round((now - self.start).total_seconds() * 1000)}:{self.ordinary_kind}_{cause}"
             self.event(now, f"{self.ordinary_kind}_{cause}")
             self.ordinary_deadline = None
+            self.ordinary_kind = "open"
 
     def record_expiry(self, leased: datetime) -> None:
         if self.ordinary_deadline is not None and leased >= self.ordinary_deadline:
@@ -85,7 +87,7 @@ class WaitTrace:
             hold = "open"
         if self.deadline is not None and (self.deadline != route.until or self.hold != hold):
             end = "expired" if now >= self.deadline else "released"
-            if self.ordinary_kind == "open":
+            if self.ordinary_deadline is None:
                 self.hold_end = f"{round((now - self.start).total_seconds() * 1000)}:{self.hold}_{end}:{reason}"
             self.event(now, f"{self.hold}_{end}")
         self.deadline = route.until
@@ -119,6 +121,10 @@ class CheckWaitLog:
         key = self.by_theory.get((*head, theory))
         trace = self.traces.get(key) if key is not None else None
         return trace if trace is not None and trace.check.theory == theory else None
+
+    def record_take(self, head: tuple[UUID, str], hold: Hold | None, clock: Callable[[], datetime]) -> None:
+        if hold is not None and (trace := self.holder(head, hold.theory)) is not None:
+            trace.end_hold(clock(), "taken")
 
     def record_hold(self, head: tuple[UUID, str], hold: Hold, now: datetime, tick: float) -> None:
         if (trace := self.holder(head, hold.theory)) is not None:
