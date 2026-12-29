@@ -53,9 +53,11 @@ def check_edit_timings(lines: list[str], attempt: str, *, refused: bool, retried
     timings = [EditTiming(**json.loads(line.removeprefix(EDIT_TIMING_PREFIX)))
                for line in lines if line.startswith(EDIT_TIMING_PREFIX)]
     assert all(row.attempt == attempt and row.start_us <= row.end_us for row in timings), timings
-    transport = [row for row in timings if row.event in {"exec", "pull", "put"}]
-    assert len(transport) >= 3 and transport[0].event == "exec" and transport[-1].event == "put", timings
-    assert all(row.event == "pull" for row in transport[1:-1]), timings
+    startup = ["exec", "exec_call_setup", "verified_toolchain", "configure_analyser"]
+    transport = [row for row in timings if row.event in {*startup, "pull", "put"}]
+    assert len(transport) >= len(startup) + 2 and transport[-1].event == "put", timings
+    assert [row.event for row in transport[:len(startup)]] == startup, timings
+    assert all(row.event == "pull" for row in transport[len(startup):-1]), timings
     assert all(left.end_us <= right.start_us for left, right in zip(transport, transport[1:])), timings
     if refused:
         assert timings == transport, timings
@@ -221,6 +223,9 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
         if trace_timing:
             env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(identifier)
             env["HOLBUILD_REMOTE_EDIT_EXEC_START_US"] = str(time_ns() // 1000)
+        else:
+            env.pop("HOLBUILD_REMOTE_PREPARATION_TRACE", None)
+            env.pop("HOLBUILD_REMOTE_EDIT_EXEC_START_US", None)
         argv = [BINARY, "--remote-cache", REMOTE, "exec-call", seed.spec, str(LEASE), "--cache-limit-gb", str(cache_limit_gb),
                 "--cache-min-free-gb", str(cache_min_free_gb)]
         with (work / "output").open("w+") as output, subprocess.Popen(
@@ -263,6 +268,9 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
                         output.readlines(), str(identifier), refused=refuse_build, retried=check_hydrate_retry,
                         release_verdict=result["verdict"] if check_release_order else None,
                     )
+                else:
+                    output.seek(0)
+                    assert not any(line.startswith(EDIT_TIMING_PREFIX) for line in output)
             except BaseException:
                 process.kill()
                 output.seek(0)
@@ -369,11 +377,13 @@ def replay_preparation(offer, cache, work_root=ROOT):
         (work / "spec").write_bytes((ROOT / cache / "blobs" / offer["spec"]).read_bytes())
         cooperate = work / "memory"
         cooperate.mkdir()
+        environment = dict(os.environ)
+        environment.pop("HOLBUILD_REMOTE_EDIT_EXEC_START_US", None)
         result = subprocess.run(
             [BINARY, "--remote-cache", REMOTE, "--cooperate-dir", str(cooperate),
              "--machine-max-mem", "128", "--child-charge", "64",
              "exec-call", offer["spec"], offer["attempt"], "--prepare-edit", "64"],
-            cwd=work, env={**os.environ, "HOLBUILD_CACHE": str(ROOT / cache),
+            cwd=work, env={**environment, "HOLBUILD_CACHE": str(ROOT / cache),
                            "HOLBUILD_TOOL_CACHE_DIR": "inherited-tools", "HOLBUILD_SCRATCH_INPUT": "inherited-scratch",
                            "HOLBUILD_REMOTE_PREPARATION_TRACE": "prepare",
                            "TMPDIR": str(WORKER_TMP)}, capture_output=True, text=True, timeout=30,
@@ -385,6 +395,7 @@ def replay_preparation(offer, cache, work_root=ROOT):
             }
 
         assert result.returncode == 0, diagnostics()
+        assert not any(line.startswith(EDIT_TIMING_PREFIX) for line in result.stderr.splitlines()), diagnostics()
         prefix = "holbuild-preparation-v1 "
         trace = [json.loads(line.removeprefix(prefix)) for line in result.stderr.splitlines() if line.startswith(prefix)]
         assert any(row["event"] == "reservation-grant" and row["lease"].startswith("lease-preparation")
