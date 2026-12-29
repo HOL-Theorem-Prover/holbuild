@@ -228,6 +228,9 @@ class QueueCounts:
     # internal: the ready builds a claim could take, not held back behind another batch's live lease of their key
     claimable_standard: int = 0
     claimable_high: int = 0
+    ready_calls: int = 0
+    held_checks_standard: int = 0
+    held_checks_high: int = 0
 
 
 # What a host report's counts and sizes may be: JSON's exact integers.

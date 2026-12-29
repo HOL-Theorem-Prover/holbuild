@@ -3364,12 +3364,16 @@ async def test_call_demand_starts_and_keeps_burst_capacity_without_warm_workers(
     pending = await coordinator.queue()
     assert pending.counts.ready_standard == 1 and pending.counts.claimable_standard == 0
     assert pending.desired_burst_workers == 1
+    queue = (await http.get("/v1/queue", headers=CLIENT)).json()
+    assert queue["ready_calls"] == 1
+    assert queue["held_checks_standard"] == queue["held_checks_high"] == 0
 
     granted = await call_claim(http, "burst", tier="high")
     assert granted.status_code == 200 and granted.json()["call_id"] == call_id
     running = await coordinator.queue()
     assert running.counts.ready_standard == running.counts.waiting == running.counts.running_run == 0
     assert running.counts.running_standard == running.desired_burst_workers == 1
+    assert (await http.get("/v1/queue", headers=CLIENT)).json()["ready_calls"] == 0
     await finish(http, call_id, granted.json()["attempt_token"])
     assert (await coordinator.queue()).counts.running_standard == 0
 
