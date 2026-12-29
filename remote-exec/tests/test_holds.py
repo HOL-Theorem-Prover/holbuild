@@ -5,6 +5,7 @@ from uuid import UUID
 import pytest
 
 from remote_exec.coordinator import holds
+from remote_exec.coordinator.check_wait import CheckWaitLog
 from remote_exec.coordinator.hosts import HostTracker
 from remote_exec.coordinator.models import Hold, HostReport, ReadyCheck
 from remote_exec.formats import WorkerKind
@@ -116,3 +117,29 @@ def test_repeat_uses_the_freshest_saver_memory_report(
     else:
         assert route.released == "target_short"
         assert route.offers("away", "ordinary")
+
+
+def test_lease_capture_skips_the_wait_before_a_peer_lease_expired() -> None:
+    waits = CheckWaitLog()
+    first = ReadyCheck(UUID(int=1), "standard", "input", "pkg:a", START)
+    expiry = START + timedelta(seconds=2)
+    ready = ReadyCheck(first.batch_id, first.tier, first.input_key, first.theory, expiry)
+    route = holds.CheckRouting("a", None)
+    hosts = HostTracker()
+    assert waits.observe(first, route, START, hosts) is not None
+    assert waits.capture(ready) is None
+    refreshed = waits.observe(ready, route, expiry, hosts)
+    assert refreshed is not None and waits.capture(ready) is refreshed
+
+
+def test_saver_refresh_does_not_end_an_ordinary_hold() -> None:
+    waits = CheckWaitLog()
+    check = ReadyCheck(UUID(int=1), "standard", "input", "pkg:a", START)
+    route = holds.CheckRouting("a", None, until=START + timedelta(milliseconds=250))
+    trace = waits.observe(check, route, START, HostTracker())
+    assert trace is not None
+    trace.ordinary_hold(START, Hold(0.0, 0.5, check.theory, None), 0.0)
+    trace.route(START + timedelta(milliseconds=100), holds.CheckRouting("b", None))
+    assert trace.hold_end == "none"
+    trace.end_hold(START + timedelta(milliseconds=500), "expired")
+    assert trace.hold_end == "500:locality_expired"

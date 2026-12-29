@@ -1759,7 +1759,7 @@ class Coordinator:
             return None
         key = theory_key(row.theory, row.checkout)
         saver = self.locality_index.last_host.get(key)
-        captured = self.check_waits.traces.get((row.batch_id, row.input_key))
+        captured = self.check_waits.capture(check)
         room = None
         if reading.host is not None:
             admission = self._admit_lease(

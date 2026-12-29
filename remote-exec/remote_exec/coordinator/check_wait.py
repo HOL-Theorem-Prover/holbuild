@@ -23,6 +23,8 @@ class WaitTrace:
     omitted: int = 0
     deadline: datetime | None = None
     hold: str = "open"
+    ordinary_deadline: datetime | None = None
+    ordinary_kind: str = "open"
     tail: int = 0
 
     def matches(self, check: ReadyCheck) -> bool:
@@ -54,19 +56,27 @@ class WaitTrace:
         return reason
 
     def ordinary_hold(self, now: datetime, hold: Hold, tick: float) -> None:
-        if self.hold == "upload" and hold.publication is None:
+        if self.ordinary_kind == "upload" and hold.publication is None:
             self.end_hold(now, "released")
             if hold.until <= tick:
                 return
-        self.hold = "upload" if hold.publication else "locality"
-        self.deadline = now + timedelta(seconds=hold.until - tick)
-        self.event(now, f"{self.hold}_until:{round((self.deadline - self.start).total_seconds() * 1000)}")
+        self.ordinary_kind = "upload" if hold.publication else "locality"
+        self.ordinary_deadline = now + timedelta(seconds=hold.until - tick)
+        self.event(
+            now, f"{self.ordinary_kind}_until:{round((self.ordinary_deadline - self.start).total_seconds() * 1000)}"
+        )
 
     def end_hold(self, now: datetime, cause: str) -> None:
-        if self.deadline is not None:
-            self.hold_end = f"{round((now - self.start).total_seconds() * 1000)}:{self.hold}_{cause}"
-            self.event(now, f"{self.hold}_{cause}")
-            self.deadline = None
+        if self.ordinary_deadline is not None:
+            self.hold_end = f"{round((now - self.start).total_seconds() * 1000)}:{self.ordinary_kind}_{cause}"
+            self.event(now, f"{self.ordinary_kind}_{cause}")
+            self.ordinary_deadline = None
+
+    def record_expiry(self, leased: datetime) -> None:
+        if self.ordinary_deadline is not None and leased >= self.ordinary_deadline:
+            self.end_hold(self.ordinary_deadline, "expired_before_refresh")
+        elif self.deadline is not None and leased >= self.deadline:
+            self.event(self.deadline, f"{self.hold}_expired_before_refresh")
 
     def route(self, now: datetime, route: CheckRouting) -> None:
         reason = self._reason(route)
@@ -75,7 +85,8 @@ class WaitTrace:
             hold = "open"
         if self.deadline is not None and (self.deadline != route.until or self.hold != hold):
             end = "expired" if now >= self.deadline else "released"
-            self.hold_end = f"{round((now - self.start).total_seconds() * 1000)}:{self.hold}_{end}:{reason}"
+            if self.ordinary_kind == "open":
+                self.hold_end = f"{round((now - self.start).total_seconds() * 1000)}:{self.hold}_{end}:{reason}"
             self.event(now, f"{self.hold}_{end}")
         self.deadline = route.until
         self.hold = hold
@@ -91,6 +102,12 @@ class CheckWaitLog:
         self.traces: dict[tuple[UUID, str], WaitTrace] = {}
 
         self.by_theory: dict[tuple[UUID, str, str], tuple[UUID, str]] = {}
+
+    def capture(self, check: ReadyCheck | None) -> WaitTrace | None:
+        if check is None:
+            return None
+        trace = self.traces.get(check.key)
+        return trace if trace is not None and trace.matches(check) else None
 
     def forget(self, key: tuple[UUID, str]) -> WaitTrace | None:
         trace = self.traces.pop(key, None)
@@ -142,8 +159,7 @@ class CheckWaitLog:
             return
         history = "history=unknown"
         if trace is not None and trace.start == grant.ready:
-            if trace.deadline is not None and leased >= trace.deadline:
-                trace.event(trace.deadline, f"{trace.hold}_expired_before_refresh")
+            trace.record_expiry(leased)
             c = trace.capacity
             history = (
                 f"initial={trace.saver!r} claiming={c.claiming} idle={c.idle} revoked={c.revoked} "
