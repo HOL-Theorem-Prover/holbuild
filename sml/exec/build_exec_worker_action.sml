@@ -875,9 +875,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
               then raise Edit.Decline (Edit.StaleSeed, "the seed is for a different theory")
               else ()
           in spec end)
-        val tc = verified_toolchain (fn () => toolchain (#toolchain seed)) NONE
-                   (fn () => Inputs.action_text_value seed "toolchain") "edit seed"
-        val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
+        fun time_setup event f = if trace_edit then Json.edit_check_timed event f else f ()
+        val tc = time_setup "verified_toolchain" (fn () =>
+          verified_toolchain (fn () => toolchain (#toolchain seed)) NONE
+            (fn () => Inputs.action_text_value seed "toolchain") "edit seed")
+        val _ = time_setup "configure_analyser" (fn () =>
+          HolbuildDependencies.configure_analyser_for_holdir (#holdir tc))
         val identity = {package = #package seed, relative_path = #path (#source seed)}
         val source_file = Base.in_root root (Inputs.action_source_path (#package identity) (#relative_path identity))
         fun old_text hash =
