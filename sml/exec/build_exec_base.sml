@@ -443,7 +443,8 @@ fun declaration_timings path allow_aborted parents =
     fun finished "true" = true
       | finished "false" = false
       | finished _ = raise invalid
-    fun scan previous (row :: parent :: rest) acc =
+    fun scan _ ["complete", ""] [] = SOME []
+      | scan previous (row :: parent :: rest) acc =
           (case (fields row, fields parent) of
                (["declaration", first, last, elapsed, state], "parents" :: owner :: names) =>
                  let
@@ -463,7 +464,7 @@ fun declaration_timings path allow_aborted parents =
              | _ => raise invalid)
       | scan _ _ _ = raise invalid
   in
-    if String.isSuffix "\ncomplete\n" text orelse (allow_aborted andalso String.isSuffix "\n" text) then
+    if String.isSuffix "complete\n" text orelse (allow_aborted andalso String.isSuffix "\n" text) then
       scan 0 (String.fields (fn c => c = #"\n") text) []
     else NONE
   end
