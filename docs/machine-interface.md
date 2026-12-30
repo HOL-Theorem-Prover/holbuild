@@ -276,6 +276,12 @@ Events have a `type`:
 **Wait for `outputs` before using the theory.** A passing `verdict` can still be
 followed by `failed`.
 
+A script can load a theory that the plan doesn't know, by a name it computes. If HOL
+doesn't have that theory either, a run with `--descriptor` and `--plan-deps-key` treats
+it like this. A script that fails gets its `verdict`, with no `probe_points` and no
+`proof_source`, and the run keeps none of its states. A script that passes gets no
+`verdict`: the run ends with `failed` of kind `rejected` and stores nothing.
+
 A `verdict` has:
 
 | Field | Meaning |

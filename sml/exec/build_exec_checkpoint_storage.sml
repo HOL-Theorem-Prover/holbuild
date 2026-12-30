@@ -1064,6 +1064,14 @@ fun installed_parent_matches holdir (parent, hash) =
    in hol_file_sha1 data = hash end
    handle IO.Io _ => false | OS.SysErr _ => false)
 
+(* A broken link or an unreadable entry counts as installed. *)
+fun installs_theory holdir theory =
+  let
+    fun present extension =
+      (ignore (FS.isLink (Path.concat (holdir, "sigobj/" ^ theory ^ "Theory" ^ extension))); true)
+      handle e => not (File.missing_entry e)
+  in List.exists present [".dat", ".uo"] end
+
 (* The hash literal of a generated Theory.sml: `hash =` and a quoted
    SHA-1, the only such literal in the file. *)
 fun theory_sml_hash_literal text =

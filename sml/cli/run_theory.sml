@@ -451,10 +451,13 @@ local
        loads = loads, outputs = outputs, extra_outputs = extra_outputs}
     end
 
+  (* A saved run falls back to a cold one for a parent it doesn't know. *)
   fun view_parents tc (SavedCone cone) =
-        {deps_output_key = Cone.deps_output_key cone, parents_match = Cone.parents_match tc cone}
+        {deps_output_key = Cone.deps_output_key cone, parents_match = Cone.parents_match tc cone,
+         unknown_parent = fn _ => false}
     | view_parents tc (RestoredCone {snapshot, ...}) =
-        {deps_output_key = #deps_output_key snapshot, parents_match = Cone.snapshot_parents_match tc snapshot}
+        {deps_output_key = #deps_output_key snapshot, parents_match = Cone.snapshot_parents_match tc snapshot,
+         unknown_parent = Cone.unknown_parent tc snapshot}
 
   (* An input can be replaced after its validation, while the run waits for the
      theory's lock, or be gone by the time it's staged. *)
@@ -504,7 +507,7 @@ local
       val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
       fun scan () = Base.detail_time_phase "run-theory.descriptor.analysis" (fn () =>
         HolbuildTheorySpans.scan_cached_proof_ir source_file source source_hash)
-      val {deps_output_key, parents_match} = view_parents tc view
+      val {deps_output_key, parents_match, unknown_parent} = view_parents tc view
       (* A run that waits for its plan has no key to answer under before that. *)
       val confirmed_key = ref (if isSome confirm then NONE else SOME (#input_key action))
       fun input_key () = valOf (!confirmed_key)
@@ -548,19 +551,33 @@ local
           val _ = check ()
           val _ = if warm andalso Diagnostics.log_names_missing_file (fn _ => true) log then
             raise IncrementalFallback (MissingLoad, "a load needs dependency files") else ()
-          val actual =
+          fun recorded () =
+            SOME (Checked.recorded_parents (Checked.read_evidence declaration_path) [])
+            handle Base.Error _ => NONE | IO.Io _ => NONE | OS.SysErr _ => NONE | Option.Option => NONE
+          fun require actual =
+            if parents_match selected andalso parents_match actual then ()
+            else raise IncrementalFallback (InvalidCone, "saved or current HOL parents changed")
+          val confirmed =
             case parents of
-                SOME actual => SOME actual
+                SOME reported =>
+                  let val (unknown, known) = List.partition (unknown_parent o #1) reported
+                  in
+                    require known;
+                    if null unknown then true
+                    else if passed then
+                      Failure.reject_spec ("the script adds theory parents that its plan doesn't have: " ^
+                                           String.concatWith ", " (map #1 unknown))
+                    else false
+                  end
               | NONE =>
                   if passed then missing_state "HOL did not report its parents"
-                  else (SOME (Checked.recorded_parents (Checked.read_evidence declaration_path) [])
-                       handle Base.Error _ => NONE | IO.Io _ => NONE | OS.SysErr _ => NONE | Option.Option => NONE)
+                  else case recorded () of
+                      SOME actual => (require actual; true)
+                    | NONE => if warm then missing_state "HOL did not report its parents" else false
         in
-          case actual of
-              SOME actual =>
-                if parents_match selected andalso parents_match actual then validated := true
-                else raise IncrementalFallback (InvalidCone, "saved or current HOL parents changed")
-            | NONE => if warm then missing_state "HOL did not report its parents" else ()
+          validated := confirmed;
+          if confirmed then () else Report.withdraw_source report;
+          confirmed
         end
       fun observe_child observation = (validate_staged descriptor stage_root; Report.observe report observation)
       fun proved record_verdict (event as {log, failure, ...} : Actions.verdict_event) =
@@ -788,6 +805,7 @@ local
                           if warm andalso not (!validated) then missing_state detail
                           else case e of
                               Actions.ScriptFailure _ => Failure.ScriptFailure
+                            | Failure.ActionFailed (Failure.SpecRejected, _) => Failure.SpecRejected
                             | _ => #1 (Diagnostics.classify_run_failure
                                 (Option.map #status (#outcome (Report.child report))) root log [] detail))
                in Report.failed report (record_locked_verdict locked_started) failure detail [] NONE end)
@@ -949,7 +967,7 @@ local
   fun with_replay_stage root check (request : request)
       ({tc, descriptor, view, source, source_hash, action, ...} : resolved) {checkout, matches} replay =
     let
-      val {deps_output_key, parents_match} = view_parents tc view
+      val {deps_output_key, parents_match, ...} = view_parents tc view
       val warm = case view of SavedCone _ => true | RestoredCone _ => false
       val cache = Base.checkpoint_cache_root ()
       val policy = Proof.without_checkpoints (Descriptor.policy descriptor)
@@ -1364,7 +1382,7 @@ local
                  not (Diagnostics.log_names_missing_file (fn _ => true) log)
               then () else need_dependencies ()
             val _ = if passed then prepare_export parents else ()
-          in Deps.refresh view; verified := true end
+          in Deps.refresh view; verified := true; true end
         fun proved record_verdict (event as {log, parents, failure, scan, ...} : Actions.verdict_event) =
           let
             val _ = check ()

@@ -1566,8 +1566,9 @@ type verdict_observer =
    proof_failure : (HolbuildStatus.proof_failure option -> unit) option,
    point_ready : (string list -> unit) option, replay_until : int option,
    scan_log : FailureScan.log_observer option,
+   (* Whether the parents are confirmed. If not, the run's saved places aren't offered. *)
    validate : ({log : string, declaration_path : string, parents : (string * string) list option,
-                passed : bool} -> unit) option}
+                passed : bool} -> bool) option}
 
 exception RetryCheckedHierarchy
 (* A declared input was replaced while the theory's child ran. *)
@@ -1700,10 +1701,8 @@ fun validate_attempt ({state, observer, log, declaration_path, ...} : verdict) p
       val parents = Option.mapPartial (fn path =>
         if Storage.file_exists path then SOME (current_parents path) else NONE) parents_path
         handle IO.Io _ => NONE | OS.SysErr _ => NONE | Base.Error _ => NONE
-    in
-      accept {log = log, declaration_path = declaration_path, parents = parents, passed = passed};
-      state := {answer = #answer (!state), validated = true}
-    end)
+      val validated = accept {log = log, declaration_path = declaration_path, parents = parents, passed = passed}
+    in state := {answer = #answer (!state), validated = validated} end)
     (Option.mapPartial #validate observer)
 
 fun report_verdict ({record, log, run_id, replay_timing_path, resumed_declaration, ...} : verdict)
@@ -2260,7 +2259,7 @@ fun await_verdict request (attempt as {policy, ...} : attempt) checkpoint
           val parents = marker ^ ".parents"
           val _ = validate_attempt verdict false (SOME parents)
           val detail = failure_message_text (describe_failure request policy stage scan NONE msg)
-          val footer = RunLog.failure_footer run_log (SOME (marker ^ ".handles"))
+          val footer = RunLog.failure_footer run_log {validated = validated verdict, preview = SOME (marker ^ ".handles")}
           val _ = report_primary_failure reports timeout_marker
         in
           report_verdict verdict report footer
@@ -2436,7 +2435,7 @@ fun settle_failure
     fun report_failure report path =
       let
         val detail = failure_message_text (failure ())
-        val footer = RunLog.failure_footer run_log NONE
+        val footer = RunLog.failure_footer run_log {validated = validated verdict, preview = NONE}
         val _ = report_primary_failure reports timeout_marker
       in
         report_verdict verdict report footer
