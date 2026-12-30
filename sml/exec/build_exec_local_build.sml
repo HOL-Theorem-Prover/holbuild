@@ -265,7 +265,7 @@ fun declaration_checkpoints_for_action policy checkpoint_root (action : Base.the
 
 fun declaration_scan (action : Base.theory_action) source_text =
   HolbuildTheorySpans.scan_declarations (#source_file action) source_text
-  handle HolbuildTheoryCheckpoints.Error _ => {spans = [], line_pragmas = []}
+  handle HolbuildTheoryCheckpoints.Error _ => {spans = [], names = [], line_pragmas = []}
 
 fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theory_action) source_text =
   let
@@ -306,7 +306,8 @@ fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theor
     val declarations =
       case scanned of SOME scan => #declarations scan
       | NONE =>
-          if ProofSetup.proof_steps_enabled policy orelse not (ProofSetup.timed_declarations policy) then {spans = [], line_pragmas = []}
+          if ProofSetup.proof_steps_enabled policy orelse not (ProofSetup.timed_declarations policy) then
+            {spans = [], names = [], line_pragmas = []}
           else declaration_scan action source_text
     val termination_checkpoints =
       if null declaration_checkpoints orelse not (ProofSetup.has_staged_termination tc) then []

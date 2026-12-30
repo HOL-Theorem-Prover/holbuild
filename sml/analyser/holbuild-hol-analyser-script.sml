@@ -46,7 +46,7 @@ fun quiet_holsource_use raw_file =
         ()
   end;
 
-Meta.loadPlan quiet_holsource_use "TacticParse";
+app (Meta.loadPlan quiet_holsource_use) ["TacticParse", "UTF8"];
 
 use_hol("tools/Holmake/deps/Holdep_tokens.sig");
 use_hol("tools/Holmake/deps/Holdep_tokens.sml");

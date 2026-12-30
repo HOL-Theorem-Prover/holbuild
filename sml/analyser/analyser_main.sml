@@ -241,7 +241,9 @@ fun span_lines path text wants =
       (case termination_error of SOME e => [P.join ["terminations-error", e]] | NONE => [])
   in
     boundary_lines @ termination_lines @
-    map (fn (start, stop) => P.join ["declaration", Int.toString start, Int.toString stop]) declarations @
+    List.concat (map (fn ({start, stop, kind, name} : S.declaration) =>
+      let val span = map Int.toString [start, stop]
+      in [P.join ("declaration" :: span), P.join ("declaration-name" :: span @ [kind, name])] end) declarations) @
     map (fn {offset, line, col} =>
       P.join ["line-pragma", Int.toString offset, Int.toString line, Option.getOpt (Option.map Int.toString col, "")])
       line_pragmas

@@ -1,5 +1,6 @@
 structure HolbuildTheoryRunLog :> sig
   type t
+  type receipt = {handles : string list, executions : string, declaration_rows : string option}
   type probe_callbacks = {point_saves : unit -> int, publish_handle : string -> unit,
                           publish_continuations : unit -> (int * string) list,
                           observe : bool -> string list -> (int * string) list -> int -> unit,
@@ -7,9 +8,10 @@ structure HolbuildTheoryRunLog :> sig
   val create : {build_log : string, points_dir : string, refresh : unit -> unit,
                 marked : bool, recording : bool, time_steps : bool, preparation_timing : bool,
                 observes_checked : bool, needs_validation : bool, probe_attempt : string,
-                source_hash : string, deps_key : string, probes : probe_callbacks} -> t
-  val prepare : t -> {validated : bool} -> string list * string
-  val failure_footer : t -> string option -> string list * string
+                source_hash : string, deps_key : string, probes : probe_callbacks,
+                declarations : HolbuildTheoryCheckpoints.declaration_scan, resume_before : int} -> t
+  val prepare : t -> {validated : bool} -> receipt
+  val failure_footer : t -> string option -> receipt
   val reserved_bytes : t -> unit -> Position.int
   val finish : t -> {checked : bool, validated : bool} -> unit
 end =
@@ -18,7 +20,9 @@ struct
 structure Base = HolbuildBuildExecBase
 structure Storage = HolbuildBuildExecCheckpointStorage
 structure Path = OS.Path
+structure Checkpoints = HolbuildTheoryCheckpoints
 
+type receipt = {handles : string list, executions : string, declaration_rows : string option}
 type probe_callbacks = {point_saves : unit -> int, publish_handle : string -> unit,
                         publish_continuations : unit -> (int * string) list,
                         observe : bool -> string list -> (int * string) list -> int -> unit,
@@ -28,10 +32,13 @@ type t = {build_log : string, refresh : unit -> unit, marked : bool,
           observes_checked : bool, needs_validation : bool, probe_attempt : string,
           source_hash : string, deps_key : string, probes : probe_callbacks,
           handles_path : string, execution_path : string, probe_failure : string,
+          declaration_path : string, declarations : Checkpoints.declaration_scan, resume_before : int,
+          closed_declarations : string option option ref,
           accepted_executions : string option ref, prepared_footer : (string * int * string list) option ref}
 
 fun create {build_log, points_dir, refresh, marked, recording, time_steps, preparation_timing,
-            observes_checked, needs_validation, probe_attempt, source_hash, deps_key, probes} : t =
+            observes_checked, needs_validation, probe_attempt, source_hash, deps_key, probes,
+            declarations, resume_before} : t =
   {build_log = build_log, refresh = refresh, marked = marked, recording = recording,
    time_steps = time_steps, preparation_timing = preparation_timing, observes_checked = observes_checked,
    needs_validation = needs_validation, probe_attempt = probe_attempt, source_hash = source_hash,
@@ -39,6 +46,8 @@ fun create {build_log, points_dir, refresh, marked, recording, time_steps, prepa
    handles_path = Path.concat (points_dir, Base.probe_handles_file),
    execution_path = Path.concat (points_dir, Base.proof_executions_file),
    probe_failure = Path.concat (points_dir, Base.probe_failed_file),
+   declaration_path = Path.concat (points_dir, "declarations"),
+   declarations = declarations, resume_before = resume_before, closed_declarations = ref NONE,
    accepted_executions = ref NONE, prepared_footer = ref NONE}
 
 fun read_executions ({marked, accepted_executions, execution_path, ...} : t) =
@@ -48,6 +57,43 @@ fun read_executions ({marked, accepted_executions, execution_path, ...} : t) =
     | NONE =>
         let val rows = Base.read_proof_executions execution_path
         in accepted_executions := SOME rows; rows end
+
+fun declaration_block ({declaration_path, declarations = {names, spans, ...}, resume_before, probe_attempt, ...} : t)
+                      allow_aborted =
+  let
+    fun row ({start, stop, kind, name} : Checkpoints.declaration) elapsed finished =
+      Base.declaration_row_prefix ^
+      String.concatWith "\t"
+        [kind, HolbuildFileUtil.bytes_to_hex name, Int.toString start, Int.toString stop,
+         elapsed, Bool.toString finished] ^ "\n"
+    fun joined [] _ acc = SOME (Base.declaration_timing_block probe_attempt (String.concat (rev acc)))
+      | joined ((timing : HolbuildStatus.declaration_timing) :: rows)
+               ((decl : Checkpoints.declaration) :: names) acc =
+          if #start timing = #start decl andalso #boundary timing = #stop decl then
+            joined rows names (row decl (LargeInt.toString (#elapsed_us timing)) (#finished timing) :: acc)
+          else NONE
+      | joined _ [] _ = NONE
+    fun restore ((decl : Checkpoints.declaration) :: names) rows acc =
+          if #stop decl <= resume_before then restore names rows (row decl "-" true :: acc)
+          else joined rows (decl :: names) acc
+      | restore [] rows acc = joined rows [] acc
+  in
+    if length names <> length spans then NONE
+    else Option.mapPartial (fn rows => restore names rows [])
+      (Base.declaration_timings declaration_path allow_aborted (fn _ => fn _ => ()))
+  end
+  handle Base.Error _ => NONE | IO.Io _ => NONE | OS.SysErr _ => NONE | Overflow => NONE
+
+fun closed_declaration_block (log as {closed_declarations, ...} : t) =
+  case !closed_declarations of
+      SOME block => block
+    | NONE =>
+        let val block = declaration_block log false
+        in closed_declarations := SOME block; block end
+
+fun fitting_declarations block other_bytes =
+  Option.mapPartial (Option.filter (fn rows => size rows <= Base.proof_log_footer_limit - other_bytes)) block
+
 fun read_probe_handles ({handles_path, ...} : t) execution_block preview =
   let
     val overflow = Base.proof_log_footer_overflow
@@ -59,17 +105,24 @@ fun read_probe_handles ({handles_path, ...} : t) execution_block preview =
       (handles ^ getOpt (Option.map (fn path => Base.read_probe_sidecar path (limit - size handles) overflow) preview, ""))
   end
 fun failure_footer (log as {marked, probe_attempt, ...} : t) preview =
-  let val executions = read_executions log
+  let
+    val executions = read_executions log
+    val execution_block = Base.proof_execution_block probe_attempt executions
+    val handles = if marked then read_probe_handles log execution_block preview else []
+    val declaration_rows =
+      if not marked then NONE
+      else fitting_declarations
+        (if isSome preview then declaration_block log true else closed_declaration_block log)
+        (size execution_block + size (Base.probe_block handles))
   in
-    (if marked then read_probe_handles log (Base.proof_execution_block probe_attempt executions) preview else [],
-     executions)
+    {handles = handles, executions = executions, declaration_rows = declaration_rows}
   end
 fun prepare (log as {marked, recording, needs_validation, prepared_footer, handles_path, execution_path,
                      probe_failure, probe_attempt, probes = {point_saves, publish_handle, observe, ...}, ...} : t)
             {validated} =
-  if not marked then ([], if recording then read_executions log else "")
-  else if needs_validation andalso not validated then ([], "")
-  else if isSome (!prepared_footer) then ([], "")
+  if not marked then {handles = [], executions = if recording then read_executions log else "", declaration_rows = NONE}
+  else if (needs_validation andalso not validated) orelse isSome (!prepared_footer) then
+    {handles = [], executions = "", declaration_rows = NONE}
   else
     let
       val saves = point_saves ()
@@ -84,13 +137,16 @@ fun prepare (log as {marked, recording, needs_validation, prepared_footer, handl
              in List.app publish_handle handles;
                 handles end
              handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
-        in (handles, executions, execution_block ^ Base.probe_block handles) end
-      val (handles, executions, footer) = prepare () handle e => (observe false [] [] saves; raise e)
+          val proof_footer = execution_block ^ Base.probe_block handles
+          val declaration_rows = fitting_declarations (closed_declaration_block log) (size proof_footer)
+        in ({handles = handles, executions = executions, declaration_rows = declaration_rows},
+            getOpt (declaration_rows, "") ^ proof_footer) end
+      val (receipt, footer) = prepare () handle e => (observe false [] [] saves; raise e)
     in
       Base.remove_file handles_path;
       Base.remove_file execution_path;
-      prepared_footer := SOME (footer, saves, handles);
-      (handles, executions)
+      prepared_footer := SOME (footer, saves, #handles receipt);
+      receipt
     end
   handle e => (Base.probe_storage_failed := true; raise e)
 fun append_footer ({build_log, refresh, ...} : t) footer =
@@ -127,7 +183,7 @@ fun finish (log as {marked, time_steps, observes_checked, preparation_timing, pr
      else if preparation_timing andalso checked then report_declaration_timings ()
      else ())
 
-fun reserved_bytes ({marked, prepared_footer, execution_path, handles_path, probe_attempt, ...} : t) () =
+fun reserved_bytes (log as {marked, prepared_footer, execution_path, handles_path, probe_attempt, ...} : t) () =
   if not marked then 0
   else case !prepared_footer of
            SOME (footer, _, _) => Position.fromInt (size footer)
@@ -138,8 +194,9 @@ fun reserved_bytes ({marked, prepared_footer, execution_path, handles_path, prob
                   resolving a reported failure also removes its longer edit row. *)
                val expansion = executions div Position.fromInt (size "holbuild proof-execution\t")
                val markers = size (Base.proof_execution_block probe_attempt "" ^ Base.probe_block [])
+               val declaration_bytes = size (getOpt (closed_declaration_block log, ""))
              in Position.min (Position.fromInt Base.proof_log_footer_limit,
-                  Storage.file_size handles_path + executions + expansion + Position.fromInt markers)
+                  Storage.file_size handles_path + executions + expansion + Position.fromInt (markers + declaration_bytes))
              end
 
 end

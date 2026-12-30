@@ -38,7 +38,10 @@ local
    {directory: string,
     entry: checkpoint -> {key: string, owner: string} option,
     groups: (int * {key: string, digest: string, resumes: string list}) list}
-  type declaration_scan = {line_pragmas: {col: int option, line: int, offset: int} list, spans: (int * int) list}
+  type declaration = {start: int, stop: int, kind: string, name: string}
+  type declaration_scan =
+    {line_pragmas: {col: int option, line: int, offset: int} list, spans: (int * int) list,
+     names: declaration list}
   type termination =
    {boundary: int,
      definition_start: int,
@@ -56,6 +59,7 @@ structure HolbuildTheoryCheckpoints : sig
   type boundary = boundary
   type checkpoint = checkpoint
   type declaration_checkpoint = declaration_checkpoint
+  type declaration = declaration
   type declaration_scan = declaration_scan
   type scan = scan
   datatype deferral =
@@ -112,6 +116,7 @@ struct
 type boundary = boundary
 type checkpoint = checkpoint
 type declaration_checkpoint = declaration_checkpoint
+type declaration = declaration
 type declaration_scan = declaration_scan
 type scan = scan
 type termination = termination
@@ -370,7 +375,7 @@ fun start_scan_proof scan checkpoint =
    after the script has run, where later bindings would shadow the
    theorem's; a theorem without them is not deferred, nor is a group with
    a block without them (build_exec's checkpoint_deferral). *)
-fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, declarations = {spans, line_pragmas}, time_declarations, probe_points, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, scan_failures, goal_differences, trace_all, runtime, defer} :
+fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, declarations = {spans, line_pragmas, ...}, time_declarations, probe_points, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, scan_failures, goal_differences, trace_all, runtime, defer} :
                 {source : string, source_name : string, start_offset : int, checkpoints : checkpoint list,
                  declaration_checkpoints : declaration_checkpoint list,
                  terminations : termination list, declarations : declaration_scan, time_declarations : bool, probe_points : bool, save_checkpoints : bool,

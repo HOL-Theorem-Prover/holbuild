@@ -1,4 +1,4 @@
-"""Checkout validation and proof timing for marked holbuild runs."""
+"""Checkout validation and timing for marked holbuild runs."""
 
 from __future__ import annotations
 
@@ -18,6 +18,8 @@ from uuid import UUID
 
 __all__ = [
     "CheckoutRecord",
+    "DeclarationRun",
+    "DeclarationTiming",
     "EditCheckResult",
     "checkout_identity",
     "edit_check_request",
@@ -26,6 +28,7 @@ __all__ = [
     "ProofRun",
     "ProofStepExecution",
     "deducted_proof_time_us",
+    "deducted_script_time_us",
     "validate_checkout",
 ]
 
@@ -137,6 +140,108 @@ def deducted_proof_time_us(
         and step.outcome
         in (ProofExecutionOutcome.FINISHED, ProofExecutionOutcome.REPORTED_FAILURE)
     )
+
+
+_DECLARATION_MARKER = "\nholbuild declaration-timings-v1\t"
+_DECLARATION_END = "holbuild declaration-timings-end\n"
+_SCRIPT_DECLARATION_KINDS = frozenset(
+    ("definition", "datatype", "inductive", "quote", "type", "val", "fun", "expression")
+)
+
+
+def _natural(text: str) -> int:
+    number = int(text)
+    if number < 0 or str(number) != text:
+        raise ValueError(f"invalid declaration timing integer {text!r}")
+    return number
+
+
+@dataclass(frozen=True)
+class DeclarationTiming:
+    kind: str
+    name: str
+    start_byte: int
+    end_byte: int
+    elapsed_us: int | None
+    finished: bool
+
+    @property
+    def restored(self) -> bool:
+        return self.elapsed_us is None
+
+    @classmethod
+    def _from_row(cls, row: str) -> DeclarationTiming:
+        prefix, kind, name_hex, start, end, elapsed, finished = row.split("\t")
+        if prefix != "holbuild declaration-timing" or finished not in ("true", "false"):
+            raise ValueError("invalid declaration timing row")
+        name = bytes.fromhex(name_hex)
+        first, last = _natural(start), _natural(end)
+        if not kind or not name or name.hex() != name_hex or first >= last:
+            raise ValueError("invalid declaration identity")
+        return cls(
+            kind,
+            name.decode(),
+            first,
+            last,
+            None if elapsed == "-" else _natural(elapsed),
+            finished == "true",
+        )
+
+
+@dataclass(frozen=True)
+class DeclarationRun:
+    run_id: str
+    timings: tuple[DeclarationTiming, ...]
+
+    @classmethod
+    def from_block(cls, block: str) -> DeclarationRun | None:
+        """Decode a declaration block from an already selected verdict."""
+        if not block.startswith(_DECLARATION_MARKER) or not block.endswith(_DECLARATION_END):
+            return None
+        payload = block.removeprefix(_DECLARATION_MARKER).removesuffix(_DECLARATION_END)
+        run_id, _, rows = payload.partition("\n")
+        if not run_id or not payload.endswith("\n"):
+            return None
+        timings: list[DeclarationTiming] = []
+        boundary = 0
+        try:
+            for row in rows.split("\n")[:-1]:
+                timing = DeclarationTiming._from_row(row)
+                if timing.start_byte < boundary or (timing.restored and not timing.finished):
+                    return None
+                timings.append(timing)
+                boundary = timing.end_byte
+        except ValueError:
+            return None
+        return cls(run_id, tuple(timings))
+
+    @classmethod
+    def from_log(cls, result_log: str, *, run_id: str | None) -> DeclarationRun | None:
+        """Read the named declarations from the ordinary verdict's attempt."""
+        if not run_id:
+            return None
+        marker = f"{_DECLARATION_MARKER}{run_id}\n"
+        start = result_log.rfind(marker)
+        proof = f"\nholbuild proof-executions-v1\t{run_id}\n"
+        end = result_log.rfind(proof)
+        if start < 0 or end < start:
+            return None
+        return cls.from_block(result_log[start:end])
+
+
+def deducted_script_time_us(
+    timings: Sequence[DeclarationTiming] | None, first_changed_byte: int
+) -> int | None:
+    """Sum the current run's finished eligible declarations below the change."""
+    if timings is None or any(not row.finished for row in timings):
+        return None
+    total = 0
+    for row in timings:
+        if row.start_byte >= first_changed_byte and row.kind in _SCRIPT_DECLARATION_KINDS:
+            if row.elapsed_us is None:
+                return None
+            total += row.elapsed_us
+    return total
 
 
 @dataclass(frozen=True)
@@ -595,12 +700,19 @@ class EditCheckResult:
     record: str
     execution_rows: str = ""
     action: str | None = None
+    declaration_rows: str | None = None
 
     def proof_executions(self, checkout: CheckoutRecord) -> tuple[ProofStepExecution, ...]:
         """Return timing evidence only for a verdict the live checkout can use."""
         if not validate_edit_check_result(checkout, self):
             return ()
         return _proof_executions(self.execution_rows)
+
+    def declaration_timings(self, checkout: CheckoutRecord) -> DeclarationRun | None:
+        """Return timing evidence for a verdict the live checkout can use."""
+        if self.declaration_rows is None or not validate_edit_check_result(checkout, self):
+            return None
+        return DeclarationRun.from_block(self.declaration_rows)
 
 
 def checkout_identity(checkout_root: Path) -> str:
