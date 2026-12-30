@@ -139,6 +139,17 @@ val _ = print ("50 assumptions: " ^ LargeInt.toString ms ^ " ms, " ^
 val _ = require "printer cost" (!preparations = 1 andalso ms < 500 andalso not (null result));
 val _ = require "expression bound" (null (scan [display (List.tabulate (257, fn _ => a), b)]));
 val _ = quiet "node limit" (List.tabulate (100, fn _ => list_mk_conj (List.tabulate (50, fn _ => a))), b);
+val lists : goal = ([], ``NULL (xs:'a list)``);
+val both = ([``(p:'a -> bool) n``], ``(p:'b -> bool) n``);
+val cons = ([``!fs. LENGTH::fs = [(LENGTH:num list->num)]``, ``LENGTH ([]:num list) = 1``],
+            ``LENGTH ([]:bool list) = 1``);
+val _ = fvs (fn () => quiet "list type" lists);
+val _ = check "cons" ["LENGTH", "num", "bool"] cons;
+val _ = quiet "same-name warning" both;
+val _ = fvs (fn () => quiet "wrapped list" ([], ``NULL (xs:'a list list list list list list list list list list list list list list list list list list list list list list list list list)``));
+val _ = Portable.with_flag (Parse.current_backend, PPBackEnd.vt100_terminal)
+  (fn () => (typed (fn () => quiet "styled binder" ([], ``!z:'a. I z = z``));
+             fvs (fn () => (quiet "styled list" lists; quiet "styled warning" both)))) ();
 val _ = temp_clear_overloads_on "g";
 val _ = hide "SUC";
 val _ = hide "PRE";

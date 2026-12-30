@@ -170,40 +170,67 @@ fun describe (Free s) = "free " ^ s
 
 fun compact text = String.concat (String.tokens Char.isSpace text)
 
-(* The free-variable list is printed by goalStack, outside the term
-   backend. Here a whole entry is made of a name, a break and a type. *)
-fun free_variables shown =
+(* Compare visible tokens without the terminal backend's zero-width styles.
+   Byte offsets and the replay check still refer to the original output. *)
+fun plain text =
   let
-    val header = "\n\nFree variables:"
-    val (_, suffix) = Substring.position header (Substring.full shown)
-    val body = Substring.string (Substring.triml (size header) suffix)
-    fun normalize c = if Char.isSpace c then #" " else c
-    fun split text =
-      let val (row, more) = Substring.position "  " text
+    fun strip s =
+      let val (before_style, rest) = Substring.position "\027[" s
       in
-        if Substring.isEmpty more then [compact (Substring.string row)]
-        else compact (Substring.string row) :: split (Substring.dropl Char.isSpace more)
+        if Substring.isEmpty rest then [Substring.string before_style]
+        else Substring.string before_style ::
+             strip (Substring.triml 1 (Substring.dropl (fn c => c <> #"m") rest))
       end
-  in split (Substring.full (String.map normalize body)) end
+  in String.concat (strip (Substring.full text)) end
+
+(* goalStack prints these outside the term backend. A new declaration
+   starts at a name followed by :type, even when a break wraps the type. *)
+fun declarations shown =
+  let
+    fun after header text =
+      let val (prefix, suffix) = Substring.position header text
+      in (Substring.string prefix, Substring.triml (size header) suffix) end
+    val (goal, warning) = after "\n\nWARNING: goal contains variables of same name but different types"
+                                (Substring.full (plain shown))
+    val (_, body) = after "\n\nFree variables:" (Substring.full goal)
+    fun blocks (name :: ty :: rest) =
+          if String.isPrefix ":" ty then
+            let val (parts, more) = continuation rest
+            in (name, String.concatWith " " (ty :: parts)) :: blocks more end
+          else blocks (ty :: rest)
+      | blocks _ = []
+    and continuation (all as word :: (more as next :: _)) =
+          if String.isPrefix ":" next then ([], all)
+          else let val (parts, tail) = continuation more in (word :: parts, tail) end
+      | continuation rest = (rest, [])
+    fun warning_row line =
+      case String.tokens Char.isSpace line of
+          name :: ":" :: parts => map (fn ty => (name, ":" ^ ty))
+              (String.fields (fn c => c = #",") (String.concatWith " " parts))
+        | _ => []
+  in
+    blocks (String.tokens Char.isSpace (Substring.string body)) @
+    List.concat (map warning_row (String.fields (fn c => c = #"\n") (Substring.string warning)))
+  end
 
 fun displayed shown (names : (atom * int) list, type_names) =
   let
-    val frees = free_variables shown
+    val frees = declarations shown
     fun matches (a : atom) (b : atom, offset) =
       #symbol a = #symbol b andalso #ty a = #ty b andalso
-      Substring.isPrefix ":" (Substring.dropl Char.isSpace (Substring.extract (shown, offset, NONE)))
+      let val rest = Substring.dropl Char.isSpace (Substring.extract (shown, offset, NONE))
+      in Substring.isPrefix ":" rest andalso not (Substring.isPrefix "::" rest) end
+    fun listed name ty =
+      let
+        val expected = compact (plain (Parse.type_to_string ty))
+      in List.exists (fn (n, ty) => n = name andalso compact ty = expected) frees end
     fun annotated (a : atom) =
       List.exists (matches a) names orelse
-      (case #symbol a of
-           Free name => List.exists (fn row => row = name ^ compact (Parse.type_to_string (#ty a))) frees
-         | _ => false)
+      (case #symbol a of Free name => listed name (#ty a) | _ => false)
     fun tv name =
       List.exists (fn v => name = v) type_names orelse
-      List.exists (fn row =>
-        case String.fields (fn c => c = #":") row of
-            [_, ty] => List.exists (fn v => name = v)
-              (String.tokens (Char.contains "()->#,;[].") ty)
-          | _ => false) frees
+      List.exists (fn (_, ty) => List.exists (fn v => name = v)
+        (String.tokens (fn c => Char.isSpace c orelse Char.contains ":()->#,;[]." c) ty)) frees
   in (annotated, tv) end
 
 fun variable (Constant _) = false
@@ -260,7 +287,7 @@ fun hidden visible (entries : expression list) =
       else
         let
           val _ = if length (!seen) >= 256 then raise Limit else seen := v :: !seen
-          val s = PP.pp_to_string 240 Parse.pp_type_without_colon v
+          val s = plain (PP.pp_to_string 240 Parse.pp_type_without_colon v)
         in
           if visible s then notes
           else (hidden_tyvar, "Hidden type variable " ^ s ^ " in \"" ^ text ^ "\"") :: notes
