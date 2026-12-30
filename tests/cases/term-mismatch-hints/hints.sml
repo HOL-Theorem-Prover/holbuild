@@ -150,6 +150,26 @@ val _ = fvs (fn () => quiet "wrapped list" ([], ``NULL (xs:'a list list list lis
 val _ = Portable.with_flag (Parse.current_backend, PPBackEnd.vt100_terminal)
   (fn () => (typed (fn () => quiet "styled binder" ([], ``!z:'a. I z = z``));
              fvs (fn () => (quiet "styled list" lists; quiet "styled warning" both)))) ();
+val wrapped = ([``(p:'a # num list # bool list -> bool) n``], ``(p:bool -> bool) n``);
+val _ = Portable.with_flag (Globals.linewidth, 18) (quiet "wrapped warning") wrapped;
+val _ = new_theory "MismatchHints";
+val _ = new_type ("table", 2);
+val table_goal = ([``(p:('a,num) table -> bool) n``], ``(p:(bool,num) table -> bool) n``);
+val _ = quiet "binary type" table_goal;
+val binders = ([``!x:num. p x /\ (p x \/ p x)``], ``!x:bool. p x /\ (p x \/ p x)``);
+val update = ([``!g. (LENGTH :> g) = 0``, ``LENGTH ([]:num list) = 1``], #2 cons);
+fun annotations () =
+  (typed (fn () => quiet "typed binders" binders);
+   check "update" ["LENGTH", "num", "bool"] update);
+val _ = typed (fn () => quiet "application result" ([], ``!x:num. I (I x) = x``));
+val _ = annotations ();
+val _ = fvs (fn () => (annotations (); quiet "binary list" table_goal; quiet "long list" wrapped));
+val _ = Portable.with_flag (Parse.current_backend, PPBackEnd.vt100_terminal) annotations ();
+val _ = Portable.with_flag (Parse.current_backend, PPBackEnd.html_terminal)
+  (fn () => (typed (fn () => quiet "html binder" ([], ``!z:'a. I z = z``));
+             fvs (fn () => quiet "html list" lists);
+             require "html hidden" (List.exists (fn {kind, ...} => kind = Hints.hidden_tyvar)
+               (scan [display polymorphic])))) ();
 val _ = temp_clear_overloads_on "g";
 val _ = hide "SUC";
 val _ = hide "PRE";

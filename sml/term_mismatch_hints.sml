@@ -22,7 +22,7 @@ exception Limit
 
 datatype symbol = Free of string | Bound of string | Constant of string * string
 type atom = {symbol : symbol, ty : Type.hol_type, token : string}
-datatype event = Start of Term.term | Stop | Name of atom | TypeName of string
+datatype event = Start of Term.term | Stop | Open | Annotation | Name of atom | TypeName of string
 type expression = {term : Term.term, text : string, names : atom list, start : int, finish : int}
 
 fun annotation s ann =
@@ -51,7 +51,10 @@ fun prepare (types, terms) mark exhausted =
       case Option.mapPartial (annotation s) ann of
           NONE => add_xstring x
         | SOME e => smpp.>> (mark e, add_xstring x)
-    val backend = {add_break = add_break, add_newline = add_newline, add_string = add_string,
+    fun literal "(" = smpp.>> (mark Open, add_string "(")
+      | literal " :" = smpp.>> (mark Annotation, add_string " :")
+      | literal s = add_string s
+    val backend = {add_break = add_break, add_newline = add_newline, add_string = literal,
                    add_xstring = tagged, ustyle = ustyle, ublock = ublock, extras = extras}
     val entering = ref NONE
     fun wrap _ _ sysprint _ gravs depth tm state =
@@ -129,6 +132,9 @@ fun recording () =
         val found = ref []
         val atoms = ref []
         val typed = ref []
+        val previous = ref Stop
+        val penultimate = ref Stop
+        val last_stop = ref 0
         val tyvars = ref []
         val count = ref 0
         val offset = ref 0
@@ -142,14 +148,17 @@ fun recording () =
         fun event (Start tm) = stack := (tm, !offset, !count) :: !stack
           | event Stop =
               let val (tm, start, n) = hd (!stack)
-              in stack := tl (!stack); record tm start n end
+              in last_stop := !offset; stack := tl (!stack); record tm start n end
+          | event Open = ()
+          | event Annotation = (case (!penultimate, !previous) of
+                   (Open, Name atom) => typed := atom :: !typed
+                 | _ => ())
           | event (Name atom) =
-              (typed := (atom, !offset + size (#token atom)) :: !typed;
-               count := !count + 1; atoms := atom :: !atoms)
+              (count := !count + 1; atoms := atom :: !atoms)
           | event (TypeName token) = tyvars := token :: !tyvars
         fun result () =
           if !offset = size shown andalso null (!stack)
-          then SOME (!found, !typed, !tyvars)
+          then SOME (!found, !typed, !tyvars, String.extract (shown, !last_stop, NONE))
           else NONE
         fun consume (s :: rest) =
               if not (Substring.isPrefix s (Substring.extract (shown, !offset, NONE))) then NONE
@@ -157,7 +166,11 @@ fun recording () =
                 (offset := !offset + size s;
                  case rest of
                      [] => result ()
-                   | id :: more => (event (Vector.sub (table, valOf (Int.fromString id) - first)); consume more))
+                   | id :: more =>
+                       let val e = Vector.sub (table, valOf (Int.fromString id) - first)
+                       in
+                         event e; penultimate := !previous; previous := e; consume more
+                       end)
           | consume [] = NONE
       in
         if String.isSubstring "\000" shown then NONE else consume parts
@@ -168,70 +181,24 @@ fun describe (Free s) = "free " ^ s
   | describe (Bound s) = "bound " ^ s
   | describe (Constant (thy, name)) = thy ^ "$" ^ name
 
-fun compact text = String.concat (String.tokens Char.isSpace text)
-
-(* Compare visible tokens without the terminal backend's zero-width styles.
-   Byte offsets and the replay check still refer to the original output. *)
-fun plain text =
+(* goalStack lists every type of a name in its warning, and every
+   free variable when the free-variable list is enabled. *)
+fun displayed tail (entries : expression list, typed : atom list, type_names) =
   let
-    fun strip s =
-      let val (before_style, rest) = Substring.position "\027[" s
-      in
-        if Substring.isEmpty rest then [Substring.string before_style]
-        else Substring.string before_style ::
-             strip (Substring.triml 1 (Substring.dropl (fn c => c <> #"m") rest))
-      end
-  in String.concat (strip (Substring.full text)) end
-
-(* goalStack prints these outside the term backend. A new declaration
-   starts at a name followed by :type, even when a break wraps the type. *)
-fun declarations shown =
-  let
-    fun after header text =
-      let val (prefix, suffix) = Substring.position header text
-      in (Substring.string prefix, Substring.triml (size header) suffix) end
-    val (goal, warning) = after "\n\nWARNING: goal contains variables of same name but different types"
-                                (Substring.full (plain shown))
-    val (_, body) = after "\n\nFree variables:" (Substring.full goal)
-    fun blocks (name :: ty :: rest) =
-          if String.isPrefix ":" ty then
-            let val (parts, more) = continuation rest
-            in (name, String.concatWith " " (ty :: parts)) :: blocks more end
-          else blocks (ty :: rest)
-      | blocks _ = []
-    and continuation (all as word :: (more as next :: _)) =
-          if String.isPrefix ":" next then ([], all)
-          else let val (parts, tail) = continuation more in (word :: parts, tail) end
-      | continuation rest = (rest, [])
-    fun warning_row line =
-      case String.tokens Char.isSpace line of
-          name :: ":" :: parts => map (fn ty => (name, ":" ^ ty))
-              (String.fields (fn c => c = #",") (String.concatWith " " parts))
-        | _ => []
-  in
-    blocks (String.tokens Char.isSpace (Substring.string body)) @
-    List.concat (map warning_row (String.fields (fn c => c = #"\n") (Substring.string warning)))
-  end
-
-fun displayed shown (names : (atom * int) list, type_names) =
-  let
-    val frees = declarations shown
-    fun matches (a : atom) (b : atom, offset) =
-      #symbol a = #symbol b andalso #ty a = #ty b andalso
-      let val rest = Substring.dropl Char.isSpace (Substring.extract (shown, offset, NONE))
-      in Substring.isPrefix ":" rest andalso not (Substring.isPrefix "::" rest) end
-    fun listed name ty =
-      let
-        val expected = compact (plain (Parse.type_to_string ty))
-      in List.exists (fn (n, ty) => n = name andalso compact ty = expected) frees end
+    val lines = String.fields (fn c => c = #"\n") tail
+    val all_free = List.exists (String.isPrefix "Free variables:") lines
+    fun listed name =
+      all_free orelse List.exists (String.isPrefix ("  " ^ name ^ " : ")) lines
     fun annotated (a : atom) =
-      List.exists (matches a) names orelse
-      (case #symbol a of Free name => listed name (#ty a) | _ => false)
-    fun tv name =
-      List.exists (fn v => name = v) type_names orelse
-      List.exists (fn (_, ty) => List.exists (fn v => name = v)
-        (String.tokens (fn c => Char.isSpace c orelse Char.contains ":()->#,;[]." c) ty)) frees
-  in (annotated, tv) end
+      List.exists (fn (b : atom) => #symbol a = #symbol b andalso #ty a = #ty b) typed orelse
+      (case #symbol a of Free name => listed name | _ => false)
+    fun visible_var tm =
+      let val (name, ty) = Term.dest_var tm
+      in if listed name then Type.type_vars ty else [] end
+    val vars = List.concat (map visible_var (Term.free_varsl (map #term entries)))
+    fun visible ty name =
+      List.exists (fn v => name = v) type_names orelse List.exists (fn v => ty = v) vars
+  in (annotated, visible) end
 
 fun variable (Constant _) = false
   | variable _ = true
@@ -287,9 +254,9 @@ fun hidden visible (entries : expression list) =
       else
         let
           val _ = if length (!seen) >= 256 then raise Limit else seen := v :: !seen
-          val s = plain (PP.pp_to_string 240 Parse.pp_type_without_colon v)
+          val s = String.extract (Parse.type_to_string v, 1, NONE)
         in
-          if visible s then notes
+          if visible v s then notes
           else (hidden_tyvar, "Hidden type variable " ^ s ^ " in \"" ^ text ^ "\"") :: notes
         end
     and collect ({text, term, ...} : expression, notes) =
@@ -314,9 +281,9 @@ fun scan {goals, seconds} =
       if length (!notes) >= 6 then ()
       else case replay goal of
           NONE => ()
-        | SOME (entries, names, variables) =>
+        | SOME (entries, names, variables, tail) =>
             let
-              val (annotated, visible) = displayed shown (names, variables)
+              val (annotated, visible) = displayed tail (entries, names, variables)
               val sha256 = digest (normalized shown)
               fun add (kind, text) =
                 if length (!notes) >= 6 then ()
