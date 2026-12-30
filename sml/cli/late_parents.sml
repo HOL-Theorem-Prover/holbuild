@@ -8,7 +8,7 @@ structure HolbuildLateParents :> sig
   val view : t -> string -> string option
   val build_libraries : t -> unit
   val arrive : t -> HolbuildBuildPlan.node -> string option
-  val confirm : t -> string -> unit
+  val confirm : t -> string -> {load_wait_ms : LargeInt.int, final_wait_ms : LargeInt.int}
   val unconfirmed : t -> bool
 end =
 struct
@@ -29,7 +29,7 @@ struct
   type t =
     {home : string, name : string, ahead_dir : string, stand_in : Plan.node -> string,
      view : string -> string option, build_libraries : unit -> unit, arrive : Plan.node -> string option,
-     confirm : string -> unit, unconfirmed : unit -> bool}
+     confirm : string -> {load_wait_ms : LargeInt.int, final_wait_ms : LargeInt.int}, unconfirmed : unit -> bool}
 
   fun with_attempt ({root, plan, project, options, cache, keys, control, node, ...} : Deps.planned_run) dependencies body =
     let
@@ -120,31 +120,48 @@ struct
             end
           fun settle dep =
             case Binarymap.peek (!arrivals, Plan.key dep) of
-                NONE => (Deps.await_final dependencies dep; Deps.restore_final dependencies dep)
-              | SOME false => Deps.restore_final dependencies dep
+                NONE => Deps.await_final dependencies dep before Deps.restore_final dependencies dep
+              | SOME false => (Deps.restore_final dependencies dep; Time.zeroTime)
               | SOME true =>
                   let
-                    val _ = Deps.await_final dependencies dep
+                    val waited = Deps.await_final dependencies dep
                     val reason =
                       (Deps.restore_final dependencies dep; LocalBuild.outline_mismatch root home ahead_dir dep)
                       handle e => (check (); SOME (Schedule.build_error_message e))
                   in
                     Option.app (fn why => abandon ("outline for " ^ Base.logical_name dep ^
-                                                   " differs from its final export: " ^ why)) reason
+                                                   " differs from its final export: " ^ why)) reason;
+                    waited
                   end
+
+          fun load_wait dep =
+            let
+              val name = Path.file (stem_at ahead_dir dep)
+              fun stamp prefix = SOME (OS.FileSys.modTime (Path.concat (ahead_dir, prefix ^ name)))
+                handle OS.SysErr _ => NONE
+            in
+              case (stamp "waiting-", stamp "arrived-") of
+                  (SOME waiting, SOME arrived) =>
+                    if Time.> (arrived, waiting) then Time.- (arrived, waiting) else Time.zeroTime
+                | _ => Time.zeroTime
+            end
 
           fun build_libraries () =
             List.app (fn dep =>
               if not (theory dep) andalso isSome (Binarymap.peek (library_views, Base.load_stem dep))
               then LocalBuild.build_outline project plan view library_dir dep else ()) deps
           fun confirm stage =
-            (List.app settle pending;
-             check ();
-             let val dat = Storage.staged_theory_file stage (Base.logical_name node) ".dat"
-             in
-               if Actions.dat_parent_hashes_match (Storage.new_file_hash_cache ()) plan node dat then ()
-               else abandon "staged theory no longer matches its final parents"
-             end)
+            let
+              fun sum measure deps = Time.toMilliseconds
+                (List.foldl (fn (dep, elapsed) => Time.+ (elapsed, measure dep)) Time.zeroTime deps)
+              val final_wait_ms = sum settle pending
+              val _ = check ()
+              val dat = Storage.staged_theory_file stage (Base.logical_name node) ".dat"
+            in
+              if Actions.dat_parent_hashes_match (Storage.new_file_hash_cache ()) plan node dat
+              then {load_wait_ms = sum load_wait late_nodes, final_wait_ms = final_wait_ms}
+              else abandon "staged theory no longer matches its final parents"
+            end
           fun unconfirmed () = List.exists #2 (Binarymap.listItems (!arrivals))
         in
           body {home = home, name = attempt, ahead_dir = ahead_dir, stand_in = stem_at ahead_dir,

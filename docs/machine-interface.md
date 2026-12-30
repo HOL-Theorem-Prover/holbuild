@@ -293,6 +293,12 @@ A `verdict` has:
 | `execution_rows` | the corresponding step timing rows, with `--session-checkpoints` and a `run_id` |
 | `toolchain_exact` | the exact HOL toolchain used for the recorded execution, with `--session-checkpoints` and a `run_id` |
 
+In a passing pipelined verdict, `timings.loadparentwait` measures time waiting
+for parent files during HOL load, in milliseconds. It is included in
+`timings.holload`. `timings.finalswait` measures the wait for final parents
+after HOL finished, also in milliseconds. Each field appears only when it
+measures a positive number of milliseconds.
+
 `outputs` has `input_key`, `manifest_sha256`, `cutoff` with the digests of the outputs,
 `wall_ms`, `export_ms` and `peak_rss_mb`. `failed` has `kind`, `detail`, `missing` and
 `memory_cause`.

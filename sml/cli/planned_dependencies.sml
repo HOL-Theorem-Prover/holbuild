@@ -22,7 +22,7 @@ structure HolbuildPlannedDependencies :> sig
   val preload_inputs : t -> {project : (string * string) list, loads : HolbuildBuildExecBase.theory_load list}
   val restore : t -> unit
   val restore_final : t -> HolbuildBuildPlan.node -> unit
-  val await_final : t -> HolbuildBuildPlan.node -> unit
+  val await_final : t -> HolbuildBuildPlan.node -> Time.time
   val restored : t -> bool
   val materialize : t -> HolbuildBuildPlan.node -> HolbuildBuildExecProofSetup.checkpoint_policy ->
     HolbuildBuildExecTheoryCache.theory_cache_restore
@@ -47,7 +47,7 @@ struct
   type t =
     {all : Plan.node list, late : late, pipelined : bool,
      preload_inputs : unit -> {project : (string * string) list, loads : HolbuildBuildExecBase.theory_load list},
-     restore : unit -> unit, restore_final : Plan.node -> unit, await_final : Plan.node -> unit,
+     restore : unit -> unit, restore_final : Plan.node -> unit, await_final : Plan.node -> Time.time,
      restored : unit -> bool, materialize : Plan.node -> Proof.checkpoint_policy -> Cache.theory_cache_restore,
      parents_match : Deps.t option -> (string * string) list -> bool,
      verify_parents : Deps.t option -> Plan.node -> string -> unit}
@@ -135,7 +135,13 @@ struct
           val key = input_key dep
           fun final (Control.ParentFinal key') = if key' = key then SOME () else NONE
             | final _ = NONE
-        in Control.await control final end
+        in
+          case Control.take control final of
+              SOME () => Time.zeroTime
+            | NONE =>
+                let val timer = Timer.startRealTimer ()
+                in Control.await control final; Timer.checkRealTimer timer end
+        end
       val deps_restored = ref false
       fun restore_deps () =
         if !deps_restored then ()
@@ -144,7 +150,7 @@ struct
           else
             case #kind (Plan.source_of dep) of
                 HolbuildSourceIndex.TheoryScript =>
-                  if named_late dep then (await_final dep; restore false dep) else restore true dep
+                  if named_late dep then (ignore (await_final dep); restore false dep) else restore true dep
               | HolbuildSourceIndex.Sig => lock project dep (fn () => Actions.build_sml_like plan dep ".ui")
               | HolbuildSourceIndex.Sml => lock project dep (fn () => Actions.build_sml_like plan dep ".uo"))
           deps;

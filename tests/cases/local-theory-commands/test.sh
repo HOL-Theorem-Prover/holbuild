@@ -1978,6 +1978,22 @@ def assert_need_sent_once(events):
         verdict, = [event for event in events if event["type"] == "verdict"]
         assert verdict["timings"]["modstoremissn"] == len(need["modules"]) > 0, events
 
+def release_after_marker(process, send, directory, pattern, message):
+    while next(directory.glob(pattern), None) is None:
+        assert process.poll() is None, (pattern, process.returncode)
+        time.sleep(0.02)
+    # Hold the parent message after the child reaches the measured phase.
+    try:
+        process.wait(timeout=0.25)
+    except subprocess.TimeoutExpired:
+        send(message[0], **message[1])
+    else:
+        raise AssertionError((pattern, process.returncode))
+
+def release_after_finalized(key, process, send):
+    release_after_marker(process, send, Path(".holbuild/stage"),
+                         f"{key}.spec*/**/holbuild-outline/finalized", final_parent)
+
 final_parent = ("parent_final", {"input_key": parent})
 if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
     outline_key = hashlib.sha256(f"holbuild-outline-v1\n{parent}\n".encode()).hexdigest()
@@ -2070,6 +2086,18 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
         assert handed_off[-1][field] == events[-1][field], (handed_off, events)
     assert middle_path.read_bytes() == published
 
+    def hold_outline_and_final(process, send):
+        release_after_marker(process, send, Path(".holbuild/run-theory"),
+                             "*/ahead/waiting-ParentTheory", early_outline)
+        release_after_finalized(middle, process, send)
+
+    middle_path.unlink()
+    code, delayed, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
+                                     on_start=hold_outline_and_final)
+    assert code == 0 and event_types(delayed)[-2:] == ["verdict", "outputs"], (delayed, details)
+    assert 0 < delayed[-2]["timings"]["loadparentwait"] <= delayed[-2]["timings"]["holload"], delayed
+    assert delayed[-2]["timings"]["finalswait"] > 0, delayed
+
     code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
                                     early=(final_parent,))
     assert code == 0 and event_types(events).count("deps_loaded") == 1, (events, details)
@@ -2109,6 +2137,15 @@ code, events, details = streamed("OrderedTheory", ordered["input_key"], "--late-
 assert code == 0 and event_types(events)[-1] == "outputs", (events, details)
 assert "Parent" not in {entry["name"] for entry in events[-1]["cutoff"]["dat_parents"]}
 if ordered["pipeline"]:
+    timings = events[-2]["timings"]
+    assert "finalswait" not in timings and "loadparentwait" not in timings, events
+    (cache / "actions" / ordered["input_key"] / "manifest").unlink()
+    code, delayed, details = streamed("OrderedTheory", ordered["input_key"], "--late-parent", "ParentTheory",
+                                     on_start=lambda process, send: release_after_finalized(
+                                         ordered["input_key"], process, send))
+    assert code == 0 and event_types(delayed)[-2:] == ["verdict", "outputs"], (delayed, details)
+    assert delayed[-2]["timings"]["finalswait"] > 0 and "loadparentwait" not in delayed[-2]["timings"], delayed
+
     outline_seen = temp / "ordered-outline-seen"
     ordered_script.write_text(ordered_script.read_text().replace("val _ = export_theory ();", f"""Theorem writes_rewrites: T
 Proof
