@@ -42,6 +42,8 @@ structure HolbuildReplay : sig
      may_save : HolbuildBuildExecSharedCheckpoints.Checked.record option -> bool, from_start : bool,
      kept : unit -> 'a kept option} ->
     (launch -> 'a) -> 'a
+  (* The point line HOL last wrote for a replay in this directory. *)
+  val last_point : string -> string option
   type saved = {replay_us : LargeInt.int, save_us : LargeInt.int}
   datatype preparation = Finished | Unused | Stopped
   (* Saves the contexts an accepted check left out, until the saves have taken
@@ -187,6 +189,14 @@ fun from_dependencies ({with_dependencies, ...} : 'a kept) run start =
 
 fun from_script_start modules = {boundary = 0, restored = [], deps_heap = NONE, modules = modules}
 
+fun points_in directory = Path.concat (directory, "points")
+
+fun last_point directory =
+  case rev (Base.probe_handles (Base.read_probe_sidecar (Path.concat (points_in directory, Base.probe_handles_file))
+              Base.proof_log_footer_limit Base.proof_log_footer_overflow)) of
+      line :: _ => SOME line
+    | [] => NONE
+
 fun to_locations check tc (staged as {stage, store, action, policy, source, source_hash, analysis, ...} : staged) identity
       {directory, locations, placeholders, statement, save_points, save_before, may_save, from_start, kept} launch =
   let
@@ -195,18 +205,22 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
       case place of Request.End => ()
       | _ => if List.exists (fn (start, _) => start = location_limit source place) (#spans declarations)
              then () else raise Stale) locations
-    val points = Path.concat (directory, "points")
+    val points = points_in directory
     val _ = write_config policy staged points identity
     val setup = Path.concat (directory, "location.sml")
     val opened = opened_point (statement ())
     val ready = "HolbuildCallEntry.replay_ready (HolbuildProbePoints.parents ())"
     fun save_code NONE = "NONE"
       | save_code (SOME {statement_hash}) =
-          let
-            val hash = case statement_hash of NONE => "NONE" | SOME sha => "(SOME " ^ TC.sml_string sha ^ ")"
+          let fun bound text = "(SOME " ^ TC.sml_string text ^ ")"
           in
-            "(case location of HolbuildProbePoints.Before start => SOME (HolbuildProbePoints.save_before start " ^
-            hash ^ ") | _ => NONE)"
+            case locations of
+                [place as Request.Visit {declaration, ...}] =>
+                  "(SOME (HolbuildProbePoints.save_before " ^ Int.toString declaration ^ " " ^
+                  bound (location_code place) ^ "))"
+              | _ =>
+                  "(case location of HolbuildProbePoints.Before start => SOME (HolbuildProbePoints.save_before start " ^
+                  getOpt (Option.map bound statement_hash, "NONE") ^ ") | _ => NONE)"
           end
     fun write_setup before_save = Base.write_text setup
       ("val _ = HolbuildProbePoints.install_replay {locations = [" ^

@@ -260,7 +260,7 @@ fun with_child_tree dir lease launch =
 datatype retry = Full of Replay.retry | Restore
 datatype attempt = Answer of ending | Retry of retry
 
-fun serve stop dir channel deliver report report_error {fallback, refusal}
+fun serve stop dir channel deliver report report_error {fallback, refusal, place}
       (validation : Replay.validation option) {retry_restore, loaded} oom_before admitted reap_writers (process, reap) =
   let
     val output_closed = ref false
@@ -345,6 +345,7 @@ fun serve stop dir channel deliver report report_error {fallback, refusal}
           [name, hash] => (name, hash)
         | _ => raise Fail "invalid parents of a replayed place"
     val rejected_place = ref false
+    val reached = ref NONE
     fun retry_with next = (rejected_place := true; retry := SOME next; answer_child false)
     fun parents_changed () =
       if before_result () andalso isSome missing_dependency then retry_with (Full Replay.FromStart)
@@ -368,7 +369,8 @@ fun serve stop dir channel deliver report report_error {fallback, refusal}
                 (finished (if fallback andalso not (!replayed) then Fallback (kind, why) else Failed why);
                  reject_place ())
             | NONE =>
-                (Option.app (fn start =>
+                (reached := place ();
+                 Option.app (fn start =>
                    let val now = Time.now ()
                    in phase "call-replay" start now;
                       last_mark := now;
@@ -482,8 +484,9 @@ fun serve stop dir channel deliver report report_error {fallback, refusal}
           in
             (case ending of
                  Fallback _ => ()
-               | Refused name => (record_replay ending; deliver "refused" name)
-               | _ => record_replay ending);
+               | Unavailable _ => record_replay ending
+               | _ => (record_replay ending; Option.app (deliver "place") (!reached)));
+            (case ending of Refused name => deliver "refused" name | _ => ());
             report ending
               {restored = !restored, keep_before = not (!rejected_place), tickets = rev (!before_tickets),
                cutoff = (case !stopping of SOME (_, until) => Time.- (until, stop_grace)
@@ -529,7 +532,7 @@ fun admit stop launch =
     handle e => (if !waiting then record "fail" (Time.now ()) else (); raise e)
   end
 
-val any_arrival = {fallback = false, refusal = fn (_ : arrival) => NONE}
+val any_arrival = {fallback = false, refusal = fn (_ : arrival) => NONE, place = fn () => NONE}
 
 fun start tc request {stop, deadline, begin_before} remote before_admit deliver report report_error prepare =
   let
@@ -902,7 +905,11 @@ fun run_replay {fallback, answered} with_stage request results =
           | Request.Replay (replay as {locations, ...}) =>
               with_stage check replay (fn tc => fn refusal => fn prepare =>
                 start tc request {stop = stop, deadline = deadline, begin_before = begin_before} NONE ignore deliver report report_error
-                  (fn dir => fn run => prepare dir (run_launch {fallback = fallback, refusal = refusal} NONE locations run))))
+                  (fn dir => fn run =>
+                    let
+                      fun place () =
+                        case locations of [Request.Visit _] => HolbuildReplay.last_point dir | _ => NONE
+                    in prepare dir (run_launch {fallback = fallback, refusal = refusal, place = place} NONE locations run) end)))
   end
 
 fun run_fleet toolchain spec request (fleet : fleet) =

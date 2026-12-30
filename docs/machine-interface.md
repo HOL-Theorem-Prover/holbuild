@@ -541,6 +541,7 @@ The results file is a sequence of frames. Each is a line `TAG LENGTH`, then exac
 | `candidate`, `checked` | a result. At a point of a scan, it is JSON with `text` and `provenance` |
 | `saved` | the handle of a state saved on the way |
 | `replay-us` | microseconds spent getting to the point |
+| `place` | only from `run-theory`: the step or hole it [stopped at](#calls-without-a-saved-state) |
 | `refused` | an earlier theorem whose proof failed on the way |
 | `status` | how it ended; always last in a results file |
 
@@ -596,8 +597,13 @@ with `location`, and has no `action` or `attempt`. Its `file` and `deps`, and
 that checked the script. Give the same `--tool-cache-dir` and `--scratch-input` as in that
 run, and the same environment: a saved state keeps what the script has read from it.
 
-After the answer, the call saves the state before each `before` place in `DIR`, for
-later calls there:
+For a `step` or `hole`, or a handle without a saved state, a frame `place` before `status`
+has the [handle](#probe-points) of the point where the function ran, with `state=none`. It
+tells the step's path, visit and goals when you named it by a span. There is none if the
+call didn't get there, or if it ends as `unavailable`.
+
+After the answer, the call saves the state at that point, or before each `before` place,
+in `DIR` for later calls there:
 
 - Its handle comes in a `saved` frame after `phases`. `status` and `phases` don't wait
   for it, so the results are complete once you have read them. The process ends when the
@@ -606,8 +612,9 @@ later calls there:
   can't be saved, or its frame not written whole, the frame is missing and nothing else
   changes.
 - The handle has only `kind`, `decl_start`, `file`, `deps`, `runtime`, `point`, `gen` and
-  `state`, so that a pipe takes the frame in one write. The descriptor must be a pipe, or a
-  file that is written at its end: others get no such frame.
+  `state`, so that a pipe takes the frame in one write. Its `kind` is `before` for every
+  place. The descriptor must be a pipe, or a file that is written at its end: others get no
+  such frame.
 - Use it with [`holbuild call`](#from-a-program-that-starts-calls) and
   `--session-checkpoints DIR`. That call replays nothing. Its function can't open the
   script by its absolute path.

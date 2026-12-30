@@ -52,7 +52,7 @@ Proof
 QED
 SML
 
-# It reads nothing but its parent, so a call before a declaration can keep the state.
+# It reads nothing but its parent, so a call can keep the state at its place.
 cat > src/PlainScript.sml <<'SML'
 Theory Plain
 Ancestors Parent
@@ -66,6 +66,14 @@ Theorem second: T \/ F
 Proof
   simp[]
 QED
+
+Theorem gaps: T /\ (T ==> T \/ F) /\ (F \/ T)
+Proof
+  rpt conj_tac
+  >- cheat
+  >- (strip_tac >> cheat)
+  >- cheat
+QED
 SML
 
 cat > "$tmpdir/compile.sml" <<SML
@@ -73,13 +81,14 @@ use "$SCRIPT_DIR/../../../sml/call_runtime.sml";
 structure ProbeTest =
 struct
 val text = Parse.term_to_string
+fun shown {goal = (_, goal), focused} = (if focused then "" else "-") ^ text goal
 fun loaded module =
   List.exists (fn id => id = #1 (PolyML.SaveState.getModuleInfo module)) (PolyML.SaveState.showLoadedModules ())
 fun await path = if OS.FileSys.access (path, []) then () else (OS.Process.sleep (Time.fromMilliseconds 10); await path)
 fun entry ({goals, statement, arguments, emit} : HolbuildCall.input) =
   (if arguments = "load" then Meta.load "noSuchLib" handle Fail _ => () else ();
    emit {checked = false,
-         text = text (#2 statement) ^ " | " ^ String.concatWith "," (map (text o #2 o #goal) goals) ^
+         text = text (#2 statement) ^ " | " ^ String.concatWith "," (map shown goals) ^
                 (if String.isPrefix "/" arguments then " | " ^ Bool.toString (loaded arguments) else "")};
    if arguments = "fail" then raise Fail "the solver failed" else ();
    if String.isPrefix "await " arguments then await (String.extract (arguments, 6, NONE)) else ())
