@@ -51,19 +51,24 @@ fun slices text =
                     (case split "holbuild end failed tactic top input goal\n" rest of
                          SOME (body, _) => if body = "" then [] else [(1, 1, body)]
                        | NONE => [])
+    (* With goal differences the numbered section starts at goal 2. *)
     fun siblings rest =
-      case after "holbuild goal 1 of " rest of
-          NONE => []
-        | SOME digits =>
-            (case Int.scan StringCvt.DEC Substring.getc digits of
-                 SOME (total, _) =>
-                   let val rows = numbered 1 total rest
-                   in
-                     case top of
-                         [(_, _, body)] => (1, total, body) :: (if null rows then [] else tl rows)
-                       | _ => rows
-                   end
-               | NONE => [])
+      let
+        val first = if Substring.isPrefix "holbuild goal 2 of " rest then 2 else 1
+        val prefix = "holbuild goal " ^ Int.toString first ^ " of "
+        val digits = Substring.triml (size prefix) rest
+      in
+        case Int.scan StringCvt.DEC Substring.getc digits of
+            SOME (total, _) =>
+              let val rows = numbered first total rest
+              in
+                case (top, rows) of
+                    ([(_, _, body)], (1, _, _) :: more) => (1, total, body) :: more
+                  | ([(_, _, body)], _) => (1, total, body) :: rows
+                  | _ => rows
+              end
+          | NONE => top
+      end
   in case all of NONE => top | SOME rest => siblings rest end
 
 end

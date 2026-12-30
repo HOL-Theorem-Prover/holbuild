@@ -103,6 +103,12 @@ for flags in ([], edit, ["--probes-may-follow"]):
         if shape != "early":
             assert set(event["proof_failure"]["notes"][0]) == set(fixture[shape]["proof_failure"]["notes"][0])
 
+two_goals = step.replace("SUC 0 = PRE 0", "(SUC 0 = PRE 0) /\\ (SUC 0 = PRE 0)").replace("ALL_TAC", "CONJ_TAC")
+for mode in ([], ["--goal-differences"]):
+    verdict, _ = run(two_goals, *mode)
+    row = verdict["proof_failure"]
+    assert [(n["sibling_index"], n["sibling_count"]) for n in row["notes"]] == [(1, 2), (2, 2)], row
+
 several = step + step.replace("first", "second") + step.replace("first", "third")
 summary, last = run(several, *scan)
 assert check(summary["proof_failure"]) == check(last["proof_failure"])
