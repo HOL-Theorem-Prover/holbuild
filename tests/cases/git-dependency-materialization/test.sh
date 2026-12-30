@@ -89,6 +89,8 @@ require_grep "package: subdep \[root=$project/.holbuild/src/dep/subdir, manifest
 require_grep "dependency: subdep \[from=dep, path=subdir, manifest=sub.manifest.toml, local=$project/.holbuild/src/dep/subdir, resolved-manifest=$project/sub.manifest.toml" "$tmpdir/context1.log"
 [ "$(dep_rev "$project" dep)" = "$rev1" ]
 require_grep '^one$' "$project/.holbuild/src/dep/value.txt"
+mirror_hash=$(printf %s "$repo" | sha1sum | cut -d' ' -f1)
+require_file "$HOLBUILD_CACHE/git/remotes/$mirror_hash.git/config"
 
 (cd "$project" && "$HOLBUILD_BIN" context) > "$tmpdir/context2.log"
 [ "$(dep_rev "$project" dep)" = "$rev1" ]

@@ -145,6 +145,7 @@ type t =
   { root : string,
     artifact_root : string,
     graph_artifact_root : string,
+    graph_source_root : string,
     manifest : string,
     definition : HolbuildPackageDefinition.t,
     name : string,
@@ -232,7 +233,7 @@ fun parse_local_config root =
   HolbuildLocalConfig.parse root
   handle HolbuildManifestUtil.Error msg => die msg
 
-fun parse_table_at table {manifest, root, artifact_root, graph_artifact_root, local_config} =
+fun parse_table_at table {manifest, root, artifact_root, graph_artifact_root, graph_source_root, local_config} =
   let
     val LocalConfig {overrides, build_excludes, build_exclude_globs, build_jobs, build_tactic_timeout, checkpoint_limit_gb, remote_cache_url, remote_cache_curl_config, gc = _} = local_config
     val {definition, compatibility = _,
@@ -264,6 +265,7 @@ fun parse_table_at table {manifest, root, artifact_root, graph_artifact_root, lo
     { root = root,
       artifact_root = artifact_root,
       graph_artifact_root = graph_artifact_root,
+      graph_source_root = graph_source_root,
       manifest = manifest,
       definition = definition,
       name = name,
@@ -320,7 +322,8 @@ fun parse manifest =
     val root = manifest_root manifest
     val local_config = parse_local_config root
   in
-    parse_at {manifest = manifest, root = root, artifact_root = root, graph_artifact_root = root, local_config = local_config}
+    parse_at {manifest = manifest, root = root, artifact_root = root, graph_artifact_root = root,
+              graph_source_root = root, local_config = local_config}
   end
 
 fun discover () =
@@ -333,7 +336,9 @@ fun discover () =
             val artifact_root' = if artifact_root = "" then root else artifact_root
             val local_config = parse_local_config root
           in
-            parse_at {manifest = manifest, root = root, artifact_root = artifact_root', graph_artifact_root = artifact_root', local_config = local_config}
+            parse_at {manifest = manifest, root = root, artifact_root = artifact_root',
+                      graph_artifact_root = artifact_root', graph_source_root = root,
+                      local_config = local_config}
           end
       | NONE => die ("no " ^ HolbuildManifestUtil.manifest_filenames_text ^
                      " found in --source-dir/current directory or parents")
@@ -569,6 +574,7 @@ fun materialize_dependency shared (project : t) (dep as Dependency {name, source
         else
           let val effective_git = Option.getOpt(override_git (#overrides project) name, git)
           in ignore (HolbuildGitCache.materialize {name = name, git = effective_git, rev = rev,
+                                                   git_root = #graph_source_root project,
                                                    artifact_root = #graph_artifact_root project,
                                                    shared = shared}) end
     | _ => ()
@@ -596,6 +602,7 @@ fun local_dependency_project_with resolution (project : t) (dep as Dependency {n
       Path.concat(Path.concat(Path.concat(#graph_artifact_root project, ".holbuild"), "packages"), name)
     val dep_project = parse_dep {manifest = dep_manifest, root = dep_root, artifact_root = dep_artifact_root,
                                  graph_artifact_root = #graph_artifact_root project,
+                                 graph_source_root = #graph_source_root project,
                                  local_config =
                                    HolbuildLocalConfig.for_dependency
                                      (#local_config project)}

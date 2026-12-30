@@ -82,13 +82,17 @@ fun string_byte_reader text (offset, requested) =
    again and leaving the old mirrors behind, which gc never collects. *)
 fun url_hash git = SHA1_ML.sha1String (string_byte_reader git) 0
 
-fun cache_remote_dir git =
+fun relative_git_path git =
+  let val first_component = Substring.takel (fn c => c <> #"/") (Substring.full git)
+  in git <> "" andalso not (Path.isAbsolute git) andalso not (Substring.isSubstring ":" first_component) end
+
+fun cache_remote_dir source =
   let
     val root = cache_root ()
     val remotes = Path.concat(Path.concat(root, "git"), "remotes")
   in
     ensure_dir remotes;
-    Path.concat(remotes, url_hash git ^ ".git")
+    Path.concat(remotes, url_hash source ^ ".git")
   end
 
 fun holder_text path =
@@ -166,16 +170,21 @@ fun has_commit remote rev = (ignore (verify_commit remote rev); true) handle Err
 (* Returns the bare mirror of git and the commit rev names in it. The mirror
    is shared by every project under the cache root, so creating it and
    fetching into it are serialized per mirror. *)
-fun ensure_commit git rev =
+fun ensure_commit git_root git rev =
   let
-    val remote = cache_remote_dir git
+    (* Resolve symlinks in the project root before naming the mirror. Keep ".."
+       in the dependency path for the filesystem to resolve during the clone. *)
+    val source =
+      if relative_git_path git then Path.concat(FS.fullPath git_root, git)
+      else git
+    val remote = cache_remote_dir source
   in
     if path_exists remote andalso has_commit remote rev then ()
     else
       with_lock (remote ^ ".lock")
         (fn () =>
             (HolbuildOffline.require_online ("fetch dependency revision " ^ rev);
-             if path_exists remote then () else clone_remote git remote;
+             if path_exists remote then () else clone_remote source remote;
              if has_commit remote rev then ()
              else
                let val command = HolbuildOffline.git_command () ^ " -C " ^ quote remote ^ " fetch origin " ^ quote rev
@@ -229,10 +238,10 @@ fun touch_last_used k =
   HolbuildFileUtil.write_text (last_used_path k) "" handle IO.Io _ => ()
 
 (* Runs under the key's lock. *)
-fun create_checkout git rev k =
+fun create_checkout acquire_commit k =
   let
     val dir = checkout_dir k
-    val (remote, commit) = ensure_commit git rev
+    val (remote, commit) = acquire_commit ()
     val tmp = dir ^ ".tmp-" ^ HolbuildFileLock.current_pid_text ()
     val index = HolbuildTempPath.temporary "checkout-index"
     val git_tree = "GIT_INDEX_FILE=" ^ quote index ^ " " ^ HolbuildOffline.git_command () ^
@@ -258,7 +267,7 @@ fun lease_checkout k =
 (* The shared checkout of dependency name (git at rev), made if missing (or
    collected), leased by this process and marked used. Offline, a missing
    checkout is not made. *)
-fun shared_checkout name git rev =
+fun shared_checkout name git rev acquire_commit =
   let
     val k = checkout_key git rev
     val dir = checkout_dir k
@@ -266,7 +275,7 @@ fun shared_checkout name git rev =
       if HolbuildFileUtil.is_dir dir then ()
       else
         (HolbuildOffline.require_online ("materialize dependency " ^ name ^ " at " ^ rev);
-         create_checkout git rev k)
+         create_checkout acquire_commit k)
   in
     if lease_checkout k then () else with_lock (checkout_lock_path k) create;
     touch_last_used k;
@@ -396,10 +405,11 @@ fun warn_fallback msg =
 (* Makes .holbuild/src/<name> hold git at rev. A private materialization
    copies an available shared checkout and otherwise clones from the mirror.
    A private checkout already at rev is kept either way. *)
-fun materialize {name, git, rev, artifact_root, shared} =
+fun materialize {name, git, rev, git_root, artifact_root, shared} =
   let
     val _ = validate_name name
     val _ = validate_rev rev
+    fun acquire_commit () = ensure_commit git_root git rev
     val holbuild_dir = Path.concat(artifact_root, ".holbuild")
     val src_root = Path.concat(holbuild_dir, "src")
     val dest = Path.concat(src_root, name)
@@ -417,7 +427,7 @@ fun materialize {name, git, rev, artifact_root, shared} =
             let
               val t =
                 if not shared then NONE
-                else SOME (shared_checkout name git rev)
+                else SOME (shared_checkout name git rev acquire_commit)
                      handle Error msg => (warn_fallback msg; NONE)
                           | OS.SysErr (msg, _) => (warn_fallback msg; NONE)
             in
@@ -446,7 +456,7 @@ fun materialize {name, git, rev, artifact_root, shared} =
     fun clone tmp =
       let
         val _ = HolbuildOffline.require_online ("materialize dependency " ^ name ^ " at " ^ rev)
-        val (remote, commit) = ensure_commit git rev
+        val (remote, commit) = acquire_commit ()
       in
         run (HolbuildOffline.git_command () ^ " clone " ^ quote remote ^ " " ^ quote tmp);
         run (HolbuildOffline.git_command () ^ " -C " ^ quote tmp ^ " checkout --detach " ^ quote commit);
