@@ -3651,6 +3651,8 @@ async def test_optional_before_tail_preserves_only_an_accepted_terminal_result(
         *frames, tail = await follow(http, str(claim.call_id))
         assert tail["outcome"] == outcome
         assert [row["frame"]["kind"] for row in frames] == (["candidate", "saved"] if saved else ["candidate"])
+        if outcome != "failed":
+            assert {"call-worker", "call-release", "call-driver", "call-teardown"} <= tail["phase_ms"].keys()
         assert sweep_can_lock(named_family_lease(tmp_path, request)) is not saved
     finally:
         await asyncio.to_thread(pins.close)

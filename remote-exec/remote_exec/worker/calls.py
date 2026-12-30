@@ -143,6 +143,7 @@ class _Attempt:
         self.cancelled = False
         self.claimed = time.monotonic()
         self.spans: dict[str, int] = {}
+        self.ended: float | None = None
         received = now_us()
         deadline_us = claim.edit_deadline_us(received)
         wall = claim.wall_s if deadline_us is None else (deadline_us - received) / 1_000_000
@@ -309,6 +310,7 @@ class _Attempt:
             self.edit_ready = True
 
     def terminal(self, status: bytes) -> FinishOutcome:
+        self.ended = time.monotonic()
         match status.split(b" ", 1):
             case [b"completed"]:
                 return "done"
@@ -543,6 +545,8 @@ def _drive(
             spawned = time.monotonic()
             outcome = _run_bridge(listener, driver.process, lease, attempt, cooperate_dir, heap, release_tail)
         attempt.span("call-driver", spawned)
+        if attempt.ended is not None:
+            attempt.span("call-teardown", attempt.ended)
         if outcome == "done" and previous_source is None:
             attempt.phase_ms = _call_phases(timing)
         return outcome

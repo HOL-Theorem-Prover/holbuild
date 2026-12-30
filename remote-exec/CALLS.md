@@ -136,7 +136,10 @@ Within `call-driver`, a saved-point call records these consecutive phases:
 `call-solve`, `call-exit`, `call-report`, `call-reap` and `call-remove`.
 `call-first-result`, `call-last-result` and `call-deliver-result` overlap
 them: the last totals the time spent relaying result frames and acknowledging
-them to HOL.
+them to HOL. So does `call-teardown`, from the driver's terminal status to its
+exit. Of the interval from `last_claimed_at` to the action's `finished_at`,
+what `call-worker` doesn't cover is the claim's response and the finish's
+request in transit.
 An older attempt can still append a complete frame after the terminal line.
 Use collection to learn whether any such frames have committed.
 
