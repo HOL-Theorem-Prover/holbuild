@@ -908,7 +908,9 @@ fun run_replay {fallback, answered} with_stage request results =
                   (fn dir => fn run =>
                     let
                       fun place () =
-                        case locations of [Request.Visit _] => HolbuildReplay.last_point dir | _ => NONE
+                        case locations of
+                            [visit as Request.Visit _] => SOME (Request.reached_line visit (HolbuildReplay.last_point dir))
+                          | _ => NONE
                     in prepare dir (run_launch {fallback = fallback, refusal = refusal, place = place} NONE locations run) end)))
   end
 

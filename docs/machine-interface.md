@@ -599,8 +599,9 @@ run, and the same environment: a saved state keeps what the script has read from
 
 For a `step` or `hole`, or a handle without a saved state, a frame `place` before `status`
 has the [handle](#probe-points) of the point where the function ran, with `state=none`. It
-tells the step's path, visit and goals when you named it by a span. There is none if the
-call didn't get there, or if it ends as `unavailable`.
+tells the step's path, visit and goals when you named it by a span. It then also has that
+span and visit as `asked_span` and `asked_visit`, and as a `handle` it gets to the same
+point. There is none if the call didn't get there, or if it ends as `unavailable`.
 
 After the answer, the call saves the state at that point, or before each `before` place,
 in `DIR` for later calls there:

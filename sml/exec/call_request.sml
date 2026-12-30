@@ -22,6 +22,8 @@ structure HolbuildCallRequest : sig
   val probe_point : string -> point
   (* What a call needs of a saved state's handle, short enough for one write to any pipe. *)
   val short_handle : string -> string
+  (* The point line HOL wrote at a location, as a handle that finds the location again. *)
+  val reached_line : location -> string -> string
   val family : target -> string
   val parse : string -> t
 end =
@@ -169,6 +171,12 @@ fun location "end" = End
                                     | _ => raise Error ("invalid proof point kind: " ^ kind)}
         | _ => raise Error ("invalid replay location: " ^ text)
 
+(* A replay to a step's path can see another span than one to its bytes, and also gives the solver
+   the goals that the step doesn't work on. *)
+fun reached_line (Visit {address = SourceSpan (first, last), visit, ...}) line =
+      line ^ "\tasked_span=" ^ Int.toString first ^ "-" ^ Int.toString last ^ "\tasked_visit=" ^ Int.toString visit
+  | reached_line _ line = line
+
 fun parse_target fields =
   let
     val file = hash (required fields "file")
@@ -218,9 +226,13 @@ fun parse_target fields =
                   | "failed" => FailedVisit
                   | "step" => Step
                   | other => raise Error ("invalid replay handle kind: " ^ other)
+                val (address, visit) =
+                  case optional handle_fields "asked_span" of
+                      SOME span => (address "-" span, field "asked_visit")
+                    | NONE => (address (field "path") (field "span"), field "visit")
               in
-                replay (origin handle_fields (optional handle_fields "attempt")) [Visit {declaration = offset (field "decl_start"), address = address (field "path") (field "span"),
-                               visit = natural "visit" (field "visit"), kind = kind}]
+                replay (origin handle_fields (optional handle_fields "attempt")) [Visit {declaration = offset (field "decl_start"), address = address,
+                               visit = natural "visit" visit, kind = kind}]
               end
           end
       | (NONE, _ :: _) =>

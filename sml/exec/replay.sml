@@ -43,7 +43,7 @@ structure HolbuildReplay : sig
      kept : unit -> 'a kept option} ->
     (launch -> 'a) -> 'a
   (* The point line HOL last wrote for a replay in this directory. *)
-  val last_point : string -> string option
+  val last_point : string -> string
   type saved = {replay_us : LargeInt.int, save_us : LargeInt.int}
   datatype preparation = Finished | Unused | Stopped
   (* Saves the contexts an accepted check left out, until the saves have taken
@@ -192,10 +192,22 @@ fun from_script_start modules = {boundary = 0, restored = [], deps_heap = NONE, 
 fun points_in directory = Path.concat (directory, "points")
 
 fun last_point directory =
-  case rev (Base.probe_handles (Base.read_probe_sidecar (Path.concat (points_in directory, Base.probe_handles_file))
-              Base.proof_log_footer_limit Base.proof_log_footer_overflow)) of
-      line :: _ => SOME line
-    | [] => NONE
+  let
+    val (fd, info) = HolbuildFileUtil.open_regular_fd (Path.concat (points_in directory, Base.probe_handles_file))
+    fun ending_at stop later =
+      let
+        val start = Position.max (0, stop - 65536)
+        val _ = Posix.IO.lseek (fd, start, Posix.IO.SEEK_SET)
+        val chunk = Byte.bytesToString (Posix.IO.readVec (fd, Position.toInt (stop - start)))
+        val (earlier, text) = Substring.splitr (fn c => c <> #"\n") (Substring.full chunk)
+        val parts = text :: later
+      in
+        if start = 0 orelse not (Substring.isEmpty earlier) then Substring.concat parts else ending_at start parts
+      end
+  in
+    (ending_at (Posix.FileSys.ST.size info - 1) [] before Posix.IO.close fd)
+    handle e => ((Posix.IO.close fd handle OS.SysErr _ => ()); raise e)
+  end
 
 fun to_locations check tc (staged as {stage, store, action, policy, source, source_hash, analysis, ...} : staged) identity
       {directory, locations, placeholders, statement, save_points, save_before, may_save, from_start, kept} launch =

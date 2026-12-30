@@ -74,6 +74,16 @@ Proof
   >- (strip_tac >> cheat)
   >- cheat
 QED
+
+Theorem list_step: T /\ T
+Proof
+  CONJ_TAC >>> ROTATE_LT 1 >>> ALLGOALS (ACCEPT_TAC TRUTH)
+QED
+
+Theorem each_goal: T /\ (T ==> T)
+Proof
+  CONJ_TAC >> TRY (ACCEPT_TAC TRUTH) >> DISCH_TAC >> ACCEPT_TAC TRUTH
+QED
 SML
 
 cat > "$tmpdir/compile.sml" <<SML
@@ -107,3 +117,6 @@ fi
 python3 "$SCRIPT_DIR/check.py" "$HOLBUILD_BIN" "$tmpdir" "$("$HOLBUILD_BIN" buildhol)"
 poly --script "$SCRIPT_DIR/late-room.sml" > "$tmpdir/late-room.log" 2>&1 || { cat "$tmpdir/late-room.log" >&2; exit 1; }
 require_grep "late-room-left-out" "$tmpdir/late-room.log"
+poly --script "$SCRIPT_DIR/last-point.sml" "$tmpdir/last-point" > "$tmpdir/last-point.log" 2>&1 ||
+  { cat "$tmpdir/last-point.log" >&2; exit 1; }
+require_grep "last-point-read" "$tmpdir/last-point.log"

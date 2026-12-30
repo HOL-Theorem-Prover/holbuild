@@ -266,12 +266,12 @@ for where in ("warm", "cold"):
         assert reopen(point) == [("candidate", "T | ")]
 
 
-def step(run: Run, theorem: str, tactic: str) -> str:
-    """Names the first run of a tactic by its bytes in the proof."""
+def step(run: Run, theorem: str, tactic: str, visit: int = 1) -> str:
+    """Names a run of a tactic by its bytes in the proof."""
     text = run.text.encode()
     declaration = text.index(f"Theorem {theorem}:".encode())
     start = text.index(tactic.encode(), declaration) - (text.index(b"Proof", declaration) + len(b"Proof\n  "))
-    return f"location=step {declaration} - {start}-{start + len(tactic)} 1"
+    return f"location=step {declaration} - {start}-{start + len(tactic)} {visit}"
 
 
 # So does a call at a step or a hole, which also tells where it stopped. Later holes don't change that.
@@ -302,10 +302,19 @@ for where in ("warm", "cold"):
     assert len(kept_points) == 4, kept_points
 
 # The line of the place is a handle without a state, so it names the place too.
-write_request(plain, gap)
-line, = [text for tag, text in call(plain, "warm", "completed") if tag == "place"]
-write_request(plain, f"handle={line}")
-assert place(call(plain, "warm", "completed"))["path"] == first_gap["path"] and len(saved()) == 1
+for location, goal in (
+    (gap, gap_result),
+    (step(plain, "gaps", "strip_tac"), f"{whole} | T ⇒ T ∨ F"),
+    (step(plain, "list_step", "ALLGOALS (ACCEPT_TAC TRUTH)"), "T ∧ T | T,T"),
+    (step(plain, "each_goal", "ACCEPT_TAC TRUTH", 2), "T ∧ (T ⇒ T) | T ⇒ T"),
+):
+    write_request(plain, location)
+    frames = call(plain, "warm", "completed")
+    assert records(frames) == [goal], frames
+    line, = [text for tag, text in frames if tag == "place"]
+    write_request(plain, f"handle={line}")
+    again = call(plain, "warm", "completed")
+    assert records(again) == [goal] and place(again) == point_fields(line) and len(saved()) == 1, (line, again)
 
 # A place the proof doesn't get to has no line and no state.
 write_request(plain, gap.removesuffix("1") + "2")
