@@ -114,6 +114,17 @@ link=$(readlink "$git_project/.holbuild/src/git_leaf")
 [[ $link == *-"$git_leaf_rev"-v2 ]]
 grep -Fx "package-cache-checkout: git_leaf $link" "$git_log"
 
+# A path with a colon after a slash is local to Git. Its materialized checkout
+# is still usable when the next invocation starts in a subdirectory.
+mkdir -p "$git_project/mirrors" "$git_project/src"
+ln -s "$git_leaf" "$git_project/mirrors/local:leaf"
+export GIT_LEAF_OVERRIDE=mirrors/local:leaf
+(cd "$git_project" && "$HOLBUILD_BIN" context) > "$git_log"
+link=$(readlink "$git_project/.holbuild/src/git_leaf")
+(cd "$git_project/src" && "$HOLBUILD_BIN" --offline context) > "$git_log"
+grep -Fx "package-cache-checkout: git_leaf $link" "$git_log"
+unset GIT_LEAF_OVERRIDE
+
 transitive=$tmpdir/transitive
 make_project_dir "$transitive" transitive "
 [dependencies.hol]

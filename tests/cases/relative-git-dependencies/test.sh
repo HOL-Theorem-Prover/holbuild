@@ -18,16 +18,35 @@ for fixture in first second; do
   rev=$(init_git_repo "$support")
 
   write_simple_project "$project" project
-  cat >> "$project/holproject.toml" <<TOML
+  declaring=$project
+  ancestor=Support
+  proof="ACCEPT_TAC SupportTheory.${fixture}_ready"
+  if [[ $fixture == second ]]; then
+    declaring=$tmpdir/$fixture/library
+    write_simple_project "$declaring" library
+  fi
+  cat >> "$declaring/holproject.toml" <<TOML
 
 [dependencies.support]
 git = "../support"
 rev = "$rev"
 TOML
-  write_action_theorem "$project" Main Support ready "ACCEPT_TAC SupportTheory.${fixture}_ready"
+  if [[ $fixture == second ]]; then
+    write_action_theorem "$declaring" Library Support wrapped_ready "$proof"
+    ancestor=Library
+    proof="ACCEPT_TAC LibraryTheory.wrapped_ready"
+    library_rev=$(init_git_repo "$declaring")
+    cat >> "$project/holproject.toml" <<TOML
+
+[dependencies.library]
+git = "../library"
+rev = "$library_rev"
+TOML
+  fi
+  write_action_theorem "$project" Main "$ancestor" ready "$proof"
 
   (cd "$project" && "$HOLBUILD_BIN" build -j1 MainTheory)
   checkout=$(readlink "$project/.holbuild/src/support")
-  (cd "$project/src" && "$HOLBUILD_BIN" context) > "$tmpdir/$fixture.log"
+  (cd "$project/src" && "$HOLBUILD_BIN" --offline context) > "$tmpdir/$fixture.log"
   grep -Fx "package-cache-checkout: support $checkout" "$tmpdir/$fixture.log"
 done

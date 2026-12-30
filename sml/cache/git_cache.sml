@@ -77,16 +77,6 @@ fun string_byte_reader text (offset, requested) =
   let val count = Int.max(0, Int.min(requested, size text - offset))
   in (Byte.stringToBytes (String.substring(text, offset, count)), offset + count) end
 
-fun resolve_git {root, git} =
-  let
-    val first_component = Substring.takel (fn c => c <> #"/") (Substring.full git)
-  in
-    (* Git treats a colon before the first slash as URL syntax. *)
-    if git = "" orelse Path.isAbsolute git orelse
-       Substring.isSubstring ":" first_component then git
-    else Path.concat(root, git)
-  end
-
 (* A mirror's name only has to be stable. It stays the SHA-1 of the URL, so
    caches keep the mirrors they have rather than cloning every dependency
    again and leaving the old mirrors behind, which gc never collects. *)
@@ -96,9 +86,16 @@ fun cache_remote_dir git =
   let
     val root = cache_root ()
     val remotes = Path.concat(Path.concat(root, "git"), "remotes")
+    val first_component = Substring.takel (fn c => c <> #"/") (Substring.full git)
+    val source =
+      if git = "" orelse Path.isAbsolute git orelse
+         Substring.isSubstring ":" first_component then git
+      (* A relative origin depends on Git's cwd. Preserve the path components
+         so that ".." still follows filesystem traversal through symlinks. *)
+      else Path.concat(FS.getDir (), git)
   in
     ensure_dir remotes;
-    Path.concat(remotes, url_hash git ^ ".git")
+    Path.concat(remotes, url_hash source ^ ".git")
   end
 
 fun holder_text path =
@@ -213,8 +210,7 @@ fun checkout_trash_dir () = Path.concat(checkouts_dir (), ".trash")
    checkouts they made, so those are never used again, only collected. *)
 fun checkout_key git rev = url_hash git ^ "-" ^ rev ^ "-v2"
 fun checkout_dir k = Path.concat(checkouts_dir (), k)
-fun checkout_path {git, rev} =
-  checkout_dir (checkout_key (resolve_git {root = FS.getDir (), git = git}) rev)
+fun checkout_path {git, rev} = checkout_dir (checkout_key git rev)
 fun last_used_path k = checkout_dir k ^ ".last-used"
 fun usage_lease_path k = Path.concat(checkout_locks_dir (), k ^ ".usage")
 fun checkout_lock_path k = Path.concat(checkout_locks_dir (), k ^ ".lock")
@@ -409,7 +405,6 @@ fun warn_fallback msg =
    A private checkout already at rev is kept either way. *)
 fun materialize {name, git, rev, artifact_root, shared} =
   let
-    val git = resolve_git {root = FS.getDir (), git = git}
     val _ = validate_name name
     val _ = validate_rev rev
     val holbuild_dir = Path.concat(artifact_root, ".holbuild")

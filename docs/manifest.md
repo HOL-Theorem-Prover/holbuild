@@ -67,9 +67,7 @@ rev = "0123456789abcdef0123456789abcdef01234567"
 A dependency is a Git repository at an exact commit, given as 40 lowercase
 hexadecimal digits. Branches, tags and version ranges aren't supported, so a
 build never changes because someone pushed to a dependency. The name in brackets
-must be the `project.name` of the dependency. For a package dependency, a
-relative local Git path is resolved from the directory of the manifest that
-declares it.
+must be the `project.name` of the dependency.
 
 Dependencies bring their own dependencies. If two projects need the same one,
 they must agree on its source and commit. There is exactly one `hol` in a build.
