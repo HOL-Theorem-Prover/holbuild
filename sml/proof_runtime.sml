@@ -1998,12 +1998,12 @@ structure MismatchHints =
 struct
   structure H = TermMismatchHints
   structure Report = HolbuildMismatchReport
-  val rows = ref ([] : (int * hint_failure) list)
+  val retained_rows = ref ([] : (int * hint_failure) list)
   val spent = ref false
 
-  fun reset () = (clear_edit_hints (); rows := []; spent := false)
+  fun reset () = (clear_edit_hints (); retained_rows := []; spent := false)
   fun retain row failure =
-    if row < 64 then Option.app (fn value => rows := (row, value) :: !rows) failure else ()
+    if row < 64 then Option.app (fn value => retained_rows := (row, value) :: !retained_rows) failure else ()
 
   fun kind H.lookalike = "lookalike"
     | kind H.hidden_tyvar = "hidden_tyvar"
@@ -2074,7 +2074,7 @@ struct
           (Settings.timeout_marker ())
 
   fun finish_scan () =
-    let val kept = !rows before rows := []
+    let val kept = !retained_rows before retained_rows := []
     in
       Option.app (fn {dir, ...} => publish (OS.Path.concat (dir, "scan-hints")) (rev kept)) (!scan_config) end
 end
