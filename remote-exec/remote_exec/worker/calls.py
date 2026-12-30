@@ -141,6 +141,8 @@ class _Attempt:
         self.pins = pins
         self.checks_only = checks_only
         self.cancelled = False
+        self.claimed = time.monotonic()
+        self.spans: dict[str, int] = {}
         received = now_us()
         deadline_us = claim.edit_deadline_us(received)
         wall = claim.wall_s if deadline_us is None else (deadline_us - received) / 1_000_000
@@ -160,6 +162,15 @@ class _Attempt:
         self.edit_result_at: float | None = None
         self.edit_ready = False
         self.wall_marker: Path | None = None
+
+    def span(self, name: str, since: float) -> None:
+        self.spans[name] = round((time.monotonic() - since) * 1000)
+
+    def record_spans(self, outcome: FinishOutcome) -> None:
+        """Add the worker's own spans to a completed proof call's phases."""
+        if outcome == "done" and self.claim.previous_source is None:
+            self.span("call-worker", self.claimed)
+            self.phase_ms = {**(self.phase_ms or {}), **self.spans}
 
     def driver_refusal(self, release: str) -> FinishOutcome | None:
         if not RELEASE.fullmatch(release):
@@ -528,7 +539,10 @@ def _drive(
                     scratch_owner.pop_all()
                 return finished
 
+            attempt.span("call-release", attempt.claimed)
+            spawned = time.monotonic()
             outcome = _run_bridge(listener, driver.process, lease, attempt, cooperate_dir, heap, release_tail)
+        attempt.span("call-driver", spawned)
         if outcome == "done" and previous_source is None:
             attempt.phase_ms = _call_phases(timing)
         return outcome
@@ -661,7 +675,9 @@ def _driver(
     heap: int,
     attempt: _Attempt,
 ) -> Generator[_Driver]:
-    if attempt.claim.previous_source is not None:
+    if attempt.claim.previous_source is None:
+        env["HOLBUILD_CALL_SPAWN_US"] = str(now_us())
+    else:
         env["HOLBUILD_REMOTE_EDIT_EXEC_START_US"] = str(now_us())
     process = subprocess.Popen(command, cwd=root, env=env, start_new_session=True, stdin=subprocess.DEVNULL)
     driver = None
@@ -730,6 +746,7 @@ def run_call(
         elif outcome == "done" and attempt.pin_failed:
             outcome = "failed"
         lease.completing.set()
+        attempt.record_spans(outcome)
         try:
             attempt.finish(outcome)
         finally:

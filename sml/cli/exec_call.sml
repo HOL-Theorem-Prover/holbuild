@@ -41,7 +41,7 @@ fun drive maxheap (limit, floor, preparation) spec_digest attempt =
       if is_edit andalso not (isSome preparation) andalso isSome (OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_TRACE")
       then HolbuildStatus.edit_check_timed "exec_call_setup" setup
       else setup ()
-    fun toolchain check : HolbuildToolchain.t =
+    fun toolchain check : HolbuildToolchain.t = HolbuildToolchain.time_phase "call-toolchain" (fn () =>
       let
         val _ = check ()
         val (lines, _) = Inputs.spec_lines "action-text" HolbuildBuildExecRemoteClient.action_spec_header "an ActionSpec" spec
@@ -60,7 +60,7 @@ fun drive maxheap (limit, floor, preparation) spec_digest attempt =
           handle e as HolbuildHolSharedCache.Error _ =>
             if isSome preparation then raise e
             else (check (); HolbuildHolSharedCache.ensure_built_with_kernel (SOME 1) dependency)
-      in {holdir = holdir, maxheap = maxheap, kernel_variant = kernel_variant} end
+      in {holdir = holdir, maxheap = maxheap, kernel_variant = kernel_variant} end)
     fun check channel () =
       if Channel.disconnected channel then raise Error "the call worker disconnected" else ()
     fun edit_check channel =

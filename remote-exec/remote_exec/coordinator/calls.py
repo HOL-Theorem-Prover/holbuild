@@ -7,6 +7,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from time import monotonic
 from typing import Literal
 from uuid import UUID, uuid4, uuid5
 
@@ -39,6 +40,7 @@ from .call_protocol import (
     FollowFrame,
     Outcome,
     PinRelease,
+    SubmitTiming,
     TheoryNotStored,
     TheoryReady,
 )
@@ -63,6 +65,10 @@ _time = TypeAdapter(datetime)
 _token = TypeAdapter(UUID | None)
 _proof_source = TypeAdapter(ProofSource)
 _publication = TypeAdapter(EditPublication)
+
+
+def _ms(start: float, end: float) -> int:
+    return round((end - start) * 1000)
 
 
 @dataclass(frozen=True)
@@ -331,7 +337,9 @@ class CallCoordinator:
         body = request.text.encode()
         digest = sha256(body).hexdigest()
         producer_wait = bool(request.producer_inputs())
+        started = monotonic()
         async with self._turns.enter(call_id), self._engine.begin() as conn:
+            entered = monotonic()
             if (existing := await self._read(conn, call_id)) is not None:
                 return existing.join(digest)
             anchor = await self._anchor(conn, request)
@@ -361,11 +369,19 @@ class CallCoordinator:
             submit_timer = await self._create_carrier(
                 conn, call_id, request, digest, anchor, producer_wait=producer_wait
             )
+            written = monotonic()
+        committed = monotonic()
         if submit_timer is not None:
             submit_timer.submitted(call_id)
         if producer_wait:
             await self.release_producers(call_id)
-        return CallId(call_id=call_id)
+        timing = SubmitTiming(
+            turn_ms=_ms(started, entered),
+            write_ms=_ms(entered, written),
+            commit_ms=_ms(written, committed),
+            producers_ms=_ms(committed, monotonic()),
+        )
+        return CallId(call_id=call_id, timing=timing)
 
     async def _create_carrier(
         self,

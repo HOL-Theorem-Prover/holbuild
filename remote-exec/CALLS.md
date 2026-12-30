@@ -64,7 +64,11 @@ per line.
 - `cores` defaults to one. `limits` is the solver's limit text. `wall`
   is an optional overall solver time limit in positive integer seconds.
 
-A successful submission returns HTTP 201 with `{"call_id":"<uuid>"}`.
+A successful submission returns HTTP 201 with `{"call_id":"<uuid>"}`. A new
+call also carries `timing`: the coordinator's milliseconds for the submission,
+split into `turn_ms` (the wait for the call's turn and a database connection),
+`write_ms` (the database work), `commit_ms` and `producers_ms` (looking up the
+producer files a call names).
 The request's file and dependency digests must match the marked build's
 record for the source attempt. A mismatch or missing record returns HTTP 409
 with `detail: "stale_handle"`. The coordinator checks the record again before
@@ -120,10 +124,19 @@ With an unknown saver the preference window has zero duration.
 When available, `phase_ms` in the tail gives the completing proof call
 attempt's worker phase durations in milliseconds. A phase that occurred
 several times gives the sum of its durations. Older workers can omit these
-timings. Recent drivers record input staging, HOL startup and state loading
-as separate phases. `call-deliver-result` totals the time spent relaying
-result frames and acknowledging them to HOL. The result frames are available
-before the phase summary.
+timings. The result frames are available before the phase summary.
+
+`call-worker` runs from receiving the claim to sending the finish.
+`call-release` (fetching the spec and release, up to starting the driver) and
+`call-driver` (the driver from start to exit) are consecutive parts of it.
+Within `call-driver`, a saved-point call records these consecutive phases:
+`call-setup`, `call-find-state`, `call-wait-save`, `call-pin`,
+`call-toolchain`, `call-inputs`, `call-host-admit`, `call-admit`,
+`call-start-hol`, `call-load-state`, `call-load-modules`, `call-enter`,
+`call-solve`, `call-exit`, `call-report`, `call-reap` and `call-remove`.
+`call-first-result`, `call-last-result` and `call-deliver-result` overlap
+them: the last totals the time spent relaying result frames and acknowledging
+them to HOL.
 An older attempt can still append a complete frame after the terminal line.
 Use collection to learn whether any such frames have committed.
 

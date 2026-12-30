@@ -480,6 +480,7 @@ fun serve stop dir channel deliver report report_error {fallback, refusal}
         fun report_ending value =
           let val ending = replay_failure value
           in
+            Option.app (fn at => phase "call-exit" at (Time.now ())) (!terminal_at);
             (case ending of
                  Fallback _ => ()
                | Refused name => (record_replay ending; deliver "refused" name)
@@ -500,7 +501,8 @@ fun serve stop dir channel deliver report report_error {fallback, refusal}
        Answer (report_error error))
     val outcome = answer () handle e => failed e
   in
-    {outcome = outcome, status = reap_launch (not (null (!before_tickets)))}
+    {outcome = outcome,
+     status = HolbuildToolchain.time_phase "call-reap" (fn () => reap_launch (not (null (!before_tickets))))}
   end
 
 fun environment (request : Request.t) =
@@ -667,7 +669,10 @@ fun start tc request {stop, deadline, begin_before} remote before_admit deliver 
                             validation restore oom_before admitted reap_writers)
                       end)
                   in HolbuildActionSandbox.launch argv launch_child #status end
-                val outcome = finally (fn () => (before_admit dir; #outcome (admit stop launch)))
+                val outcome = finally
+                  (fn () =>
+                    (HolbuildToolchain.time_phase "call-host-admit" (fn () => before_admit dir);
+                     #outcome (admit stop launch)))
                   (fn () => Channel.close channel)
               in
                 case outcome of
@@ -676,7 +681,8 @@ fun start tc request {stop, deadline, begin_before} remote before_admit deliver 
                   | Answer ending => if !restore_failed then raise HolbuildReplay.RestoreFailed else ending
               end
           in
-            finally run_child (fn () => HolbuildRemoveTree.remove_untrusted call_dir)
+            finally run_child (fn () => HolbuildToolchain.time_phase "call-remove"
+              (fn () => HolbuildRemoveTree.remove_untrusted call_dir))
           end
       in prepare dir run_in end
   in finally run (fn () => HolbuildToolchain.time_phase "call-remove"
@@ -723,7 +729,9 @@ fun execute (request : Request.t) worker_deadline lost connect can_write (bridge
     fun check () = require_running stop
     val deliver = connect (isSome o stop)
     val reported = ref false
-    fun report ending = (reported := true; deliver "status" (ending_text ending))
+    fun report ending =
+      (reported := true;
+       HolbuildToolchain.time_phase "call-report" (fn () => deliver "status" (ending_text ending)))
     val begin_before = Option.map (fn {terminal, saved} => fn until => fn ending =>
       let fun emit line = if saved until line then () else raise Ended Limit
       in
@@ -762,6 +770,9 @@ fun execute (request : Request.t) worker_deadline lost connect can_write (bridge
 
 fun requested toolchain spec (request : Request.t) (fleet : fleet option) {check, stop, deadline, deliver, report, report_error, begin_before} =
   let
+    (* The worker stamps the driver's spawn: everything before this is process start, SML load and setup. *)
+    val _ = Option.app (fn spawned => phase "call-setup" (Time.fromMicroseconds spawned) (Time.now ()))
+      (Option.mapPartial LargeInt.fromString (OS.Process.getEnv "HOLBUILD_CALL_SPAWN_US"))
     fun replay {save_points, before_saves} ({file, deps, locations, placeholders, statement, origin} : Request.replay) =
       let
         fun launch remote attempt checkout before_admit load =
