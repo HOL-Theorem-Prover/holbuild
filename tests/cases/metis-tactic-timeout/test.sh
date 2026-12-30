@@ -7,8 +7,9 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
 
-# Steps naming metis or BV_DECIDE_TAC get twice the tactic timeout, or
-# --heavy-tactic-timeout, which reaches a remote worker through one spec line.
+# Steps naming metis, BV_DECIDE_TAC or a search tactic get twice the tactic
+# timeout, or --heavy-tactic-timeout, which reaches a remote worker through one
+# spec line.
 
 tmpdir=$(make_temp_dir)
 server_pid=""
@@ -21,7 +22,7 @@ cat >> "$project/holproject.toml" <<'TOML'
 tactic_timeout = 1.0
 TOML
 
-# Steps naming metis or BV_DECIDE_TAC get 2 s, twice the project's 1 s timeout.
+# Steps naming a long-running tactic get 2 s, twice the project's 1 s timeout.
 cat > "$project/src/MetisScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Metis";
@@ -31,6 +32,10 @@ structure X = struct
   val METIS_TAC = metis_tac;
   val BV_DECIDE_TAC = sleep_tac 1.4;
   val Z3_TAC = ALL_TAC;
+  val AUTO_TAC = sleep_tac 1.4;
+  val FORCE_TAC = sleep_tac 1.4;
+  val AESOP_TAC = sleep_tac 1.4;
+  val BLAST_TAC = sleep_tac 1.4;
 end;
 structure Nested = struct structure M = X; end;
 (* Other work in the same opaque leaf shares the longer budget. *)
@@ -60,8 +65,24 @@ Theorem smt_wins: T
 Proof
   (fn g => (ignore X.metis_tac; ignore X.Z3_TAC; sleep_tac 3.0 g))
 QED
-val _ = export_theory();
 SML
+for tactic in AUTO_TAC FORCE_TAC AESOP_TAC BLAST_TAC; do
+  cat >> "$project/src/MetisScript.sml" <<SML
+Theorem bare_$tactic: T
+Proof
+  $tactic
+QED
+Theorem qualified_$tactic: T
+Proof
+  X.$tactic
+QED
+Theorem reexported_$tactic: T
+Proof
+  Nested.M.$tactic
+QED
+SML
+done
+echo 'val _ = export_theory();' >> "$project/src/MetisScript.sml"
 (cd "$project" && "$HOLBUILD_BIN" build MetisTheory) > "$tmpdir/metis.log" 2>&1 ||
   { cat "$tmpdir/metis.log" >&2; exit 1; }
 require_file "$project/.holbuild/obj/src/MetisTheory.dat"

@@ -171,8 +171,8 @@ fun command_text "build" =
     \      of its first failure. The build still fails and exports no theory.\n\
     \      Cannot be combined with --tool-cache.\n\
     \  --heavy-tactic-timeout SECONDS (default: twice the tactic timeout)\n\
-    \      The timeout of steps calling metis_tac, METIS_TAC or BV_DECIDE_TAC;\n\
-    \      0 leaves them untimed.\n\
+    \      The timeout of steps calling metis_tac, METIS_TAC, BV_DECIDE_TAC,\n\
+    \      AUTO_TAC, FORCE_TAC, AESOP_TAC or BLAST_TAC; 0 leaves them untimed.\n\
     \  --trace-steps\n\
     \  --repl-on-failure\n\
     \  --goal-differences\n\
