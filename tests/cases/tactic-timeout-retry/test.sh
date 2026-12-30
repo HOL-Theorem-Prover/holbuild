@@ -196,6 +196,7 @@ nonfix Plus;
 val (Plus, infix_shadow) = (1, 2);
 val (encoded, (* source-bytes *) other) = (1, 2);
 val (clip_left, (* clipped-comment *) clip_right) = (1, 2);
+val (a, (* clipped-controls *) joined) = (1, 2);
 
 Type timing_num = ``:num``
 Overload timing_zero = ``0:num``
@@ -227,8 +228,10 @@ path = Path(sys.argv[1])
 source = path.read_bytes()
 prefix = b"(clip_left, (* "
 comment = b"x" * (96 - len(prefix)) + "é after the cutoff".encode()
+controls = (("x" * 10 + "\u0085") * 8 + "é after the cutoff").encode()
 path.write_bytes(source.replace(b"source-bytes", b"\xc3\xa9 \xff\r\n\t\xed\xa0\x80")
-                       .replace(b"clipped-comment", comment))
+                       .replace(b"clipped-comment", comment)
+                       .replace(b"clipped-controls", controls))
 PY
 (cd "$tmpdir/timing" && "$HOLBUILD_BIN" build --probes-may-follow TimingTheory) > "$tmpdir/timing.log" 2>&1 ||
   { cat "$tmpdir/timing.log" >&2; exit 1; }
@@ -260,6 +263,7 @@ expected = {
     "Plus": "fun",
     "(Plus, infix_shadow)": "val",
     "(encoded, (* é ? ? *) other)": "val",
+    "(a, (* " + ("x" * 10 + "?") * 8 + "é...": "val",
     "timing_num": "type",
     "timing_zero": "overload",
     "timing_zero_rel": "inductive",

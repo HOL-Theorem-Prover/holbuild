@@ -179,22 +179,28 @@ fun pattern_label source pattern =
     val (start, stop) = AST.expSpan pattern
     val text = String.concatWith " " (String.tokens Char.isSpace (slice source start stop))
     val limit = 100
-    val suffix = if size text > limit then "..." else ""
-    (* Include a full code point even if it crosses the label's byte limit. *)
-    val preview = String.substring (text, 0, Int.min (size text, limit + 4))
-    fun display (UTF8.RB _) = "?"
-      | display (UTF8.CP code) =
-          if code < 32 orelse (127 <= code andalso code <= 159) orelse
-             (0xD800 <= code andalso code <= 0xDFFF)
-          then "?" else UTF8.chr code
-    fun prefix _ [] = []
-      | prefix left (cp :: rest) =
-          let val char = display cp
-          in if size char > left then [] else char :: prefix (left - size char) rest end
-  in
-    if text = "" then NONE
-    else SOME (String.concat (prefix (limit - size suffix) (UTF8.safe_explode preview)) ^ suffix)
-  end
+    val suffix = "..."
+    fun display ((raw, code), _) =
+      {width = size raw,
+       rendered = if code < 32 orelse (127 <= code andalso code <= 159) orelse
+                     (0xD800 <= code andalso code <= 0xDFFF)
+                  then "?" else raw}
+    fun next offset =
+      let val window = String.substring (text, offset, Int.min (4, size text - offset))
+      in Option.map display (UTF8.getChar window)
+         handle UTF8.BadUTF8 _ => SOME {width = 1, rendered = "?"}
+      end
+    fun shortened _ [] = suffix
+      | shortened left (parts as part :: rest) =
+          if left >= size suffix then String.concat (List.revAppend (parts, [suffix]))
+          else shortened (left + size part) rest
+    fun prefix offset left parts =
+      case next offset of
+          NONE => String.concat (rev parts)
+        | SOME {width, rendered} =>
+            if size rendered > left then shortened left parts
+            else prefix (offset + width) (left - size rendered) (rendered :: parts)
+  in if text = "" then NONE else SOME (prefix 0 limit []) end
 
 fun value_name source ({pat, eq, ...} : AST.valbind) =
   let
