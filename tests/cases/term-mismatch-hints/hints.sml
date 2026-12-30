@@ -1,0 +1,125 @@
+val root = valOf (OS.Process.getEnv "HOLBUILD_ROOT");
+fun load name = use (OS.Path.concat (root, "sml/" ^ name ^ ".sml"));
+val _ = List.app load ["sha256", "diagnostic_limits"];
+
+val preparations = ref 0;
+structure term_pp =
+struct
+  open term_pp
+  fun pp_term tmG tyG backend =
+    (preparations := !preparations + 1; term_pp.pp_term tmG tyG backend)
+end;
+val _ = load "term_mismatch_hints";
+
+val modern = Option.isSome (#lookupStruct PolyML.globalNameSpace "HOLFlags");
+val flags = if modern then "HOLFlags" else "Feedback";
+val types = if modern then "PP.types" else "types";
+val setup = TextIO.openString
+  ("fun level () = " ^ flags ^ ".current_trace \"" ^ types ^ "\"; " ^
+   "fun typed run = " ^ flags ^ ".trace (\"" ^ types ^ "\", 1) run (); " ^
+   "fun hide_assumptions run = " ^ flags ^ ".trace (\"Goalstack.howmany_printed_assums\", 0) run (); " ^
+   "fun fvs run = " ^ flags ^ ".trace (\"Goalstack.print_goal_fvs\", 1) run ();");
+val _ = while not (TextIO.endOfStream setup) do PolyML.compiler (fn () => TextIO.input1 setup, []) ();
+
+structure Hints = HolbuildTermMismatchHintsOf
+  (val within = fn _ => fn run => run ()
+   val digest = HolbuildSha256.string_hex
+   val show_types = level);
+open HolKernel Parse boolLib bossLib;
+
+fun require label ok = if ok then () else raise Fail label;
+
+fun display g =
+  let
+    fun render emit = PP.prettyPrint (emit, 100) (goalStack.std_pp_goal g)
+    val parts = ref []
+    val _ = render (fn s => parts := s :: !parts)
+  in {index = 0, total = 0, shown = String.concat (rev (!parts)), render = render} end;
+
+fun scan rows =
+  case Hints.scan {goals = rows, seconds = 0.5} of
+      Hints.Notes notes => notes
+    | Hints.Omitted _ => [];
+
+fun check label fragments g =
+  let
+    val row = display g
+    val notes = scan [row]
+    fun right ({sha256, kind, text, ...} : Hints.note) =
+      kind = Hints.lookalike andalso sha256 = HolbuildSha256.string_hex (#shown row) andalso
+      List.all (fn word => String.isSubstring word text) fragments
+  in
+    require (label ^ ": " ^ #shown row ^ String.concatWith ", " (map #text notes))
+      (List.exists right notes)
+  end;
+
+fun quiet label g = require label (null (scan [display g]));
+
+val a = ``I (ARB:num) = I ARB``;
+val b = ``I (ARB:num list) = I ARB``;
+val _ = temp_overload_on ("f", ``I``);
+val _ = temp_overload_on ("x", ``ARB``);
+val same = ([a], b);
+val _ = check "distinct types" ["f x = f x", "num list", "num"] same;
+val _ = typed (fn () => quiet "types shown" same);
+val _ = check "types off again" ["f x = f x"] same;
+val _ = check "assumptions" ["f x = f x"] ([a, b], boolSyntax.T);
+
+val _ = hide_assumptions (fn () => quiet "omitted assumptions" same);
+val plain = display same;
+val typed_row = typed (fn () => display same);
+val _ = preparations := 0;
+val _ = require "flag change inside one scan"
+  (not (null (scan [plain, {index = 2, total = 2, shown = #shown typed_row,
+    render = fn emit => typed (fn () => #render typed_row emit)}])) andalso !preparations = 2);
+
+val _ = temp_overload_on ("g", ``SUC``);
+val _ = temp_overload_on ("g", ``PRE``);
+val succ = ``SUC n``;
+val pred = ``PRE n``;
+val g : goal = ([], mk_eq (succ, pred));
+val _ = check "two constants" ["g n", "SUC", "PRE"] g;
+val xi = Term.mk_var ("\206\190", Term.type_of (Term.rand succ));
+val _ = check "Unicode" ["g \206\190", "SUC", "PRE"]
+  ([], mk_eq (Term.mk_comb (Term.rator succ, xi), Term.mk_comb (Term.rator pred, xi)));
+val _ = typed (fn () => check "same type" ["SUC", "PRE"] ([], ``SUC 0 = PRE 0``));
+val variable = Term.mk_comb (Term.mk_var ("g", Term.type_of ``SUC``), Term.rand succ);
+val _ = check "constant vs free" ["g n", "free g", "SUC"]
+  ([], mk_eq (succ, variable));
+val _ = quiet "different names" ([], ``(\x:num. x) = (\y:num. y)``);
+val _ = quiet "operator" ([``x + y = 1``], ``p + q = 2``);
+val polymorphic : goal = ([], ``LENGTH [] = 0``);
+val _ = require "hidden" (List.exists (fn {kind, ...} => kind = Hints.hidden_tyvar)
+  (scan [display polymorphic]));
+val _ = typed (fn () => quiet "earlier annotations" ([], ``!z:'a. I z = z``));
+val _ = fvs (fn () => quiet "free variables" ([], ``(h:'a -> bool) y``));
+val _ = Portable.with_flag (Globals.max_print_depth, 1) (quiet "depth") g;
+val {shown, render, ...} = display g;
+fun altered text = {index = 0, total = 0, shown = text, render = render};
+val _ = require "cut" (null (scan [altered (String.substring (shown, 0, 4))]));
+val _ = require "mismatch" (null (scan [altered (shown ^ " ")]));
+val previous = Parse.set_term_printer (fn _ => PP.add_string "custom");
+fun broken _ = raise Fail "replay failed";
+val _ = require "error" (null (scan [altered shown, {index = 2, total = 2, shown = shown, render = broken}]));
+fun interrupted _ = raise Interrupt;
+val _ = require "propagate interrupt"
+  ((ignore (scan [{index = 0, total = 0, shown = shown, render = interrupted}]); false)
+   handle Interrupt => true);
+val _ = require "restore after failure" (Parse.term_to_string succ = "custom");
+val _ = require "custom" (not (null (scan [altered shown])) andalso Parse.term_to_string succ = "custom");
+val _ = ignore (Parse.set_term_printer previous);
+
+val large = display (List.tabulate (50, fn _ => a), b);
+val _ = preparations := 0;
+val start = Time.now ();
+val result = scan [large];
+val ms = Time.toMilliseconds (Time.- (Time.now (), start));
+val _ = print ("50 assumptions: " ^ LargeInt.toString ms ^ " ms, " ^
+               Int.toString (!preparations) ^ " printer preparations\n");
+val _ = require "printer cost" (!preparations = 1 andalso ms < 500 andalso not (null result));
+val _ = require "expression bound" (null (scan [display (List.tabulate (257, fn _ => a), b)]));
+val _ = temp_clear_overloads_on "g";
+val _ = hide "SUC";
+val _ = hide "PRE";
+val _ = require "qualified names" (String.isSubstring "$" (#shown (display g)));
+val _ = quiet "qualified" g;

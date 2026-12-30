@@ -1772,6 +1772,14 @@ val with_goal_fvs_ref = ref (fn (run : unit -> unit) => run ())
 val goalstack_trace_ref = ref (fn (_ : string) => 0)
 val with_goalstack_trace_ref = ref (fn (_ : string * int) => fn (run : unit -> unit) => run ())
 
+val show_types_ref = ref (fn () => 0)
+
+structure TermMismatchHints = HolbuildTermMismatchHintsOf
+  (val within = fn seconds => fn run =>
+     timeout NONE seconds run () handle FunctionInterrupted => raise Interrupt
+   val show_types = fn () => (!show_types_ref) ()
+   val digest = HolbuildSha256.string_hex)
+
 fun install_goal_printer_flags () =
   let
     (* Select the flag API at runtime to support older HOL pins. *)
@@ -1780,8 +1788,11 @@ fun install_goal_printer_flags () =
       if modern then "HOLFlags.with_bflags [(goalStack.print_fvs, true)]"
       else "Feedback.trace (\"Goalstack.print_goal_fvs\", 1)"
     val flags = if modern then "HOLFlags" else "Feedback"
+    val types = if modern then "PP.types" else "types"
     val text =
-      "val _ = (HolbuildProofRuntime.with_goal_fvs_ref := (fn run => " ^ with_fvs ^ " run ()); " ^
+      "val _ = (HolbuildProofRuntime.show_types_ref := (fn () => " ^ flags ^
+        ".current_trace \"" ^ types ^ "\"); " ^
+      "HolbuildProofRuntime.with_goal_fvs_ref := (fn run => " ^ with_fvs ^ " run ()); " ^
       "HolbuildProofRuntime.goalstack_trace_ref := " ^ flags ^ ".current_trace; " ^
       "HolbuildProofRuntime.with_goalstack_trace_ref := (fn flag => fn run => " ^
         flags ^ ".trace flag run ()));"
