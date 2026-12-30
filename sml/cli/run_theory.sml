@@ -1038,10 +1038,13 @@ local
           SOME (HolbuildCallWorker.Replay, "a load needs dependency files")
         else if parents_match parents then NONE
         else SOME (HolbuildCallWorker.Cone, "saved or current HOL parents changed")
-      val save_before = HolbuildCallReplay.saved_before
-        {locations = locations, placeholders = placeholders, statement = statement,
-         plain_inputs = not (isSome (#tool_cache request)) andalso null (#scratch request) andalso
-                        null (#inputs action) andalso null (#extra_outputs action)}
+      val plain_inputs = not (isSome (#tool_cache request)) andalso null (#scratch request) andalso
+                         null (#inputs action) andalso null (#extra_outputs action)
+      val save_before =
+        case locations of
+            [HolbuildCallRequest.Visit _] => if plain_inputs then SOME {statement_hash = NONE} else NONE
+          | _ => HolbuildCallReplay.saved_before
+                   {locations = locations, placeholders = placeholders, statement = statement, plain_inputs = plain_inputs}
     in
       with_replay_stage root check request resolved {checkout = NONE, matches = fn _ => fn _ => true} (fn staged => fn kept =>
         let
