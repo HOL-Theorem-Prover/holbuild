@@ -34,7 +34,7 @@ fun display g =
     fun render emit = PP.prettyPrint (emit, 100) (goalStack.std_pp_goal g)
     val parts = ref []
     val _ = render (fn s => parts := s :: !parts)
-  in {index = 0, total = 0, shown = String.concat (rev (!parts)), render = render} end;
+  in {terms = g, index = 0, total = 0, shown = String.concat (rev (!parts)), render = render} end;
 
 fun scan rows =
   case Hints.scan {goals = rows, seconds = 0.5} of
@@ -71,7 +71,7 @@ val plain = display same;
 val typed_row = typed (fn () => display same);
 val _ = preparations := 0;
 val _ = require "flag change inside one scan"
-  (not (null (scan [plain, {index = 2, total = 2, shown = #shown typed_row,
+  (not (null (scan [plain, {terms = same, index = 2, total = 2, shown = #shown typed_row,
     render = fn emit => typed (fn () => #render typed_row emit)}])) andalso !preparations = 2);
 
 val _ = temp_overload_on ("g", ``SUC``);
@@ -103,6 +103,14 @@ val _ = quiet "operator" ([``x + y = 1``], ``p + q = 2``);
 val polymorphic : goal = ([], ``LENGTH [] = 0``);
 val _ = require "hidden" (List.exists (fn {kind, ...} => kind = Hints.hidden_tyvar)
   (scan [display polymorphic]));
+val _ = fvs (fn () => require "bound variable omitted from the free list"
+  (List.exists (fn {kind, ...} => kind = Hints.hidden_tyvar)
+    (scan [display ([], ``!z:'a. z = z /\ y``)])));
+val _ = hide_assumptions (fn () =>
+  (fvs (fn () => quiet "listed hidden assumption"
+     ([``NULL (xs:'a list)``], #2 polymorphic));
+   quiet "warning from hidden assumptions"
+     ([``NULL (xs:'a list)``, ``xs:bool``], #2 polymorphic)));
 val alpha = Term.mk_var ("\206\177", bool);
 val _ = require "variable named alpha" (List.exists (fn {kind, ...} => kind = Hints.hidden_tyvar)
   (scan [display ([alpha], #2 polymorphic)]));
@@ -110,20 +118,20 @@ val _ = typed (fn () => quiet "earlier annotations" ([], ``!z:'a. I z = z``));
 val _ = fvs (fn () => quiet "free variables" ([], ``(h:'a -> bool) y``));
 val _ = Portable.with_flag (Globals.max_print_depth, 1) (quiet "depth") g;
 val {shown, render, ...} = display g;
-fun altered text = {index = 0, total = 0, shown = text, render = render};
+fun altered text = {terms = g, index = 0, total = 0, shown = text, render = render};
 val _ = require "cut" (null (scan [altered (String.substring (shown, 0, 4))]));
 val _ = require "mismatch" (null (scan [altered (shown ^ " ")]));
 val _ = require "normalized digest" (List.exists
   (fn {sha256, ...} => sha256 = HolbuildSha256.string_hex (String.substring (shown, 0, size shown - 1)))
-  (scan [{index = 0, total = 0, shown = shown ^ "\r\n \r\n",
+  (scan [{terms = g, index = 0, total = 0, shown = shown ^ "\r\n \r\n",
           render = fn emit => (render emit; emit "\r\n \r\n")}]));
 val _ = Portable.with_flag (Globals.max_print_depth, 1) (quiet "assumption depth") same;
 val previous = Parse.set_term_printer (fn _ => PP.add_string "custom");
 fun broken _ = raise Fail "replay failed";
-val _ = require "error" (null (scan [altered shown, {index = 2, total = 2, shown = shown, render = broken}]));
+val _ = require "error" (null (scan [altered shown, {terms = g, index = 2, total = 2, shown = shown, render = broken}]));
 fun interrupted _ = raise Interrupt;
 val _ = require "propagate interrupt"
-  ((ignore (scan [{index = 0, total = 0, shown = shown, render = interrupted}]); false)
+  ((ignore (scan [{terms = g, index = 0, total = 0, shown = shown, render = interrupted}]); false)
    handle Interrupt => true);
 val _ = require "restore after failure" (Parse.term_to_string succ = "custom");
 val _ = require "custom" (not (null (scan [altered shown])) andalso Parse.term_to_string succ = "custom");

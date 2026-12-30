@@ -8,7 +8,7 @@ functor HolbuildTermMismatchHintsOf
 sig
   datatype kind = lookalike | hidden_tyvar | match_mismatch
   type note = {kind : kind, index : int, total : int, sha256 : string, text : string}
-  type goal = {index : int, total : int, shown : string, render : (string -> unit) -> unit}
+  type goal = {terms : Term.term list * Term.term, index : int, total : int, shown : string, render : (string -> unit) -> unit}
   datatype result = Notes of note list | Omitted of string
   val scan : {goals : goal list, seconds : real} -> result
 end =
@@ -16,7 +16,7 @@ struct
 
 datatype kind = lookalike | hidden_tyvar | match_mismatch
 type note = {kind : kind, index : int, total : int, sha256 : string, text : string}
-type goal = {index : int, total : int, shown : string, render : (string -> unit) -> unit}
+type goal = {terms : Term.term list * Term.term, index : int, total : int, shown : string, render : (string -> unit) -> unit}
 datatype result = Notes of note list | Omitted of string
 exception Limit
 
@@ -183,7 +183,7 @@ fun describe (Free s) = "free " ^ s
 
 (* goalStack lists every type of a name in its warning, and every
    free variable when the free-variable list is enabled. *)
-fun displayed tail (entries : expression list, typed : atom list, type_names) =
+fun displayed tail ((assumptions, conclusion), typed : atom list, type_names) =
   let
     val lines = String.fields (fn c => c = #"\n") tail
     val all_free = List.exists (String.isPrefix "Free variables:") lines
@@ -195,7 +195,7 @@ fun displayed tail (entries : expression list, typed : atom list, type_names) =
     fun visible_var tm =
       let val (name, ty) = Term.dest_var tm
       in if listed name then Type.type_vars ty else [] end
-    val vars = List.concat (map visible_var (Term.free_varsl (map #term entries)))
+    val vars = List.concat (map visible_var (Term.free_varsl (conclusion :: assumptions)))
     fun visible ty name =
       List.exists (fn v => name = v) type_names orelse List.exists (fn v => ty = v) vars
   in (annotated, visible) end
@@ -277,13 +277,13 @@ fun scan {goals, seconds} =
     val notes = ref ([] : note list)
     val bytes = ref 1536
     val (pp, replay) = recording ()
-    fun check (goal as {index, total, shown, ...} : goal) =
+    fun check (goal as {terms, index, total, shown, ...} : goal) =
       if length (!notes) >= 6 then ()
       else case replay goal of
           NONE => ()
         | SOME (entries, names, variables, tail) =>
             let
-              val (annotated, visible) = displayed tail (entries, names, variables)
+              val (annotated, visible) = displayed tail (terms, names, variables)
               val sha256 = digest (normalized shown)
               fun add (kind, text) =
                 if length (!notes) >= 6 then ()
