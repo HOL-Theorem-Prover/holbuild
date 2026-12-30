@@ -7,12 +7,22 @@ structure HolbuildCallReplay : sig
                  environment : string list, script : string, setup : string,
                  publish : unit -> string list,
                  publish_before : (HolbuildFileLock.wait_budget -> (string -> unit) -> string list -> unit) option}
+  (* The statement to save the state before a declaration with, or NONE when a
+     later call at this place could need more than the source, its parents and
+     the statement. [plain_inputs] says the action has no others. *)
+  val saved_before : {locations : HolbuildCallRequest.location list, placeholders : bool,
+                      statement : string option, plain_inputs : bool} -> {statement_hash : string option} option
+  (* Moves saved states into the staged store and emits their handles. The
+     function given, if any, shares them further once all are out. *)
+  val publish_before : HolbuildToolchain.t -> HolbuildReplay.staged -> HolbuildReplay.launch ->
+    ((unit -> unit) -> string list -> unit) option ->
+    HolbuildFileLock.wait_budget -> (string -> unit) -> string list -> unit
   val statement_file : HolbuildRemoteCache.t option -> string -> string option -> string option
   val with_source : (unit -> unit) -> HolbuildRemoteCache.t option -> HolbuildToolchain.t ->
     {spec : string, attempt : string, checkout : string option, file : string, deps : string,
      parents : HolbuildBuildExecRemoteClient.replay_parent_file list,
      locations : HolbuildCallRequest.location list, placeholders : bool, statement : string option,
-     before_saves : bool} ->
+     save_points : bool, before_saves : bool} ->
     string -> (validation option -> launch -> 'a) -> 'a
   val prepare : HolbuildRemoteCache.t -> (unit -> HolbuildToolchain.t) ->
     {spec : string, attempt : string, checkout : string option, file : string, next_charge_mb : int} ->
@@ -189,7 +199,49 @@ fun statement_file remote dir =
     let val path = Path.concat (dir, "statement")
     in Inputs.fetch_spec_blob_from remote {hash = sha, dst = path}; path end)
 
-fun with_source check remote tc {spec = text, attempt, checkout, file, deps, parents, locations, placeholders, statement, before_saves} dir launch =
+fun saved_before {locations, placeholders, statement, plain_inputs} =
+  let
+    fun before_location (HolbuildCallRequest.Before _) = true
+      | before_location _ = false
+  in
+    if plain_inputs andalso not placeholders andalso List.exists before_location locations
+    then SOME {statement_hash = statement} else NONE
+  end
+
+fun publish_before tc ({store, action, source_hash, ...} : Replay.staged)
+      ({points, restored, deps_heap, ...} : Replay.launch) share
+      (budget as {check, ...} : HolbuildFileLock.wait_budget) emit lines =
+  let
+    val family = Actions.probe_family (#deps_key action) source_hash
+    val publish_chain = Actions.checkpoint_publisher_using (SOME budget) store family (TC.base_state tc)
+    fun keep line =
+      let
+        val reference = Actions.probe_generation_reference (String.fields (fn c => c = #"\t") line)
+        val _ = check ()
+        val _ = Actions.publish_probe_reference_using (SOME budget) store family publish_chain
+          {restored = restored, deps_heap = deps_heap} points reference
+          {announce = fn () => (), before_install = check}
+        val _ = Actions.probe_generation store family reference
+      in check (); emit line end
+  in
+    List.app keep lines;
+    Option.app (fn send => send check lines) share
+  end
+
+(* A record without its inputs can't show that it had none of the excluded ones. *)
+fun plain_record source (record : Checked.record) =
+  let
+    fun plain inputs =
+      let
+        val {spec, ...} = Checked.assemble inputs
+          {source_hash = #source_hash record, source_size = Position.fromInt (size source)}
+        val header = #1 (Substring.position "\naction-text\n" (Substring.full spec))
+        fun excluded line = List.exists (fn prefix => String.isPrefix prefix line)
+          ["option scratch-input=", "option tool-cache=", "file input ", "output extra "]
+      in not (List.exists excluded (HolbuildKVCodec.lines (Substring.string header))) end
+  in Option.getOpt (Option.map plain (#inputs record), false) end
+
+fun with_source check remote tc {spec = text, attempt, checkout, file, deps, parents, locations, placeholders, statement, save_points, before_saves} dir launch =
   let
     val root = Path.concat (dir, "action")
     val scratch = Path.concat (dir, "scratch")
@@ -200,18 +252,15 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
         {scratch_path = fn sha => Path.concat (scratch, sha), scratch_ready = ignore,
          tool_path = fn _ => tools,
          load_base = Worker.base_loaded_modules, prefer_light = true}
-    fun before_location (HolbuildCallRequest.Before _) = true
-      | before_location _ = false
-    val save_before =
-      if before_saves andalso not placeholders andalso List.exists before_location locations andalso
-         null (#scratch_inputs spec) andalso not (isSome (#tool_cache spec)) andalso
-         null (#inputs spec) andalso null (#extra_outputs spec)
-      then SOME {statement_hash = statement} else NONE
+    val save_before = saved_before
+      {locations = locations, placeholders = placeholders, statement = statement,
+       plain_inputs = before_saves andalso null (#scratch_inputs spec) andalso not (isSome (#tool_cache spec)) andalso
+                      null (#inputs spec) andalso null (#extra_outputs spec)}
     val generation = Base.probe_attempt_id ()
     val identity =
       {probe_inputs = generation, plumbing = [], probe_attempt = if isSome remote then generation else attempt,
        lease = if isSome remote then attempt else ""}
-    fun replay directory from_start allow_kept {staged as {stage, store, environment, action, ...}, cutoff, validation} =
+    fun replay directory from_start allow_kept {staged as {stage, store, environment, action, source, ...}, cutoff, validation} =
       let
         fun kept () =
           let
@@ -224,7 +273,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
                  with_dependencies = with_dependencies check tc spec staged heap_key})
                 (Shared.replay_heap_key tc cache action)
           in if allow_kept then Option.mapPartial from_cone cutoff else NONE end
-        fun run {chain, script, setup, points, restored, deps_heap, modules} =
+        fun run (launched as {chain, script, setup, points, restored, deps_heap, modules} : Replay.launch) =
           let
             val family = Actions.probe_family deps file
             val ancestry = {restored = restored, deps_heap = deps_heap}
@@ -248,30 +297,25 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
                   val _ = Option.app (fn cache => HolbuildRemoteCallState.publish_for_attempt cache tc modules
                     {store = store, family = family, handles = lines, stop = check} attempt) remote
                 in lines end
-            fun publish_before (budget as {check, ...} : HolbuildFileLock.wait_budget) emit lines =
-              let
-                val publish_chain = Actions.checkpoint_publisher_using (SOME budget) store family (TC.base_state tc)
-                fun publish line =
-                  let
-                    val reference = Actions.probe_generation_reference (String.fields (fn c => c = #"\t") line)
-                    val _ = check ()
-                    val _ = Actions.publish_probe_reference_using (SOME budget) store family publish_chain ancestry points reference
-                      {announce = fn () => (), before_install = check}
-                    val _ =
-                      case remote of
-                          NONE => ignore (Actions.probe_generation store family reference)
-                        | SOME cache => HolbuildRemoteCallState.publish_for_attempt cache tc modules
-                            {store = store, family = family, handles = [line], stop = check} attempt
-                  in check (); emit line end
-              in List.app publish lines end
+            val share = Option.map (fn cache => fn stop => fn lines =>
+              HolbuildRemoteCallState.publish_for_attempt cache tc modules
+                {store = store, family = family, handles = lines, stop = stop} attempt) remote
+            (* A handle goes out before the shared upload. A caller that
+               can't open its state replays to the boundary instead. *)
+            fun replayable emit line = emit (line ^ "\treplay=" ^ Option.getOpt (statement, "-"))
+            fun publish_replayable budget emit =
+              publish_before tc staged launched share budget (replayable emit)
           in launch validation {directory = stage, state = TC.base_state tc, chain = chain,
                      environment = environment, script = script, setup = setup,
-                     publish = publish, publish_before = Option.map (fn _ => publish_before) save_before} end
+                     publish = publish,
+                     publish_before = Option.map (fn _ => publish_replayable) save_before} end
       in
         Replay.to_locations check tc staged identity
           {directory = directory, locations = locations, placeholders = placeholders,
            statement = fn () => statement_file remote directory statement,
-           save_points = true, save_before = save_before, from_start = from_start, kept = kept} run
+           save_points = save_points, save_before = save_before,
+           may_save = fn NONE => true | SOME record => plain_record source record,
+           from_start = from_start, kept = kept} run
       end
     fun remove path = TC.time_phase "call-remove" (fn () => HolbuildRemoveTree.remove_untrusted path)
     fun warm directory =

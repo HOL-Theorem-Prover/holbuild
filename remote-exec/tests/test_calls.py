@@ -1239,6 +1239,56 @@ def edit_request(point: Point, checkout: str) -> str:
     )
 
 
+@pytest.mark.parametrize("outcome", ["ready", "refused"])
+async def test_new_edit_submission_logs_transaction_phases(
+    http: httpx.AsyncClient, cache: FakeCache, caplog: pytest.LogCaptureFixture, outcome: str
+) -> None:
+    checkout = spec("checkout")
+    point = await save_point(http, cache, "seed", host="saver" if outcome == "ready" else None, checkout=checkout)
+    request = edit_request(point, checkout)
+    with caplog.at_level("INFO", logger="uvicorn.calls"):
+        call_id = await start_call(http, request)
+        assert await start_call(http, request) == call_id
+        await start_call(http, point.request("proof"))
+    [record] = [row.getMessage() for row in caplog.records if row.getMessage().startswith("edit_submit ")]
+    fields = dict(field.split("=", 1) for field in record.split()[1:])
+    if outcome == "ready":
+        response = await http.post(f"/v1/calls/{call_id}/cancel", headers=CLIENT)
+        assert response.status_code == 200, response.text
+    response = await http.get(f"/v1/calls/{call_id}/receipt", headers=CLIENT)
+    assert response.status_code == 200, response.text
+    assert fields["call_id"] == call_id
+    assert fields["outcome"] == outcome
+    assert datetime.fromisoformat(fields["ready_at"]) == datetime.fromisoformat(response.json()["ready_at"])
+    for phase in ("carrier_insert_us", "refusal_us", "branch_us", "tx_exit_us"):
+        assert int(fields[phase]) >= 0
+
+
+async def test_rolled_back_edit_submission_does_not_log_transaction_phases(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, caplog: pytest.LogCaptureFixture
+) -> None:
+    checkout = spec("checkout")
+    point = await save_point(http, cache, "seed", checkout=checkout)
+    request = edit_request(point, checkout)
+
+    def fail_after_carrier(_conn, _cursor, _statement, _parameters, context, _executemany):
+        if context.compiled is not None and context.compiled.statement is call_queries.CREATE_CARRIER:
+            raise RuntimeError("abort carrier transaction")
+
+    engine = coordinator.engine.sync_engine
+    with caplog.at_level("INFO", logger="uvicorn.calls"):
+        sa.event.listen(engine, "after_cursor_execute", fail_after_carrier)
+        try:
+            with pytest.raises(RuntimeError, match="abort carrier transaction"):
+                await start_call(http, request)
+        finally:
+            sa.event.remove(engine, "after_cursor_execute", fail_after_carrier)
+        assert not any(row.getMessage().startswith("edit_submit ") for row in caplog.records)
+        call_id = await start_call(http, request)
+    [record] = [row.getMessage() for row in caplog.records if row.getMessage().startswith("edit_submit ")]
+    assert f"call_id={call_id}" in record
+
+
 async def report_unavailable_edit_target(http: httpx.AsyncClient, coordinator: Coordinator, reason: str) -> None:
     if reason == "target_down":
         now = coordinator.clock() + timedelta(seconds=60)
@@ -3314,12 +3364,16 @@ async def test_call_demand_starts_and_keeps_burst_capacity_without_warm_workers(
     pending = await coordinator.queue()
     assert pending.counts.ready_standard == 1 and pending.counts.claimable_standard == 0
     assert pending.desired_burst_workers == 1
+    queue = (await http.get("/v1/queue", headers=CLIENT)).json()
+    assert queue["ready_calls"] == 1
+    assert queue["held_checks_standard"] == queue["held_checks_high"] == 0
 
     granted = await call_claim(http, "burst", tier="high")
     assert granted.status_code == 200 and granted.json()["call_id"] == call_id
     running = await coordinator.queue()
     assert running.counts.ready_standard == running.counts.waiting == running.counts.running_run == 0
     assert running.counts.running_standard == running.desired_burst_workers == 1
+    assert (await http.get("/v1/queue", headers=CLIENT)).json()["ready_calls"] == 0
     await finish(http, call_id, granted.json()["attempt_token"])
     assert (await coordinator.queue()).counts.running_standard == 0
 

@@ -13,27 +13,34 @@ fun drive maxheap (limit, floor, preparation) spec_digest attempt =
     val cwd = OS.FileSys.getDir ()
     val body = HolbuildFileUtil.read_regular_text "request"
     val is_edit = String.isPrefix Edit.header body
-    val _ =
-      if is_edit orelse isSome preparation then
-        let
-          open Foreign
-          val setenv = buildCall3 (getSymbol (loadExecutable ()) "setenv", (cString, cString, cInt), cInt)
-        in
-          if setenv ("TMPDIR", cwd, 1) = 0 then ()
-          else raise Error "could not set the edit driver's temporary directory"
-        end
-      else ()
-    val _ = HolbuildActionSandbox.enable (cwd, cwd)
-    val _ = HolbuildRemoteCacheConfig.setup_client ()
-    val _ = HolbuildRemoteCache.fail_closed := true
-    val remote =
-      case HolbuildRemoteCacheConfig.url () of
-          SOME url => HolbuildRemoteCache.remote url
-        | NONE => raise Error "exec-call requires a remote cache"
-    val spec = HolbuildFileUtil.read_regular_text "spec"
-    val checkout = if OS.FileSys.access ("checkout", []) then SOME (HolbuildFileUtil.read_regular_text "checkout") else NONE
-    val _ = if HolbuildHash.string_sha256 spec = spec_digest then ()
-            else raise Error "the source build's spec does not match its digest"
+    fun setup () =
+      let
+        val _ =
+          if is_edit orelse isSome preparation then
+            let
+              open Foreign
+              val setenv = buildCall3 (getSymbol (loadExecutable ()) "setenv", (cString, cString, cInt), cInt)
+            in
+              if setenv ("TMPDIR", cwd, 1) = 0 then ()
+              else raise Error "could not set the edit driver's temporary directory"
+            end
+          else ()
+        val _ = HolbuildActionSandbox.enable (cwd, cwd)
+        val _ = HolbuildRemoteCacheConfig.setup_client ()
+        val _ = HolbuildRemoteCache.fail_closed := true
+        val remote =
+          case HolbuildRemoteCacheConfig.url () of
+              SOME url => HolbuildRemoteCache.remote url
+            | NONE => raise Error "exec-call requires a remote cache"
+        val spec = HolbuildFileUtil.read_regular_text "spec"
+        val checkout = if OS.FileSys.access ("checkout", []) then SOME (HolbuildFileUtil.read_regular_text "checkout") else NONE
+        val _ = if HolbuildHash.string_sha256 spec = spec_digest then ()
+                else raise Error "the source build's spec does not match its digest"
+      in (remote, spec, checkout) end
+    val (remote, spec, checkout) =
+      if is_edit andalso not (isSome preparation) andalso isSome (OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_TRACE")
+      then HolbuildStatus.edit_check_timed "exec_call_setup" setup
+      else setup ()
     fun toolchain check : HolbuildToolchain.t =
       let
         val _ = check ()
@@ -106,12 +113,11 @@ fun drive maxheap (limit, floor, preparation) spec_digest attempt =
         val family = HolbuildCallRequest.family (#target request)
         fun emit "saved" text = (deliver "family" family; deliver "saved" text)
           | emit tag text = deliver tag text
-        val _ = case #target request of HolbuildCallRequest.Saved _ => deliver "family" family | _ => ()
         fun deadline_text NONE = "-"
           | deadline_text (SOME until) = LargeInt.toString (Time.toMicroseconds until)
         val before_bridge : HolbuildCallWorker.before_bridge option =
           if OS.Process.getEnv "HOLBUILD_CALL_BEFORE_SAVES" = SOME "1" then
-            SOME {terminal = fn until => fn status => send "terminal-before" (deadline_text until ^ "\n" ^ status),
+            SOME {terminal = SOME (fn until => fn status => send "terminal-before" (deadline_text until ^ "\n" ^ status)),
                   saved = fn until => fn line => Channel.send_final_frame channel until "optional-before"
                     (deadline_text until ^ "\n" ^ family ^ "\n" ^ line)}
           else NONE

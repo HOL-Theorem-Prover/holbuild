@@ -1157,9 +1157,10 @@ fun retry_after_timeout label seconds first_attempt run x =
    HolSmtLib tactic, whose solver run and proof replay can exceed any step
    budget; the heavy budget when it names a long-running automation tactic:
    metis, whose proofs (e.g. those reconstructed from external provers) often
-   need more than the default, or BV_DECIDE_TAC, a bit-vector decision
-   procedure that calls an external SAT solver and checks its proof; the
-   tactic timeout otherwise.
+   need more than the default, BV_DECIDE_TAC, a bit-vector decision procedure
+   that calls an external SAT solver and checks its proof, or one of the search
+   tactics AUTO_TAC, FORCE_TAC, AESOP_TAC and BLAST_TAC; the tactic timeout
+   otherwise.
    Names match under any structure qualifier, so re-exports count. Lower
    quotations first so HOL constants and string literals cannot accidentally
    change the budget. *)
@@ -1167,7 +1168,8 @@ fun step_budget program =
   let
     val untimed_names = ["GENERIC_SMT_TAC", "CVC_ORACLE_TAC", "CVC_TAC", "YICES_TAC",
                          "Z3_ORACLE_TAC", "Z3_TAC", "cvco_tac", "cvc_tac", "z3_tac", "z3o_tac"]
-    val long_names = ["BV_DECIDE_TAC", "METIS_TAC", "metis_tac"]
+    val long_names = ["AESOP_TAC", "AUTO_TAC", "BLAST_TAC", "BV_DECIDE_TAC", "FORCE_TAC",
+                      "METIS_TAC", "metis_tac"]
     fun member names name = List.exists (fn candidate => name = candidate) names
     val text = HOLSource.fromString {quietOpen = false, print = fn _ => ()} program
     val n = size text

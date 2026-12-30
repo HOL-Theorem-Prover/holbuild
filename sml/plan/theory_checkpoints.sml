@@ -91,7 +91,7 @@ structure HolbuildTheoryCheckpoints : sig
      source_name: string,
      start_offset: int,
      tactic_timeout: real option,
-     termination_repl: string option, terminations: termination list, timeout_marker: string option, goal_differences: bool, trace_all: bool} -> string
+     termination_repl: string option, terminations: termination list, time_declarations: bool, timeout_marker: string option, goal_differences: bool, trace_all: bool} -> string
   val runtime_reinstall_prelude:
    {checkpoint_enabled: bool,
      checkpoint_seconds: real,
@@ -375,10 +375,10 @@ fun start_scan_proof scan checkpoint =
    after the script has run, where later bindings would shadow the
    theorem's; a theorem without them is not deferred, nor is a group with
    a block without them (build_exec's checkpoint_deferral). *)
-fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, declarations = {spans, line_pragmas, ...}, probe_points, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, scan_failures, goal_differences, trace_all, runtime, defer} :
+fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, declarations = {spans, line_pragmas, ...}, time_declarations, probe_points, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, scan_failures, goal_differences, trace_all, runtime, defer} :
                 {source : string, source_name : string, start_offset : int, checkpoints : checkpoint list,
                  declaration_checkpoints : declaration_checkpoint list,
-                 terminations : termination list, declarations : declaration_scan, probe_points : bool, save_checkpoints : bool,
+                 terminations : termination list, declarations : declaration_scan, time_declarations : bool, probe_points : bool, save_checkpoints : bool,
                  context_checkpoints : bool, share_failed_prefix : bool,
                  checkpoint_seconds : real,
                  tactic_timeout : real option, heavy_tactic_timeout : real option,
@@ -426,7 +426,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
          map (fn t => TerminationEvent (t, Redblackmap.peek (terminations_by_start, #definition_start t)))
              active_terminations @
          List.concat (map (fn (start, stop) =>
-           if start < start_offset then [] else
+           if not time_declarations orelse start < start_offset then [] else
            [DeclarationTimingEvent {start = start, boundary = stop, begin = true},
             DeclarationTimingEvent {start = start, boundary = stop, begin = false}]) spans)))
     fun runtime_config () =

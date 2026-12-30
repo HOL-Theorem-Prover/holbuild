@@ -290,6 +290,29 @@ HOLBUILD_PROBE_LEASE=87135b47-294b-48b0-9ccd-4fd840ed499e \
 expect_exec_action overlap 0 "status=built"
 block_of overlap > "$tmpdir/overlap.handles"
 
+cat > "$project/src/CheatedScript.sml" <<'SML'
+Theory Cheated
+Ancestors bool
+
+Theorem cheated:
+  T
+Proof
+  cheat
+QED
+
+Theorem after_cheat:
+  T
+Proof
+  simp[]
+QED
+SML
+exec_action_client action-spec --upload --probes-may-follow CheatedTheory > "$tmpdir/cheated.batch"
+spec_cheated=$(action_field "$tmpdir/cheated.batch" marked:CheatedTheory 4)
+HOLBUILD_PROBE_LEASE=0f3b7c52-6a1e-4f0d-9c55-2d8e1a4b7c90 worker cheated "$spec_cheated"
+expect_exec_action cheated 0 "status=built"
+block_of cheated > "$tmpdir/cheated.handles"
+printf '%s\n' "$spec_cheated" > "$tmpdir/cheated.spec"
+
 # The option and file exclusions are part of the checked ActionSpec.
 printf 'test input\n' > "$tmpdir/option-input"
 printf 'declared input\n' > "$project/src/before-input.txt"

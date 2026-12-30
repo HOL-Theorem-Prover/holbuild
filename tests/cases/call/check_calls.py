@@ -779,7 +779,7 @@ if linux:
     assert "delaying call memory admission" in (root / "call.log").read_text()
 
     with call(
-        failed, "two", command_prefix=(*preload, "HOLBUILD_TEST_CALL_SHORT_WRITE=1")
+        failed, "two", command_prefix=(*preload, "HOLBUILD_TEST_CALL_SHORT_WRITE=checked")
     ) as child:
         check(child, "failed", candidate)
     phases = json.loads(record.read_text())["client_phases"]

@@ -5,11 +5,14 @@ import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Annotated, Literal, NamedTuple
+from typing import TYPE_CHECKING, Annotated, Literal, NamedTuple
 from uuid import UUID
 
 from pydantic import Field, Json, SecretStr, TypeAdapter, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+if TYPE_CHECKING:
+    from .check_wait import CheckGrant
 
 from .records import ClaimReading, MemoryRetry
 
@@ -228,6 +231,9 @@ class QueueCounts:
     # internal: the ready builds a claim could take, not held back behind another batch's live lease of their key
     claimable_standard: int = 0
     claimable_high: int = 0
+    ready_calls: int = 0
+    held_checks_standard: int = 0
+    held_checks_high: int = 0
 
 
 # What a host report's counts and sizes may be: JSON's exact integers.
@@ -606,6 +612,7 @@ class ClaimObservation:
     reading: ClaimReading
     token: UUID | None = None
     held_check: bool = False
+    check_grant: "CheckGrant | None" = None
     last_claimed_at: datetime | None = None
 
 

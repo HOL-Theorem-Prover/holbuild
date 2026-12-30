@@ -355,6 +355,42 @@ assert events[-1]["kind"] == "proof" and "did not produce declared extra output"
 source.write_text(original_text)
 (cold_root / source).write_text(original_text)
 
+
+def run_script(name, text):
+    """The last event of a run of TEXT with no session or marks: cold, then from the heap that run saved."""
+    root = work / name
+    for directory in ("src", "data"):
+        shutil.copytree(cold_root / directory, root / directory)
+    (root / source).write_text(text)
+    source.write_text(text)
+    table, loads = work / f"{name}-deps", work / f"{name}-loads"
+    document = plan_document("--plan-deps-out", str(table), "--load-index-out", str(loads))
+    source.write_text(original_text)
+    descriptor.write_text(next(node for node in document["nodes"] if node["target"])["descriptor"])
+    run = [*base, "run-theory", "--event-fd", "1", "--holdir", holdir, "--descriptor", str(descriptor),
+           "--cone-index-dir", str(work / f"{name}-cones")]
+    for args in (["--plan-deps", str(table), "--plan-deps-key", document["plan_deps_key"],
+                  "--load-index", str(loads), "--write-cone-index", "--force=theory"],
+                 ["--deps-output-key", receipt["deps_output_key"]]):
+        result = subprocess.run([*run, *args], cwd=root, capture_output=True, text=True, timeout=60)
+        yield json.loads(result.stdout.splitlines()[-1])
+
+
+# A script that ends HOL itself reports no parents, so they come from what the run recorded.
+link_parent = 'val _ = Theory.link_parents ("Stray", "0") [];\n'
+restored_parent = "val before_link = Context.snapshot ();\n" + link_parent + "val _ = Context.restore before_link;\n"
+exit_failure = "val _ = OS.Process.exit OS.Process.failure;\n"
+exit_success = "val _ = OS.Process.exit OS.Process.success;\n"
+without_theorems = original_text[:original_text.index("Theorem first")]
+for name, text, outcomes in (
+    ("linked-parent", original_text + link_parent + exit_failure, ["invalid_cone", "invalid_cone"]),
+    ("restored-parent", original_text + restored_parent + exit_failure, ["proof", "proof"]),
+    ("early-success", original_text + link_parent + exit_success, ["proof"]),
+    ("no-theorems", without_theorems + exit_failure, ["proof", "proof"]),
+):
+    for outcome, event in zip(outcomes, run_script(name, text)):
+        assert outcome == event.get("reason", event.get("kind")), (name, event)
+
 fresh_cache = work / "cold-cache"
 fresh_cache.mkdir()
 (fresh_cache / "hol-toolchains").symlink_to(cache / "hol-toolchains", target_is_directory=True)

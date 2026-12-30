@@ -6,7 +6,7 @@ from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import asyncpg
@@ -472,11 +472,13 @@ async def test_queue_excludes_leased_build_keys_from_claimable_counts(
     queue = (await http.get("/v1/queue", headers=CLIENT)).json()
     assert queue[f"ready_{tier}"] == 2
     assert queue[f"claimable_{tier}"] == 1
+    assert queue["ready_calls"] == queue["held_checks_standard"] == queue["held_checks_high"] == 0
 
     await claim_named(http, "a", tier)
     queue = (await http.get("/v1/queue", headers=CLIENT)).json()
     assert queue[f"ready_{tier}"] == 1
     assert queue[f"claimable_{tier}"] == 0
+    assert queue["ready_calls"] == queue["held_checks_standard"] == queue["held_checks_high"] == 0
 
 
 async def test_queue_reports_counts_and_the_desired_burst_workers(
@@ -491,7 +493,10 @@ async def test_queue_reports_counts_and_the_desired_burst_workers(
     assert await claim(http, "high") is not None
     await scaled.sweep()
 
-    response = await http.get("/v1/queue", headers=CLIENT)
+    executed = Mock()
+    with sql_listener(coordinator.engine.sync_engine, "before_cursor_execute", executed):
+        response = await http.get("/v1/queue", headers=CLIENT)
+    assert executed.call_count == 3
     assert response.status_code == 200
     assert response.json() | {"phases": None} == {
         "waiting": 1,
@@ -507,6 +512,9 @@ async def test_queue_reports_counts_and_the_desired_burst_workers(
         "waiting_ahead_high": 0,
         "claimable_standard": 1,
         "claimable_high": 0,
+        "ready_calls": 0,
+        "held_checks_standard": 0,
+        "held_checks_high": 0,
         "run_slots": 30,
         "run_floor": 0,
         "priority_cap": 128,
@@ -1683,16 +1691,16 @@ async def test_open_claim_returns_foreground_work_to_the_loop_preparing(
 
 
 async def save_repeat(
-    http: httpx.AsyncClient, cache: FakeCache, *, pending: bool = False, host_id: str = "home",
+    http: httpx.AsyncClient, cache: FakeCache, *, pending: bool = False, host_id: str = "home", **extra: str,
 ) -> str:
     await submit_as(http, "seed", "repeat")
     source = await claim(http, worker=f"{host_id}-ordinary", host=asdict(make_host_report(host_id)))
     token = source["attempt_token"]
     if pending:
-        record = result("seed", "failed", "proof", checkpoint_target="true", publication="pending")
+        record = result("seed", "failed", "proof", checkpoint_target="true", publication="pending", **extra)
     else:
         cache.keys.add(ac_key("seed"))
-        record = result("seed", "built", checkpoint_target="true")
+        record = result("seed", "built", checkpoint_target="true", **extra)
     assert (await complete(http, token, record)).is_success
     return token
 
@@ -3842,7 +3850,9 @@ async def test_ready_count_tracks_check_grants_by_hold_not_worker_kind(
     await submit(http, ["unrelated"], probe="false")
     if not held:
         now = await database_now(coordinator.engine) + timedelta(seconds=1)
-    await coordinator.queue()
+    queue = (await http.get("/v1/queue", headers=CLIENT)).json()
+    assert queue["held_checks_standard"] == int(held)
+    assert queue["held_checks_high"] == 0
     assert coordinator.ready_builds == coordinator.claimable["standard"] == (1 if held else 2)
     if held:
         picked = await claim(http, worker="home-ordinary", host=home)
@@ -3850,6 +3860,19 @@ async def test_ready_count_tracks_check_grants_by_hold_not_worker_kind(
         picked = await claim(http, worker="check", kind="check", host_workers=16, host={"id": "home"})
     assert picked is not None and picked["theory"] == "pkg:repeat"
     assert coordinator.ready_builds == coordinator.claimable["standard"] == 1
+
+
+async def test_queue_reports_high_tier_saver_holds(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    await save_repeat(http, cache, peak_rss_mb="5000")
+    coordinator.report_worker("home", "check", ["high"], kind="check", host_workers=16)
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    await submit_as(http, "edit", "repeat")
+    queue = (await http.get("/v1/queue", headers=CLIENT)).json()
+    assert queue["ready_high"] == queue["held_checks_high"] == 1
+    assert queue["claimable_high"] == queue["held_checks_standard"] == 0
 
 
 async def test_silent_workers_release_finished_room_at_the_stop_deadline(
@@ -3948,3 +3971,40 @@ async def test_ordinary_drain_does_not_change_fleet_ranking(coordinator: Coordin
     coordinator.report_worker("home", "ordinary", ["high", "standard"], draining=True)
     assert coordinator._burst_ranks(coordinator.clock()) == ranked
     assert coordinator._kept_hosts(1, "high") == kept
+
+
+@pytest.mark.parametrize("slow", [False, True])
+async def test_repeat_wait_log_only_after_the_saver_deadline(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, caplog: pytest.LogCaptureFixture, slow: bool,
+) -> None:
+    await save_repeat(http, cache)
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    caplog.set_level("INFO", logger="uvicorn.claims")
+    batch = await submit_as(http, "edit", "repeat")
+    if slow:
+        away = asdict(make_host_report("away"))
+        picked = await claim(http, worker="away", host=away, wait_s=5)
+    else:
+        picked = await claim(http, worker="check", kind="check", host_workers=16, host={"id": "home"})
+    assert picked["batch_id"] == str(batch)
+    lines = [line for line in caplog.messages if line.startswith("repeat wait ")]
+    if slow:
+        line, = lines
+        assert f"batch={batch}" in line and "saver='home'" in line
+        assert "claiming=0 idle=1" in line and "expired" in line
+        assert "wake:'away':'away':ordinary" in line and "worker='away' kind=ordinary" in line
+    else:
+        assert not lines
+
+
+async def test_slow_repeat_records_ordinary_offer_without_check_workers(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, caplog: pytest.LogCaptureFixture,
+) -> None:
+    await save_repeat(http, cache)
+    caplog.set_level("INFO", logger="uvicorn.claims")
+    batch = await submit_as(http, "edit", "repeat")
+    await asyncio.sleep(0.55)
+    picked = await claim(http, worker="home-ordinary", host=asdict(make_host_report("home")))
+    assert picked["batch_id"] == str(batch)
+    line, = [line for line in caplog.messages if line.startswith("repeat wait ")]
+    assert "untracked" in line and "worker='home-ordinary'" in line

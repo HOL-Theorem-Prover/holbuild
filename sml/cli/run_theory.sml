@@ -374,11 +374,16 @@ local
     let val policy = Descriptor.policy descriptor
     in if #failed_prefix_only request then Proof.without_checkpoint_target policy else policy end
 
+  (* A repeated timeout may save no new state, but the one it started from is kept. *)
+  fun from_failed_point (SOME (Actions.CheckedFailedPoint _)) = true
+    | from_failed_point _ = false
+
   fun record_checked send failed_prefix_only {checkpoint_cache, checkout, identity, action, tc, start, carry_previous, source,
                       declaration_ends, theorem_checkpoints, heap_key, policy, parents_match, deps_output_key}
       {publishable, context_paths, resumed, declaration_path, handles, continuations, resume_before,
-       prefix_complete, source_hash, saves_before_contexts = _} =
-    if not publishable orelse (failed_prefix_only andalso null continuations) then ()
+       prefix_complete, source_hash, saves_before_contexts = _, timed_out} =
+    if not publishable orelse
+       (failed_prefix_only andalso null continuations andalso not (timed_out andalso from_failed_point resumed)) then ()
     else
       let
         val store = Storage.share_store checkpoint_cache
@@ -396,7 +401,7 @@ local
                source = source, source_hash = source_hash, context_paths = context_paths,
                resumed = resumed, resume_before = resume_before, prefix_complete = prefix_complete,
                declaration_ends = declaration_ends,
-               theorem_checkpoints = theorem_checkpoints, evidence = evidence, points = points,
+               theorem_checkpoints = theorem_checkpoints, evidence = evidence, points = points, timed_out = timed_out,
                deps_output_key = deps_output_key, heap_key = heap_key, timeouts = Proof.proof_timeouts policy,
                preload_family = NONE})
            andalso failed_prefix_only
@@ -1013,18 +1018,32 @@ local
           SOME (HolbuildCallWorker.Replay, "a load needs dependency files")
         else if parents_match parents then NONE
         else SOME (HolbuildCallWorker.Cone, "saved or current HOL parents changed")
+      val save_before = HolbuildCallReplay.saved_before
+        {locations = locations, placeholders = placeholders, statement = statement,
+         plain_inputs = not (isSome (#tool_cache request)) andalso null (#scratch request) andalso
+                        null (#inputs action) andalso null (#extra_outputs action)}
     in
       with_replay_stage root check request resolved {checkout = NONE, matches = fn _ => fn _ => true} (fn staged => fn kept =>
-        use tc refusal (fn directory => fn launch =>
-          Replay.to_locations check tc staged
-            {probe_inputs = Base.probe_attempt_id (), plumbing = [], probe_attempt = "", lease = ""}
-            {directory = directory, locations = locations, placeholders = placeholders,
-             statement = fn () => HolbuildCallReplay.statement_file NONE directory statement,
-             save_points = false, save_before = NONE, from_start = not warm, kept = fn () => SOME kept}
-            (fn {chain, script, setup, points = _, restored = _, deps_heap = _, modules = _} =>
-              launch {directory = #stage staged, state = Toolchain.base_state tc, chain = chain,
-                      environment = #environment staged, script = script, setup = setup,
-                      publish = fn () => [], publish_before = NONE})))
+        let
+          (* The caller can throw away a checkpoint directory that no check of this script has used. *)
+          fun may_save (SOME (record : Checked.record)) =
+                #heap_key record = SOME (#heap_key kept) andalso isSome (#accepted kept record)
+            | may_save NONE = false
+        in
+          use tc refusal (fn directory => fn launch =>
+            Replay.to_locations check tc staged
+              {probe_inputs = Base.probe_attempt_id (), plumbing = [], probe_attempt = "", lease = ""}
+              {directory = directory, locations = locations, placeholders = placeholders,
+               statement = fn () => HolbuildCallReplay.statement_file NONE directory statement,
+               save_points = false, save_before = save_before, may_save = may_save,
+               from_start = not warm, kept = fn () => SOME kept}
+              (fn launched as {chain, script, setup, ...} =>
+                launch {directory = #stage staged, state = Toolchain.base_state tc, chain = chain,
+                        environment = #environment staged, script = script, setup = setup,
+                        publish = fn () => [],
+                        publish_before = Option.map (fn _ => HolbuildCallReplay.publish_before tc staged launched NONE)
+                                           save_before}))
+        end)
     end
 
   fun execute_preparation root emit check request (resolved as {tc, descriptor, source, action, ...} : resolved) =
@@ -1759,7 +1778,8 @@ fun run_call holdir maxheap file results_fd args =
     val _ = check_call holdir request
     val warm = case #source request of Saved _ => true | _ => false
     val ending = HolbuildCliCall.run_to_descriptor
-      (HolbuildCallWorker.run_replay {fallback = warm} (execute_call warm holdir maxheap request))
+      (fn send_phases => HolbuildCallWorker.run_replay {fallback = warm, answered = send_phases}
+        (execute_call warm holdir maxheap request))
       (!HolbuildCommandSummary.destination) file results_fd
   in
     if ending = HolbuildCallWorker.Completed then ()

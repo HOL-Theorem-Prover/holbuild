@@ -11,7 +11,8 @@ structure HolbuildCallRequest : sig
   type replay = {file : string, deps : string, locations : location list,
                  placeholders : bool, statement : string option,
                  origin : {action : string, attempt : string} option}
-  datatype target = Saved of point | Replay of replay
+  (* The replay, if any, reaches the same state where the saved one is gone. *)
+  datatype target = Saved of point * replay option | Replay of replay
   type blob = {input : HolbuildRunInputs.t, name : string}
   type t =
     {target : target, entry : string, arguments : string, modules : blob list,
@@ -19,6 +20,8 @@ structure HolbuildCallRequest : sig
      invocation : string}
 
   val probe_point : string -> point
+  (* What a call needs of a saved state's handle, short enough for one write to any pipe. *)
+  val short_handle : string -> string
   val family : target -> string
   val parse : string -> t
 end =
@@ -38,7 +41,7 @@ datatype location = Visit of {declaration : int, address : address, visit : int,
 type replay = {file : string, deps : string, locations : location list,
                placeholders : bool, statement : string option,
                origin : {action : string, attempt : string} option}
-datatype target = Saved of point | Replay of replay
+datatype target = Saved of point * replay option | Replay of replay
 type blob = {input : HolbuildRunInputs.t, name : string}
 type t =
   {target : target, entry : string, arguments : string, modules : blob list,
@@ -94,7 +97,8 @@ fun parse_point line expected =
         end
       else HolbuildBuildExecTheoryActions.probe_family_for_runtime runtime deps file
     val _ =
-      if Option.getOpt (Option.map (fn pair => pair = (file, deps)) expected, true) andalso field "family" = family then ()
+      if Option.getOpt (Option.map (fn pair => pair = (file, deps)) expected, true) andalso
+         Option.getOpt (optional fields "family", family) = family then ()
       else raise Error "the checked file or dependency identity does not match the saved point"
     val saved =
       case field "state" of
@@ -108,6 +112,15 @@ fun parse_point line expected =
   end
 
 fun probe_point line = #1 (parse_point line NONE)
+
+fun short_handle line =
+  let
+    val kept = ["holbuild probe-point", "kind", "decl_start", "file", "deps", "runtime", "point", "gen", "state"]
+    fun name field = Substring.string (Substring.takel (fn c => c <> #"=") (Substring.full field))
+  in
+    String.concatWith "\t"
+      (List.filter (fn field => List.exists (fn key => key = name field) kept) (String.fields (fn c => c = #"\t") line))
+  end
 
 fun blob producer text =
   let
@@ -143,7 +156,7 @@ fun address "-" span =
          | _ => raise Error ("a wildcard proof path requires a source span: " ^ span))
   | address path span = ExactPath (path, span)
 
-fun family (Saved {family, ...}) = family
+fun family (Saved ({family, ...}, _)) = family
   | family (Replay {file, deps, ...}) = HolbuildBuildExecTheoryActions.probe_family deps file
 
 fun location "end" = End
@@ -193,7 +206,11 @@ fun parse_target fields =
           in
             if #saved point orelse Option.getOpt (optional handle_fields "gen", "") <> "" then
               if isSome statement orelse placeholders then raise Error "saved handles do not accept statements or placeholders"
-              else Saved point
+              else
+                Saved (point, Option.map (fn boundary =>
+                  {file = file, deps = deps, locations = [Before (offset (field "decl_start"))], placeholders = false,
+                   statement = if boundary = "-" then NONE else SOME (hash boundary), origin = NONE})
+                  (optional handle_fields "replay"))
             else
               let
                 val kind = case field "kind" of

@@ -1769,9 +1769,13 @@ Also accepted as
 .BI \-\-heavy\-tactic\-timeout " SECONDS"
 Set the per-step timeout of proof steps that call
 .BR metis_tac ,
-.B METIS_TAC
+.BR METIS_TAC ,
+.BR BV_DECIDE_TAC ,
+.BR AUTO_TAC ,
+.BR FORCE_TAC ,
+.B AESOP_TAC
 or
-.BR BV_DECIDE_TAC ;
+.BR BLAST_TAC ;
 .B 0
 leaves them untimed.
 By default they get twice the tactic timeout.

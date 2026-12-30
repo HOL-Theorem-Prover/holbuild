@@ -54,9 +54,11 @@ def check_edit_timings(lines: list[str], attempt: str, *, refused: bool, retried
     timings = [EditTiming(**json.loads(line.removeprefix(EDIT_TIMING_PREFIX)))
                for line in lines if line.startswith(EDIT_TIMING_PREFIX)]
     assert all(row.attempt == attempt and row.start_us <= row.end_us for row in timings), timings
-    transport = [row for row in timings if row.event in {"exec", "pull", "put"}]
-    assert len(transport) >= 3 and transport[0].event == "exec" and transport[-1].event == "put", timings
-    assert all(row.event == "pull" for row in transport[1:-1]), timings
+    startup = ["exec", "exec_call_setup", "verified_toolchain", "configure_analyser"]
+    transport = [row for row in timings if row.event in {*startup, "pull", "put"}]
+    assert len(transport) >= len(startup) + 2 and transport[-1].event == "put", timings
+    assert [row.event for row in transport[:len(startup)]] == startup, timings
+    assert all(row.event == "pull" for row in transport[len(startup):-1]), timings
     assert all(left.end_us <= right.start_us for left, right in zip(transport, transport[1:])), timings
     if refused:
         assert timings == transport, timings
@@ -234,6 +236,9 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
         if trace_timing:
             env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(identifier)
             env["HOLBUILD_REMOTE_EDIT_EXEC_START_US"] = str(time_ns() // 1000)
+        else:
+            env.pop("HOLBUILD_REMOTE_PREPARATION_TRACE", None)
+            env.pop("HOLBUILD_REMOTE_EDIT_EXEC_START_US", None)
         argv = [BINARY, "--remote-cache", REMOTE, "exec-call", seed.spec, str(LEASE), "--cache-limit-gb", str(cache_limit_gb),
                 "--cache-min-free-gb", str(cache_min_free_gb)]
         with (work / "output").open("w+") as output, subprocess.Popen(
@@ -276,6 +281,9 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
                         output.readlines(), str(identifier), refused=refuse_build, retried=check_hydrate_retry,
                         release_verdict=result["verdict"] if check_release_order else None,
                     )
+                else:
+                    output.seek(0)
+                    assert not any(line.startswith(EDIT_TIMING_PREFIX) for line in output)
             except BaseException:
                 process.kill()
                 output.seek(0)
@@ -382,11 +390,13 @@ def replay_preparation(offer, cache, work_root=ROOT):
         (work / "spec").write_bytes((ROOT / cache / "blobs" / offer["spec"]).read_bytes())
         cooperate = work / "memory"
         cooperate.mkdir()
+        environment = dict(os.environ)
+        environment.pop("HOLBUILD_REMOTE_EDIT_EXEC_START_US", None)
         result = subprocess.run(
             [BINARY, "--remote-cache", REMOTE, "--cooperate-dir", str(cooperate),
              "--machine-max-mem", "128", "--child-charge", "64",
              "exec-call", offer["spec"], offer["attempt"], "--prepare-edit", "64"],
-            cwd=work, env={**os.environ, "HOLBUILD_CACHE": str(ROOT / cache),
+            cwd=work, env={**environment, "HOLBUILD_CACHE": str(ROOT / cache),
                            "HOLBUILD_TOOL_CACHE_DIR": "inherited-tools", "HOLBUILD_SCRATCH_INPUT": "inherited-scratch",
                            "HOLBUILD_REMOTE_PREPARATION_TRACE": "prepare",
                            "TMPDIR": str(WORKER_TMP)}, capture_output=True, text=True, timeout=30,
@@ -398,6 +408,7 @@ def replay_preparation(offer, cache, work_root=ROOT):
             }
 
         assert result.returncode == 0, diagnostics()
+        assert not any(line.startswith(EDIT_TIMING_PREFIX) for line in result.stderr.splitlines()), diagnostics()
         prefix = "holbuild-preparation-v1 "
         trace = [json.loads(line.removeprefix(prefix)) for line in result.stderr.splitlines() if line.startswith(prefix)]
         assert any(row["event"] == "reservation-grant" and row["lease"].startswith("lease-preparation")
@@ -1329,6 +1340,27 @@ for script, seed, reason, evidence in (
     assert evidence in delayed_reports[-1]["error"] + delayed_reports[-1]["goal_log"], delayed_reports
     assert stopped["scan_stop"] == reason, stopped
     assert stopped["additional_failures"] == delayed_reports[1:], stopped
+
+# A proof that timed out from a failed step's state does not start there again.
+SCRIPT.write_bytes(ORIGINAL)
+build(timed_seed, "timed-edit", expected=1)
+timed_index, = (ROOT / "timed-edit" / "checkpoint-store").glob("checked-index.lease/*/current")
+
+
+def failed_step_states():
+    return {row.split(" ")[5] for row in timed_index.read_text().splitlines() if row.startswith("failed-step ")}
+
+
+stuck = ORIGINAL.replace(b'FAIL_TAC "original failure"', b"(fn g => (while true do (); ALL_TAC g))")
+seed_states = failed_step_states()
+timed = edit(stuck, timed_seed, "timed-edit")
+assert "timed out" in timed["detail"] and timed["used_state"] in seed_states, timed
+stuck_states = failed_step_states()
+below = stuck + b"\n(* below the timeout *)\n"
+timed_again = edit(below, Seed(timed["action"], timed_seed.spec), "timed-edit", previous=stuck)
+assert "timed out" in timed_again["detail"], timed_again
+assert timed_again.get("used_state") not in seed_states | stuck_states, timed_again
+discard_worker_caches("timed-edit")
 
 scan_specs = action_specs("--scan-failures", "5", "BTheory")
 assert "editcheck:BTheory" in scan_specs, scan_specs

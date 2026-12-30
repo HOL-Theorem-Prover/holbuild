@@ -339,7 +339,7 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
     val ends = declaration_ends source
     val {theorem_checkpoints, ...} = LocalBuild.action_checkpoints tc policy checkpoint_root passing_action source
     fun observe {publishable, context_paths, resumed, declaration_path, handles, continuations,
-                 resume_before, prefix_complete, source_hash, saves_before_contexts = _} =
+                 resume_before, prefix_complete, source_hash, saves_before_contexts = _, timed_out} =
       let val _ = assert "the completed continuation can update the index" publishable
           val points = Checked.read_points store (Actions.probe_family deps_key source_hash)
              {action = passing_action, deps_output_key = deps_output_key, handles = handles, continuations = continuations}
@@ -347,7 +347,7 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
         {generation = Actions.run_stamp (Time.now ()), carry_previous = true, attempt = "resumed", inputs = SOME inputs, action = passing_action,
          base_state = base_state,
          source = source, source_hash = source_hash, context_paths = context_paths, resumed = resumed, evidence = Checked.read_evidence declaration_path,
-         points = points, deps_output_key = deps_output_key, heap_key = heap_key, resume_before = resume_before,
+         points = points, timed_out = timed_out, deps_output_key = deps_output_key, heap_key = heap_key, resume_before = resume_before,
          prefix_complete = prefix_complete,
          declaration_ends = ends, theorem_checkpoints = theorem_checkpoints, timeouts = timeouts,
          preload_family = NONE})
@@ -521,7 +521,7 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
              base_state = base_state,
              source = text, source_hash = HolbuildHash.string_sha256 text, context_paths = [], resumed = NONE, resume_before = edit,
              prefix_complete = true, evidence = empty_evidence, declaration_ends = ends, theorem_checkpoints = [],
-             points = [], deps_output_key = cone_key, heap_key = heap, timeouts = new_timeouts, preload_family = NONE})
+             points = [], timed_out = false, deps_output_key = cone_key, heap_key = heap, timeouts = new_timeouts, preload_family = NONE})
           fun current () = valOf (Checked.with_record slot #source_hash)
           val _ = write "1" heap_key timeouts failed_source failure_ends
           val _ = assert "an older generation cannot replace the current one" (current () = source_hash)
@@ -620,7 +620,7 @@ val _ =
              base_state = base_state,
              source = source, source_hash = HolbuildHash.string_sha256 source, context_paths = [], resumed = NONE, resume_before = 0,
              prefix_complete = true, evidence = empty_evidence, declaration_ends = [], theorem_checkpoints = [],
-             points = [], deps_output_key = "unused", heap_key = "unused", timeouts = timeouts, preload_family = NONE}
+             points = [], timed_out = false, deps_output_key = "unused", heap_key = "unused", timeouts = timeouts, preload_family = NONE}
         end)
       val _ = stale_writer ()
       val _ = assert "an older writer cannot replace the checked index after legacy eviction"

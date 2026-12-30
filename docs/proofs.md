@@ -45,7 +45,7 @@ the limit. Some steps are treated differently, by the names that appear in them:
 
 | Step contains | Limit |
 |---|---|
-| `metis_tac`, `METIS_TAC` or `BV_DECIDE_TAC` | twice the usual one, or `--heavy-tactic-timeout` |
+| `metis_tac`, `METIS_TAC`, `BV_DECIDE_TAC`, `AUTO_TAC`, `FORCE_TAC`, `AESOP_TAC` or `BLAST_TAC` | twice the usual one, or `--heavy-tactic-timeout` |
 | a tactic of `HolSmtLib`, such as `Z3_TAC`, `CVC_TAC` or `z3_tac` | none |
 
 A step that runs out of time is tried once more with half the limit, because a slow
