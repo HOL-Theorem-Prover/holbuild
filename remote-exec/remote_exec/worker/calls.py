@@ -135,14 +135,17 @@ class _Attempt:
         preparations: PreparationQueue | None,
         *,
         checks_only: bool,
+        claimed: float,
     ) -> None:
         self.coordinator = coordinator
         self.claim = claim
         self.pins = pins
         self.checks_only = checks_only
         self.cancelled = False
-        self.claimed = time.monotonic()
+        self.claimed = claimed
         self.spans: dict[str, int] = {}
+        self.span("call-accept", claimed)
+        self.accepted = self.spawned = time.monotonic()
         self.ended: float | None = None
         received = now_us()
         deadline_us = claim.edit_deadline_us(received)
@@ -541,10 +544,8 @@ def _drive(
                     scratch_owner.pop_all()
                 return finished
 
-            attempt.span("call-release", attempt.claimed)
-            spawned = time.monotonic()
             outcome = _run_bridge(listener, driver.process, lease, attempt, cooperate_dir, heap, release_tail)
-        attempt.span("call-driver", spawned)
+        attempt.span("call-driver", attempt.spawned)
         if attempt.ended is not None:
             attempt.span("call-teardown", attempt.ended)
         if outcome == "done" and previous_source is None:
@@ -680,6 +681,8 @@ def _driver(
     attempt: _Attempt,
 ) -> Generator[_Driver]:
     if attempt.claim.previous_source is None:
+        attempt.span("call-release", attempt.accepted)
+        attempt.spawned = time.monotonic()
         env["HOLBUILD_CALL_SPAWN_US"] = str(now_us())
     else:
         env["HOLBUILD_REMOTE_EDIT_EXEC_START_US"] = str(now_us())
@@ -719,9 +722,10 @@ def run_call(
     preparations: PreparationQueue | None = None,
     *,
     reaper: Reaper | None = None,
+    received: float,
 ) -> bool:
     checks_only = cast(bool, getattr(args, "checks_only", False))
-    attempt = _Attempt(coordinator, claim, pins, preparations, checks_only=checks_only)
+    attempt = _Attempt(coordinator, claim, pins, preparations, checks_only=checks_only, claimed=received)
     with Lease(
         coordinator, str(claim.attempt_token), claim.lease_s, protection, claimed=started, renew=attempt.heartbeat
     ).held(phases) as lease:

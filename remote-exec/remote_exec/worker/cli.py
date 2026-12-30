@@ -443,6 +443,7 @@ def main() -> None:
             started = time.monotonic()
             started_us = now_us()
             claim = coordinator.claim(tiers, args.name, args.claim_wait_seconds, phases)
+            received = time.monotonic()
             call = claim.call
             action = claim.action
             if call is not None or action is not None:
@@ -483,6 +484,7 @@ def main() -> None:
                 if call is not None:
                     unavailable = run_call(
                         coordinator, args, releases, protection, call, pins, phases, started, preparations, reaper=reaper,
+                        received=received,
                     )
                 else:
                     assert action is not None

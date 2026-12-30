@@ -228,8 +228,15 @@ fun run ({url, headers} : remote) body (request : HolbuildCallRequest.t) output 
           (SOME HTTP.request_max_time_seconds) (fn line => lines := line :: !lines)
       in
         if status = 201 andalso not (isSome failure) then
-          let val id = required "call_id" (String.concat (rev (last :: !lines)))
-          in if uuid id then id else raise Error "invalid call ID from the coordinator" end
+          let
+            val response = String.concat (rev (last :: !lines))
+            val id = required "call_id" response
+          in
+            Record.call_submit_timing :=
+              List.mapPartial (fn name => Option.map (fn ms => (name, ms)) (HTTP.json_int_field name response))
+                ["turn_ms", "write_ms", "commit_ms", "producers_ms"];
+            if uuid id then id else raise Error "invalid call ID from the coordinator"
+          end
         else if status = 409 then raise Error "the call coordinator rejected the handle or invocation (HTTP 409)"
         else if transient status orelse isSome failure then retry check delays (submit stream check)
         else raise Error ("the call coordinator rejected the request (HTTP " ^ Int.toString status ^ ")")
@@ -256,7 +263,8 @@ fun run ({url, headers} : remote) body (request : HolbuildCallRequest.t) output 
         fun solve stream =
           let
             val cursor = ref (0 : LargeInt.int)
-            val id = submit stream check (HTTP.retry_delays_seconds ())
+            val id = HolbuildToolchain.time_phase "call-submit"
+              (fn () => submit stream check (HTTP.retry_delays_seconds ()))
             val _ = Record.call_id := SOME id
             val _ = Record.call_cursor := SOME 0
             val tail = ref NONE

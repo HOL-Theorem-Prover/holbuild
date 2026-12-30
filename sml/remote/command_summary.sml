@@ -12,6 +12,8 @@ val destination = ref (NONE : string option)
 val command_kind = ref (NONE : string option)
 val call_id = ref (NONE : string option)
 val call_cursor = ref (NONE : LargeInt.int option)
+(* The coordinator's split of the submission, when the answer carried it. *)
+val call_submit_timing = ref ([] : (string * LargeInt.int) list)
 val call_fleet = ref ([] : string list)
 
 fun record_call_fleet url = call_fleet := HolbuildRemoteExec.call_fleet_fields url
@@ -45,6 +47,9 @@ fun timestamp name t = number name (Time.toMilliseconds t)
 fun call_fields () =
   J.json_optional_string_field "call_id" (!call_id) @
   J.json_optional_field number "call_cursor" (!call_cursor) @
+  (if null (!call_submit_timing) then []
+   else [J.json_object_field "call_submit_timing"
+           (map (fn (name, ms) => number name ms) (!call_submit_timing))]) @
   !call_fleet
 fun pid () = LargeInt.toString (SysWord.toLargeInt (Posix.Process.pidToWord (Posix.ProcEnv.getpid ())))
 

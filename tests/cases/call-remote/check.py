@@ -52,7 +52,8 @@ class Handler(BaseHTTPRequestHandler):
         elif state["mode"] == "redirect":
             self.answer(307, Location=state["second"] + self.path)
         else:
-            self.answer(201, json.dumps({"call_id": ID}).encode())
+            timing = {"turn_ms": 1, "write_ms": 2, "commit_ms": 3, "producers_ms": 4}
+            self.answer(201, json.dumps({"call_id": ID, "timing": timing}).encode())
 
     def do_GET(self):
         requests.append((self.path, self.headers.get("Authorization")))
@@ -163,6 +164,8 @@ with server(Handler) as coordinator, server(OtherOrigin) as other:
         ]
         summary = json.loads((WORK / "results.command.json").read_bytes())
         assert summary["call_id"] == ID and summary["call_cursor"] == 1
+        assert summary["call_submit_timing"] == {"turn_ms": 1, "write_ms": 2, "commit_ms": 3, "producers_ms": 4}
+        assert "call-submit" in {phase["name"] for phase in summary["client_phases"]}
         assert not list(temp.iterdir())
 
     state["mode"] = "interrupt"

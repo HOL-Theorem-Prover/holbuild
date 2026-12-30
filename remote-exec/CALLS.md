@@ -127,8 +127,10 @@ several times gives the sum of its durations. Older workers can omit these
 timings. The result frames are available before the phase summary.
 
 `call-worker` runs from receiving the claim to sending the finish.
-`call-release` (fetching the spec and release, up to starting the driver) and
-`call-driver` (the driver from start to exit) are consecutive parts of it.
+`call-accept` (stopping background edit preparation and refreshing the cache
+members), `call-release` (fetching the spec and release, up to starting the
+driver) and `call-driver` (the driver from start to exit) are consecutive parts
+of it.
 Within `call-driver`, a saved-point call records these consecutive phases:
 `call-setup`, `call-find-state`, `call-wait-save`, `call-pin`,
 `call-toolchain`, `call-inputs`, `call-host-admit`, `call-admit`,
@@ -138,8 +140,9 @@ Within `call-driver`, a saved-point call records these consecutive phases:
 them: the last totals the time spent relaying result frames and acknowledging
 them to HOL. So does `call-teardown`, from the driver's terminal status to its
 exit. Of the interval from `last_claimed_at` to the action's `finished_at`,
-what `call-worker` doesn't cover is the claim's response and the finish's
-request in transit.
+`call-worker` leaves out the coordinator's work after the first stamp and before
+the second, the claim's response and the finish's request in transit, and any
+retry of the finish, which waits at least a second.
 An older attempt can still append a complete frame after the terminal line.
 Use collection to learn whether any such frames have committed.
 
