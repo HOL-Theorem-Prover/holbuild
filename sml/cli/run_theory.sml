@@ -834,7 +834,8 @@ local
             (ConeRoot {directory, plan_deps, ...}, SOME key) =>
               (List.app (fn {name, git, rev} =>
                  (check (); ignore (HolbuildGitCache.materialize
-                   {name = name, git = git, rev = rev, artifact_root = root, shared = true})))
+                   {name = name, git = git, rev = rev, git_root = Descriptor.checkout descriptor,
+                    artifact_root = root, shared = true})))
                  (PlanDeps.warm_checkouts {dir = directory, key = key, seed = plan_deps} descriptor)
                handle PlanDeps.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
                     | HolbuildGitCache.Error detail => raise IncrementalFallback (InvalidCone, detail)
@@ -874,7 +875,8 @@ local
       fun materialize recipes =
         List.app (fn {name, git, rev} =>
           (check (); ignore (HolbuildGitCache.materialize
-            {name = name, git = git, rev = rev, artifact_root = root, shared = true}))) recipes
+            {name = name, git = git, rev = rev, git_root = Descriptor.checkout descriptor,
+             artifact_root = root, shared = true}))) recipes
       val {dependencies, ...} =
         (PlanDeps.verified_closure {root = root, holdir = discovery_holdir, descriptor = descriptor, materialize = materialize}
           (PlanDeps.read {dir = directory, key = plan_deps_key, seed = plan_deps, delta = delta}))

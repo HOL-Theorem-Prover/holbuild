@@ -160,11 +160,11 @@ but the shim manifest is read from the package that declares the dependency.
 
 A checkout already at its pinned commit is used without network access. Otherwise
 the commit is fetched into a bare mirror under `$HOLBUILD_CACHE/git/remotes`.
-The mirror name hashes the Git URL. Relative local paths are rooted at Git's
-working directory for this hash so that projects with different origins use
-separate mirrors. Creating a mirror and fetching into it are serialized by a
-per-mirror lock, and a new mirror is cloned to a temporary
-directory and renamed into place. Publishing a checkout is serialized by
+The mirror name hashes the Git URL. Relative local package paths are rooted
+at the top-level project's source directory for both cloning and naming its
+mirror. Creating a mirror and fetching into it are serialized by a per-mirror
+lock, and a new mirror is cloned to a temporary directory and renamed into
+place. Publishing a checkout is serialized by
 `.holbuild/locks/src/<package>.lock`, and the link (or a clone's HEAD) is
 checked again under that lock.
 Temporary clones left by killed processes are removed under the lock that

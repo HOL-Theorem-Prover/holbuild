@@ -49,4 +49,17 @@ TOML
   checkout=$(readlink "$project/.holbuild/src/support")
   (cd "$project/src" && "$HOLBUILD_BIN" --offline context) > "$tmpdir/$fixture.log"
   grep -Fx "package-cache-checkout: support $checkout" "$tmpdir/$fixture.log"
+
+  if [[ $fixture == first ]]; then
+    mirror=$(find "$HOLBUILD_CACHE/git/remotes" -maxdepth 1 -type d -name '*.git')
+    echo repinned > "$support/version.txt"
+    git -C "$support" add version.txt
+    git -C "$support" commit -qm repin
+    new_rev=$(git -C "$support" rev-parse HEAD)
+    replace_once "$project/holproject.toml" "$rev" "$new_rev"
+
+    (cd "$project/src" && "$HOLBUILD_BIN" context) > "$tmpdir/repin.log"
+    require_grep '^repinned$' "$project/.holbuild/src/support/version.txt"
+    git --git-dir="$mirror" cat-file -e "$new_rev^{commit}"
+  fi
 done
