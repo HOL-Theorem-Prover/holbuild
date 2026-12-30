@@ -15,6 +15,7 @@ from pathlib import Path
 BINARY, WORK = sys.argv[1], Path(sys.argv[2])
 ID = "d8134211-1a4a-4b42-8a5d-8e0eb2962bff"
 PAYLOAD = b"first\x00\xff\n"
+SUBMIT_TIMING = {"turn_ms": 1, "write_ms": 2, "commit_ms": 3, "producers_ms": 4}
 TOKEN = "Bearer fixture"
 
 requests = []
@@ -52,8 +53,11 @@ class Handler(BaseHTTPRequestHandler):
         elif state["mode"] == "redirect":
             self.answer(307, Location=state["second"] + self.path)
         else:
-            timing = {"turn_ms": 1, "write_ms": 2, "commit_ms": 3, "producers_ms": 4}
-            self.answer(201, json.dumps({"call_id": ID, "timing": timing}).encode())
+            reply = {"call_id": ID}
+            # A retry that joins a committed call, and an older coordinator, send no timing.
+            if state["mode"] != "joined":
+                reply["timing"] = SUBMIT_TIMING
+            self.answer(201, json.dumps(reply).encode())
 
     def do_GET(self):
         requests.append((self.path, self.headers.get("Authorization")))
@@ -148,7 +152,7 @@ with server(Handler) as coordinator, server(OtherOrigin) as other:
         "call_curl_config": str(config),
     }))
 
-    for mode, curl_command in (("ok", False), ("ok", True), ("malformed", False)):
+    for mode, curl_command in (("ok", False), ("ok", True), ("joined", False), ("malformed", False)):
         requests.clear()
         state["mode"] = mode
         state["follow"] = 0
@@ -164,7 +168,7 @@ with server(Handler) as coordinator, server(OtherOrigin) as other:
         ]
         summary = json.loads((WORK / "results.command.json").read_bytes())
         assert summary["call_id"] == ID and summary["call_cursor"] == 1
-        assert summary["call_submit_timing"] == {"turn_ms": 1, "write_ms": 2, "commit_ms": 3, "producers_ms": 4}
+        assert summary.get("call_submit_timing") == (None if mode == "joined" else SUBMIT_TIMING)
         assert "call-submit" in {phase["name"] for phase in summary["client_phases"]}
         assert not list(temp.iterdir())
 
