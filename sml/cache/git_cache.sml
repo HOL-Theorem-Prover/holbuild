@@ -147,18 +147,11 @@ fun remove_temp_dirs {dir, prefix} =
 
 (* Clones into a temporary directory and renames it into place, so a mirror
    path that exists always holds a complete clone. Runs under the mirror lock. *)
-fun clone_remote relative_to git dir =
+fun clone_remote git dir =
   let
     val _ = HolbuildOffline.require_online "clone a dependency mirror"
     val tmp = dir ^ ".tmp-" ^ HolbuildFileLock.current_pid_text ()
-    val (location, destination) =
-      case relative_to of
-          NONE => ("", tmp)
-        | SOME root =>
-            (" -C " ^ quote root,
-             if Path.isAbsolute tmp then tmp else Path.concat(FS.getDir (), tmp))
-    fun command url =
-      HolbuildOffline.git_command () ^ location ^ " clone --bare " ^ quote url ^ " " ^ quote destination
+    fun command url = HolbuildOffline.git_command () ^ " clone --bare " ^ quote url ^ " " ^ quote tmp
   in
     remove_temp_dirs {dir = Path.dir dir, prefix = Path.file dir ^ ".tmp-"};
     (run_remote git (command git) command;
@@ -179,9 +172,11 @@ fun has_commit remote rev = (ignore (verify_commit remote rev); true) handle Err
    fetching into it are serialized per mirror. *)
 fun ensure_commit git_root git rev =
   let
-    val relative_to = if relative_git_path git then SOME git_root else NONE
-    (* Keep ".." components so Git and the filesystem resolve symlinks. *)
-    val source = case relative_to of NONE => git | SOME root => Path.concat(root, git)
+    (* Resolve symlinks in the project root before naming the mirror. Keep ".."
+       in the dependency path for the filesystem to resolve during the clone. *)
+    val source =
+      if relative_git_path git then Path.concat(FS.fullPath git_root, git)
+      else git
     val remote = cache_remote_dir source
   in
     if path_exists remote andalso has_commit remote rev then ()
@@ -189,7 +184,7 @@ fun ensure_commit git_root git rev =
       with_lock (remote ^ ".lock")
         (fn () =>
             (HolbuildOffline.require_online ("fetch dependency revision " ^ rev);
-             if path_exists remote then () else clone_remote relative_to git remote;
+             if path_exists remote then () else clone_remote source remote;
              if has_commit remote rev then ()
              else
                let val command = HolbuildOffline.git_command () ^ " -C " ^ quote remote ^ " fetch origin " ^ quote rev
