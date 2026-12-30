@@ -22,8 +22,8 @@ exception Limit
 
 datatype symbol = Free of string | Bound of string | Constant of string * string
 type atom = {symbol : symbol, ty : Type.hol_type, token : string}
-datatype event = Start of Term.term | Stop | Name of atom
-type expression = {term : Term.term, text : string, names : atom list}
+datatype event = Start of Term.term | Stop | Name of atom | TypeName of string
+type expression = {term : Term.term, text : string, names : atom list, start : int, finish : int}
 
 fun annotation s ann =
   let
@@ -35,6 +35,7 @@ fun annotation s ann =
       | PPBackEnd.BV (ty, _) => name (Bound s) ty
       | PPBackEnd.Const c => constant c
       | PPBackEnd.SymConst c => constant c
+      | PPBackEnd.TyV => SOME (TypeName s)
       | _ => NONE
   end
 
@@ -42,7 +43,7 @@ fun annotation s ann =
    application, fall through to HOL's own rules at the original precedence.
    Marks are smpp actions, so a printer alternative that fails leaves no
    marks in the document. *)
-fun prepare (types, terms) mark =
+fun prepare (types, terms) mark exhausted =
   let
     val {add_break, add_newline, add_string, add_xstring, ustyle, ublock, extras} =
       !Parse.current_backend
@@ -52,18 +53,18 @@ fun prepare (types, terms) mark =
         | SOME e => smpp.>> (mark e, add_xstring x)
     val backend = {add_break = add_break, add_newline = add_newline, add_string = add_string,
                    add_xstring = tagged, ustyle = ustyle, ublock = ublock, extras = extras}
-    val entering = ref false
-    fun wrap _ _ sysprint _ gravs depth tm =
-      if !entering then (entering := false; smpp.fail)
-      else if depth = 0 then raise Limit
-      else if Term.is_var tm orelse Term.is_const tm then smpp.fail
+    val entering = ref NONE
+    fun wrap _ _ sysprint _ gravs depth tm state =
+      if depth = 0 then (exhausted := true; NONE)
+      else if !exhausted orelse Term.is_var tm orelse Term.is_const tm orelse
+              Option.getOpt (Option.map (fn parent => PolyML.pointerEq (tm, parent)) (!entering), false)
+      then NONE
       else
         let
-          val _ = entering := true
-          val body = sysprint {gravs = gravs, binderp = false, depth = depth} tm
-        in
-          smpp.>> (mark (Start tm), smpp.>> (body, mark Stop))
-        end
+          fun print_body () =
+            let val body = sysprint {gravs = gravs, binderp = false, depth = depth} tm
+            in smpp.>> (mark (Start tm), smpp.>> (body, mark Stop)) state end
+        in Portable.with_flag (entering, SOME tm) print_body () end
     val pattern = Term.mk_var ("holbuild_span", Type.alpha)
     val grammar = term_grammar.add_user_printer (" holbuild span ", pattern, wrap) terms
     val pp = term_pp.pp_term grammar types backend
@@ -81,13 +82,15 @@ fun recording () =
   let
     val node_limit = 8192
     val nodes = ref node_limit
+    val exhausted = ref false
     val bytes = ref 131072
     val expressions = ref 256
     (* Zero columns keep HOL's line wrapping. An event id refers to the
        printer action that survived backtracking and was actually laid out. *)
     val events = ref ([] : event list)
     fun mark e state =
-      let
+      if !nodes = 0 then (exhausted := true; smpp.nothing state)
+      else let
         val _ = spend nodes 1
         val id = node_limit - !nodes
         val _ = events := e :: !events
@@ -101,7 +104,7 @@ fun recording () =
         val level = show_types ()
         val octal = !base_tokens.allow_octal_input
         fun build () =
-          let val pp = prepare (types, terms) mark
+          let val pp = prepare (types, terms) mark exhausted
           in cache := SOME (types, terms, level, octal, pp); pp end
         val pp =
           case !cache of
@@ -113,15 +116,20 @@ fun recording () =
     fun replay ({render, shown, ...} : goal) =
       let
         val chunks = ref []
-        fun emit s = (spend bytes (size s); chunks := s :: !chunks)
+        fun emit s =
+          if size s > !bytes then exhausted := true
+          else if !exhausted then () else (spend bytes (size s); chunks := s :: !chunks)
         val first = node_limit - !nodes + 1
         val _ = events := []
         val _ = if size shown > !bytes then raise Limit else render emit
+        val _ = if !exhausted then raise Limit else ()
         val table = Vector.fromList (rev (!events))
         val parts = String.fields (fn c => c = #"\000") (String.concat (rev (!chunks)))
         val stack = ref []
         val found = ref []
         val atoms = ref []
+        val typed = ref []
+        val tyvars = ref []
         val count = ref 0
         val offset = ref 0
         fun record tm start prior_names =
@@ -130,19 +138,25 @@ fun recording () =
             val names = rev (List.take (!atoms, !count - prior_names))
             val text = String.substring (shown, start, !offset - start)
             val _ = if text = "..." then raise Limit else ()
-          in found := {term = tm, text = text, names = names} :: !found end
+          in found := {term = tm, text = text, names = names, start = start, finish = !offset} :: !found end
         fun event (Start tm) = stack := (tm, !offset, !count) :: !stack
           | event Stop =
               let val (tm, start, n) = hd (!stack)
               in stack := tl (!stack); record tm start n end
-          | event (Name atom) = (count := !count + 1; atoms := atom :: !atoms)
+          | event (Name atom) =
+              (typed := (atom, !offset + size (#token atom)) :: !typed;
+               count := !count + 1; atoms := atom :: !atoms)
+          | event (TypeName token) = tyvars := token :: !tyvars
+        fun result () =
+          if !offset = size shown andalso null (!stack)
+          then SOME (!found, !typed, !tyvars)
+          else NONE
         fun consume (s :: rest) =
               if not (Substring.isPrefix s (Substring.extract (shown, !offset, NONE))) then NONE
               else
                 (offset := !offset + size s;
                  case rest of
-                     [] => if !offset = size shown andalso null (!stack)
-                           then SOME (!found) else NONE
+                     [] => result ()
                    | id :: more => (event (Vector.sub (table, valOf (Int.fromString id) - first)); consume more))
           | consume [] = NONE
       in
@@ -156,54 +170,90 @@ fun describe (Free s) = "free " ^ s
 
 fun compact text = String.concat (String.tokens Char.isSpace text)
 
-fun visible_type shown token ty =
-  let val name = compact token
-  in String.isSubstring (name ^ compact ty) shown end
+(* The free-variable list is printed by goalStack, outside the term
+   backend. Here a whole entry is made of a name, a break and a type. *)
+fun free_variables shown =
+  let
+    val header = "\n\nFree variables:"
+    val (_, suffix) = Substring.position header (Substring.full shown)
+    val body = Substring.string (Substring.triml (size header) suffix)
+    fun normalize c = if Char.isSpace c then #" " else c
+    fun split text =
+      let val (row, more) = Substring.position "  " text
+      in
+        if Substring.isEmpty more then [compact (Substring.string row)]
+        else compact (Substring.string row) :: split (Substring.dropl Char.isSpace more)
+      end
+  in split (Substring.full (String.map normalize body)) end
 
-fun difference shown (a : atom, b : atom) =
+fun displayed shown (names : (atom * int) list, type_names) =
+  let
+    val frees = free_variables shown
+    fun matches (a : atom) (b : atom, offset) =
+      #symbol a = #symbol b andalso #ty a = #ty b andalso
+      Substring.isPrefix ":" (Substring.dropl Char.isSpace (Substring.extract (shown, offset, NONE)))
+    fun annotated (a : atom) =
+      List.exists (matches a) names orelse
+      (case #symbol a of
+           Free name => List.exists (fn row => row = name ^ compact (Parse.type_to_string (#ty a))) frees
+         | _ => false)
+    fun tv name =
+      List.exists (fn v => name = v) type_names orelse
+      List.exists (fn row =>
+        case String.fields (fn c => c = #":") row of
+            [_, ty] => List.exists (fn v => name = v)
+              (String.tokens (Char.contains "()->#,;[].") ty)
+          | _ => false) frees
+  in (annotated, tv) end
+
+fun variable (Constant _) = false
+  | variable _ = true
+
+fun difference annotated (a : atom, b : atom) =
   if #token a <> #token b then NONE
-  else if #symbol a <> #symbol b then
+  else if #symbol a <> #symbol b andalso
+          not (variable (#symbol a) andalso variable (#symbol b)) then
     SOME (describe (#symbol a) ^ " vs " ^ describe (#symbol b))
   else if #ty a <> #ty b then
     let
       val left = Parse.type_to_string (#ty a)
       val right = Parse.type_to_string (#ty b)
-      val annotated = visible_type shown (#token a)
     in
-      if annotated left orelse annotated right then NONE
+      if annotated a orelse annotated b then NONE
       else SOME (#token a ^ " " ^ left ^ " vs " ^ right)
     end
   else NONE
 
-fun first_difference shown (a :: more, b :: rest) =
-      (case difference shown (a,b) of
-           NONE => first_difference shown (more, rest)
+fun first_difference annotated (a :: more, b :: rest) =
+      (case difference annotated (a,b) of
+           NONE => first_difference annotated (more, rest)
          | some => some)
   | first_difference _ _ = NONE
 
-fun comparisons shown (entries : expression list) =
+fun comparisons annotated (entries : expression list) =
   let
-    val hints = ref ([] : (string * string) list)
-    fun compare ({term, text, names} : expression) (other : expression) =
-      if text <> #text other orelse length (!hints) >= 6 orelse
-         Term.aconv term (#term other) then ()
-      else
-        case first_difference shown (names, #names other) of
-            NONE => ()
-          | SOME why =>
-              if List.exists (fn (cause, _) => why = cause) (!hints) then ()
-              else hints := (why, text) :: !hints
-    fun pairs [] = ()
-      | pairs (a :: rest) = (List.app (compare a) rest; pairs rest)
-    val _ = pairs entries
-    fun hint (why, text) =
-      (lookalike, "\"" ^ text ^ "\" prints the same but differs: " ^ why)
-  in map hint (rev (!hints)) end
+    val pairs = ref ([] : (expression * expression * string) list)
+    fun contains (outer : expression) (inner : expression) =
+      #start outer <= #start inner andalso #finish inner <= #finish outer
+    fun compare (a : expression) (b : expression) =
+      let
+        fun covered (left, right, _) = contains left a andalso contains right b
+      in
+        if #text a <> #text b orelse Term.aconv (#term a) (#term b) orelse
+           List.exists covered (!pairs) then ()
+        else
+          Option.app (fn why => pairs := (a, b, why) :: !pairs)
+            (first_difference annotated (#names a, #names b))
+      end
+    fun visit [] = ()
+      | visit (a :: rest) = (List.app (compare a) rest; visit rest)
+    val _ = visit entries
+    fun hint (a : expression, _, why) =
+      (lookalike, "\"" ^ #text a ^ "\" prints the same but differs: " ^ why)
+  in map hint (rev (!pairs)) end
 
-fun hidden shown (entries : expression list) =
+fun hidden visible (entries : expression list) =
   let
-    fun delimiter c = Char.isSpace c orelse Char.contains "():#,;[].->" c
-    val tokens = String.tokens delimiter shown
     val seen = ref ([] : Type.hol_type list)
     fun missing text (v, notes) =
       if length notes >= 6 orelse List.exists (fn ty => ty = v) (!seen) then notes
@@ -212,12 +262,21 @@ fun hidden shown (entries : expression list) =
           val _ = if length (!seen) >= 256 then raise Limit else seen := v :: !seen
           val s = PP.pp_to_string 240 Parse.pp_type_without_colon v
         in
-          if List.exists (fn token => token = s) tokens then notes
+          if visible s then notes
           else (hidden_tyvar, "Hidden type variable " ^ s ^ " in \"" ^ text ^ "\"") :: notes
         end
     and collect ({text, term, ...} : expression, notes) =
       List.foldl (missing text) notes (Term.type_vars_in_term term)
   in List.foldl collect [] entries end
+
+fun normalized text =
+  let
+    fun line s =
+      if String.isSuffix "\r" s then String.substring (s, 0, size s - 1) else s
+    val lines = map line (String.fields (fn c => c = #"\n") text)
+    fun trim (s :: rest) = if CharVector.all Char.isSpace s then trim rest else s :: rest
+      | trim [] = []
+  in String.concatWith "\n" (rev (trim (rev lines))) end
 
 fun scan {goals, seconds} =
   let
@@ -228,9 +287,10 @@ fun scan {goals, seconds} =
       if length (!notes) >= 6 then ()
       else case replay goal of
           NONE => ()
-        | SOME entries =>
+        | SOME (entries, names, variables) =>
             let
-              val sha256 = digest shown
+              val (annotated, visible) = displayed shown (names, variables)
+              val sha256 = digest (normalized shown)
               fun add (kind, text) =
                 if length (!notes) >= 6 then ()
                 else
@@ -240,7 +300,7 @@ fun scan {goals, seconds} =
                   in notes := {kind = kind, index = index, total = total,
                                sha256 = sha256, text = text} :: !notes end
             in
-              List.app add (comparisons (compact shown) entries @ hidden shown entries)
+              List.app add (comparisons annotated entries @ hidden visible entries)
             end
 
     (* The deadline can kill the printing thread. Restore in the waiter. *)

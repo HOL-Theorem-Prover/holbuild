@@ -45,8 +45,9 @@ fun check label fragments g =
   let
     val row = display g
     val notes = scan [row]
+    val expected = HolbuildSha256.string_hex (String.substring (#shown row, 0, size (#shown row) - 1))
     fun right ({sha256, kind, text, ...} : Hints.note) =
-      kind = Hints.lookalike andalso sha256 = HolbuildSha256.string_hex (#shown row) andalso
+      kind = Hints.lookalike andalso sha256 = expected andalso
       List.all (fn word => String.isSubstring word text) fragments
   in
     require (label ^ ": " ^ #shown row ^ String.concatWith ", " (map #text notes))
@@ -79,6 +80,17 @@ val succ = ``SUC n``;
 val pred = ``PRE n``;
 val g : goal = ([], mk_eq (succ, pred));
 val _ = check "two constants" ["g n", "SUC", "PRE"] g;
+val _ = check "LET fallback" ["g n", "SUC", "PRE"] ([``bool$LET (h:num -> bool) 0``], #2 g);
+val nested = scan [display ([``!x:num. I x = x``], ``!x:bool. I x = x``)];
+val _ = require "outermost only" (length nested = 1);
+val independent = scan [display ([``LENGTH ([]:num list) = 1``, ``LENGTH ([]:bool list) = 1``,
+  ``NULL ([]:num list)``], ``NULL ([]:bool list)``)];
+val _ = require "two independent pairs"
+  (length (List.filter (fn {kind, ...} => kind = Hints.lookalike) independent) = 2);
+val _ = check "free and bound" ["LENGTH", "num", "bool"]
+  ([``z + LENGTH ([]:num list) = 5``], ``!z. z + LENGTH ([]:bool list) = 5``);
+val _ = fvs (fn () => check "unrelated type annotation" ["num", "bool"]
+  ([``LENGTH ([]:num list) = 1``, ``(zmax:num) = 0``], ``LENGTH ([]:bool list) = 1``));
 val xi = Term.mk_var ("\206\190", Term.type_of (Term.rand succ));
 val _ = check "Unicode" ["g \206\190", "SUC", "PRE"]
   ([], mk_eq (Term.mk_comb (Term.rator succ, xi), Term.mk_comb (Term.rator pred, xi)));
@@ -91,6 +103,9 @@ val _ = quiet "operator" ([``x + y = 1``], ``p + q = 2``);
 val polymorphic : goal = ([], ``LENGTH [] = 0``);
 val _ = require "hidden" (List.exists (fn {kind, ...} => kind = Hints.hidden_tyvar)
   (scan [display polymorphic]));
+val alpha = Term.mk_var ("\206\177", bool);
+val _ = require "variable named alpha" (List.exists (fn {kind, ...} => kind = Hints.hidden_tyvar)
+  (scan [display ([alpha], #2 polymorphic)]));
 val _ = typed (fn () => quiet "earlier annotations" ([], ``!z:'a. I z = z``));
 val _ = fvs (fn () => quiet "free variables" ([], ``(h:'a -> bool) y``));
 val _ = Portable.with_flag (Globals.max_print_depth, 1) (quiet "depth") g;
@@ -98,6 +113,11 @@ val {shown, render, ...} = display g;
 fun altered text = {index = 0, total = 0, shown = text, render = render};
 val _ = require "cut" (null (scan [altered (String.substring (shown, 0, 4))]));
 val _ = require "mismatch" (null (scan [altered (shown ^ " ")]));
+val _ = require "normalized digest" (List.exists
+  (fn {sha256, ...} => sha256 = HolbuildSha256.string_hex (String.substring (shown, 0, size shown - 1)))
+  (scan [{index = 0, total = 0, shown = shown ^ "\r\n \r\n",
+          render = fn emit => (render emit; emit "\r\n \r\n")}]));
+val _ = Portable.with_flag (Globals.max_print_depth, 1) (quiet "assumption depth") same;
 val previous = Parse.set_term_printer (fn _ => PP.add_string "custom");
 fun broken _ = raise Fail "replay failed";
 val _ = require "error" (null (scan [altered shown, {index = 2, total = 2, shown = shown, render = broken}]));
@@ -118,6 +138,7 @@ val _ = print ("50 assumptions: " ^ LargeInt.toString ms ^ " ms, " ^
                Int.toString (!preparations) ^ " printer preparations\n");
 val _ = require "printer cost" (!preparations = 1 andalso ms < 500 andalso not (null result));
 val _ = require "expression bound" (null (scan [display (List.tabulate (257, fn _ => a), b)]));
+val _ = quiet "node limit" (List.tabulate (100, fn _ => list_mk_conj (List.tabulate (50, fn _ => a))), b);
 val _ = temp_clear_overloads_on "g";
 val _ = hide "SUC";
 val _ = hide "PRE";
