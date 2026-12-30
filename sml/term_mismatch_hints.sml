@@ -263,15 +263,6 @@ fun hidden visible (entries : expression list) =
       List.foldl (missing text) notes (Term.type_vars_in_term term)
   in List.foldl collect [] entries end
 
-fun normalized text =
-  let
-    fun line s =
-      if String.isSuffix "\r" s then String.substring (s, 0, size s - 1) else s
-    val lines = map line (String.fields (fn c => c = #"\n") text)
-    fun trim (s :: rest) = if CharVector.all Char.isSpace s then trim rest else s :: rest
-      | trim [] = []
-  in String.concatWith "\n" (rev (trim (rev lines))) end
-
 fun scan {goals, seconds} =
   let
     val notes = ref ([] : note list)
@@ -284,7 +275,7 @@ fun scan {goals, seconds} =
         | SOME (entries, names, variables, tail) =>
             let
               val (annotated, visible) = displayed tail (terms, names, variables)
-              val sha256 = digest (normalized shown)
+              val sha256 = digest (HolbuildMismatchReport.normalized shown)
               fun add (kind, text) =
                 if length (!notes) >= 6 then ()
                 else

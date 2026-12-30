@@ -9,6 +9,8 @@ val () = List.app use
    "sml/spawn.sml",
    "sml/temp_path.sml",
    "sml/hash.sml",
+   "sml/mismatch_report.sml",
+   "sml/core/mismatch_notes.sml",
    "sml/core/status.sml"];
 
 val status = HolbuildStatus.create {total = 1, jobs = 2};

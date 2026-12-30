@@ -51,6 +51,7 @@ require_file "$tmpdir/custom-man/holbuild.1"
 for file in smlnj.txt sml-toml hol4.txt; do require_file "$tmpdir/relocated/share/holbuild/copyrights/$file"; done
 require_file "$tmpdir/relocated/share/holbuild/sml/analyser/analyser_main.sml"
 require_file "$tmpdir/relocated/share/holbuild/sml/diagnostic_limits.sml"
+require_file "$tmpdir/relocated/share/holbuild/sml/mismatch_report.sml"
 for file in "${completions[@]}"; do require_file "$tmpdir/relocated/$file"; done
 
 use_case_cache "$tmpdir/custom-cache"

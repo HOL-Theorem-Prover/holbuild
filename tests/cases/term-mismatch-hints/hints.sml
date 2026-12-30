@@ -9,6 +9,7 @@ struct
   fun pp_term tmG tyG backend =
     (preparations := !preparations + 1; term_pp.pp_term tmG tyG backend)
 end;
+val _ = load "mismatch_report";
 val _ = load "term_mismatch_hints";
 
 val modern = Option.isSome (#lookupStruct PolyML.globalNameSpace "HOLFlags");

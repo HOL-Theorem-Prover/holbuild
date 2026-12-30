@@ -293,6 +293,14 @@ A `verdict` has:
 | `execution_rows` | the corresponding step timing rows, with `--session-checkpoints` and a `run_id` |
 | `toolchain_exact` | the exact HOL toolchain used for the recorded execution, with `--session-checkpoints` and a `run_id` |
 
+With `HOLBUILD_INTERNAL_MISMATCH_HINTS=1`, `proof_failure` may include a `notes` array.
+Each note has `kind` (`lookalike`, `hidden_tyvar` or `match_mismatch`), `text`,
+`sibling_index` and `sibling_count` (goals numbered from 1), and `slice_sha256`,
+the digest of the displayed goal with CRLF normalized and trailing blank lines
+removed. An early verdict precedes the search. The final `failed` event includes
+`proof_failure` if notes are available. Scan rows can carry notes in
+`additional_failures` once the scan ends.
+
 In a passing pipelined verdict, `timings.loadparentwait` measures time waiting
 for parent files during HOL load, in milliseconds. It is included in
 `timings.holload`. `timings.finalswait` measures the wait for final parents

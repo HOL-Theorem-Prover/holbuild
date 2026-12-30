@@ -42,4 +42,6 @@ val () = List.app use
    "sml/cache/theory_cache_manifest.sml",
    "sml/cache/fs_cache_backend.sml",
    "sml/cache/cache_transfer.sml",
+   "sml/mismatch_report.sml",
+   "sml/core/mismatch_notes.sml",
    "sml/core/status.sml"];

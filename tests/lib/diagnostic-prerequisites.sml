@@ -3,7 +3,7 @@ use "tests/lib/analyser-prerequisites.sml";
 use "sml/project/dependencies.sml";
 val () = List.app use
   ["sml/version.sml",
-   "sml/diagnostic_limits.sml",
+   "sml/diagnostic_limits.sml", "sml/mismatch_report.sml",
    "sml/core/suggest.sml",
    "sml/core/manifest_util.sml",
    "sml/project/package_definition.sml",

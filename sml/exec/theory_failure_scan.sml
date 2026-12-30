@@ -13,6 +13,8 @@ structure HolbuildTheoryFailureScan :> sig
                 report_failure : string list -> unit, report_point : string list -> unit,
                 install_point : ({index : int, handle_line : string} -> (unit -> unit) -> bool) option,
                 retained_log : log_observer option} -> t
+  val with_notes : (int -> string -> HolbuildMismatchNotes.note list) -> int ->
+    HolbuildStatus.proof_failure -> HolbuildStatus.proof_failure
   val read_proof_failure : source -> string -> HolbuildStatus.proof_failure * LargeInt.int
   val expired : t -> unit -> bool
   val poll : t -> {child_done : bool} -> unit
@@ -125,8 +127,11 @@ fun read_proof_failure ({source_file, source_text, boundaries, termination_diagn
        Int.toString (HolbuildTheoryDiagnostics.column_number_at source_text start)]
   in
     ({row = location ^ "\t" ^ row, declaration_line = if detailed then SOME (line_number decl) else NONE,
-      hol_exception = hol_exception} : HolbuildStatus.proof_failure, timestamp)
+      hol_exception = hol_exception, notes = []} : HolbuildStatus.proof_failure, timestamp)
   end
+
+fun with_notes attach index ({row, declaration_line, hol_exception, ...} : HolbuildStatus.proof_failure) =
+  {row = row, declaration_line = declaration_line, hol_exception = hol_exception, notes = attach index row}
 
 fun poll_failure ({dir, index, source, seconds, first, build_log, rows, report_failure, ...} : t) child_done =
   let
@@ -189,7 +194,7 @@ fun poll_points (scan as {dir, index, point_index, report_point, ...} : t) insta
 fun poll (scan as {install_point, ...} : t) {child_done} =
   (poll_failure scan child_done; Option.app (fn install => poll_points scan install child_done) install_point)
 
-fun finish_log (scan as {dir, timed_out, rows, summary, build_log, retained_log, ...} : t)
+fun finish_log (scan as {dir, first, timed_out, rows, summary, build_log, retained_log, ...} : t)
                {interrupted, reserved_bytes, refresh, after_trailer} =
   if not (failed scan orelse isSome (primary_log scan)) then ()
   else
@@ -209,8 +214,18 @@ fun finish_log (scan as {dir, timed_out, rows, summary, build_log, retained_log,
                SOME offset => if offset >= 0 andalso offset <= primary_bytes then primary_bytes - offset else primary_bytes
              | NONE => primary_bytes
         end
+      val failures =
+        if HolbuildMismatchReport.enabled () then
+          let
+            val attach = HolbuildMismatchNotes.read (Path.concat (dir, "scan-hints"))
+            fun add (row, (index, acc)) = (index - 1, with_notes attach index row :: acc)
+          in
+            first := Option.map (with_notes attach 0) (!first);
+            #2 (List.foldl add (length (!rows), []) (!rows))
+          end
+        else rev (!rows)
       val retained = if failed scan then
-        let val report = {reason = reason, failures = rev (!rows), omitted = 0}
+        let val report = {reason = reason, failures = failures, omitted = 0}
         in SOME (case Option.mapPartial #row_limit retained_log of
                      NONE => report
                    | SOME limit => HolbuildStatus.limit_scan_summary (limit (diagnostic_bytes ()) (reserved_bytes ())) report)

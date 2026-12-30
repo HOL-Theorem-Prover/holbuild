@@ -44,12 +44,14 @@ struct
   structure Diagnostics = HolbuildBuildExecWorkerDiagnostics
 
   fun event emit kind fields = emit (Wire.object (Status.json_string_field "type" kind :: fields))
-  fun failure_event emit classification detail missing memory_cause =
-    event emit "failed"
+  fun failure_fields classification detail missing memory_cause =
       [Status.json_string_field "kind" classification,
        Status.json_string_field "detail" detail,
        Wire.field "missing" (Wire.array (map Wire.string missing)),
        Wire.field "memory_cause" (Wire.nullable Wire.string memory_cause)]
+  fun failure_event emit classification detail missing cause =
+    event emit "failed" (failure_fields classification detail missing cause)
+
   fun millis start = Time.toMilliseconds (Time.- (Time.now (), start))
 
   fun kind failure =
@@ -131,7 +133,7 @@ struct
       if isSome started then Diagnostics.merge_phases (Diagnostics.hol_log_phases early path started (Option.map #ended outcome))
       else []
     end
-  fun send_verdict (report as {tc, first_changed, check_runtime_module, metrics, verdict, proof_failure, proof_source, ...} : t)
+  fun send_verdict (report as {emit, tc, first_changed, check_runtime_module, metrics, verdict, proof_failure, proof_source, ...} : t)
       run_id record_verdict phases handles rows failed detail scan =
     let
       val {started, launched_at, ...} = child report
@@ -163,8 +165,9 @@ struct
     in
       if isSome started then check_runtime_module (send report) else ();
       record_verdict ();
-      send report "verdict"
-        ([Status.json_bool_field "ok" (not (isSome failed)),
+      locked report (fn () => emit (Status.with_note_limit (fn room =>
+        Wire.object ([Status.json_string_field "type" "verdict",
+          Status.json_bool_field "ok" (not (isSome failed)),
          Wire.field "failure" (Wire.nullable Wire.string failure),
          Status.json_string_field "detail" detail,
          Wire.field "probe_points" (Wire.array (map Wire.string handles)),
@@ -181,10 +184,10 @@ struct
          @ Status.json_optional_string_field "failure_kind" failure_kind
          @ (case (failed, !proof_failure) of
                 (SOME Failure.ProofFailure, SOME row) =>
-                  [Wire.field "proof_failure" (Wire.object (Status.scan_failure_fields row))]
+                  [Wire.field "proof_failure" (Wire.object (Status.scan_failure_with_notes room row))]
               | _ => [])
-         @ Status.scan_summary_fields
-             (Option.map (Status.limit_scan_summary (Base.fleet_scan_row_limit true 0 0)) scan));
+         @ Status.scan_summary_with_notes room
+             (Option.map (Status.limit_scan_summary (Base.fleet_scan_row_limit true 0 0)) scan)))));
       verdict := (case failed of NONE => PassingVerdict | SOME cause => FailingVerdict cause)
     end
 
@@ -232,7 +235,7 @@ struct
        Wire.field "cutoff" (binding ^ String.translate (fn #"\n" => "" | c => String.str c) suffix)]
     end
 
-  fun failed (report as {emit, ...} : t) record failure detail missing scan =
+  fun failed (report as {emit, proof_failure, ...} : t) record failure detail missing scan =
     let
       val code = Failure.failure_exit_code failure
       val _ =
@@ -240,7 +243,21 @@ struct
           recorded_verdict report record (SOME failure) detail scan
         else ()
     in
-      failure_event emit (kind failure) detail missing (!Diagnostics.memory_cause);
+      (case (failure, !proof_failure) of
+           (Failure.ProofFailure, SOME (row as {notes = _ :: _, ...})) =>
+             let
+               val base = Status.json_string_field "type" "failed" ::
+                 failure_fields (kind failure) detail missing (!Diagnostics.memory_cause)
+               val plain = Wire.object base
+               val bare = Status.scan_failure_fields row
+               val prefix = Wire.field "proof_failure" (Wire.object bare)
+               val room = ref (67108864 - size plain - size prefix - 2)
+               val fields = Status.scan_failure_with_notes room row
+             in
+               if fields = bare then emit plain
+               else emit (Wire.object (base @ [Wire.field "proof_failure" (Wire.object fields)]))
+             end
+         | _ => failure_event emit (kind failure) detail missing (!Diagnostics.memory_cause));
       code
     end
 end
