@@ -12,16 +12,19 @@ structure HolbuildAnalyserTheorySpanExtract : sig
      quote_start : int, quote_end : int, quote_text : string,
      tactic_start : int, tactic_end : int, tactic_text : string, proof_body : int * int}
   datatype boundary_mode = KeepErrored | Strict | Recovering
+  type declaration = {start : int, stop : int, kind : string, name : string}
 
   val scan_spans:
     string -> string -> {boundaries : boundary_mode option, terminations : bool, declarations : bool} ->
     {boundaries : boundary list, errors : string list, terminations : termination list,
-     declarations : (int * int) list, line_pragmas : {offset : int, line : int, col : int option} list,
+     declarations : declaration list, line_pragmas : {offset : int, line : int, col : int option} list,
      termination_error : string option}
 end =
 struct
 
 exception Error of string
+structure AST = HOLSourceAST
+type declaration = {start : int, stop : int, kind : string, name : string}
 
 type boundary = {kind : string, name : string, safe_name : string, in_local : bool, theorem_start : int,
                  theorem_stop : int, boundary : int, tactic_start : int,
@@ -165,6 +168,143 @@ fun termination_diagnostic source in_local {definition_, name, attrs, colon, quo
    theorem's plan keep such blocks. *)
 datatype boundary_mode = KeepErrored | Strict | Recovering
 
+fun head_name (AST.Ident {id = (_, name), ...}) = SOME name
+  | head_name (AST.App (f, _)) = head_name f
+  | head_name (AST.Parens {exp, ...}) = head_name exp
+  | head_name (AST.Typed {exp, ...}) = head_name exp
+  | head_name _ = NONE
+
+fun pattern_label source pattern =
+  let
+    val (start, stop) = AST.expSpan pattern
+    val text = String.concatWith " " (String.tokens Char.isSpace (slice source start stop))
+    val limit = 100
+    val suffix = "..."
+    fun display ((raw, code), _) =
+      {width = size raw,
+       rendered = if code < 32 orelse (127 <= code andalso code <= 159) orelse
+                     (0xD800 <= code andalso code <= 0xDFFF)
+                  then "?" else raw}
+    fun next offset =
+      let val window = String.substring (text, offset, Int.min (4, size text - offset))
+      in Option.map display (UTF8.getChar window)
+         handle UTF8.BadUTF8 _ => SOME {width = 1, rendered = "?"}
+      end
+    fun shortened _ [] = suffix
+      | shortened left (parts as part :: rest) =
+          if left >= size suffix then String.concat (List.revAppend (parts, [suffix]))
+          else shortened (left + size part) rest
+    fun prefix offset left parts =
+      case next offset of
+          NONE => String.concat (rev parts)
+        | SOME {width, rendered} =>
+            if size rendered > left then shortened left parts
+            else prefix (offset + width) (left - size rendered) (rendered :: parts)
+  in if text = "" then NONE else SOME (prefix 0 limit []) end
+
+fun value_name source ({pat, eq, ...} : AST.valbind) =
+  let
+    fun call_head () = Option.mapPartial (head_name o #exp) eq
+    fun name (AST.Ident {id = (_, id), ...}) = SOME id
+      | name (AST.Parens {exp, ...}) = name exp
+      | name (AST.Typed {exp, ...}) = name exp
+      | name (AST.Wild _) = call_head ()
+      | name (AST.Unit _) = call_head ()
+      | name (AST.ExpEmpty _) = NONE
+      | name _ = pattern_label source pat
+  in name pat end
+
+fun function_names bindings =
+  let fun binding_name (AST.Infix {id = (_, name), ...}) = SOME name
+        | binding_name (AST.App (f, _)) = binding_name f
+        | binding_name (AST.Parens {exp, ...}) = binding_name exp
+        | binding_name (AST.Typed {exp, ...}) = binding_name exp
+        | binding_name pat = head_name pat
+      fun name ([] : AST.fvalarm list) = NONE
+        | name ({pat, ...} :: _) = binding_name pat
+  in List.mapPartial name bindings end
+
+fun infrastructure_name name =
+  case List.last (String.fields (fn c => c = #".") name) of
+      "load" => SOME "load"
+    | "new_theory" => SOME "new-theory"
+    | "export_theory" => SOME "export-theory"
+    | _ => NONE
+
+fun first_some f [] = NONE
+  | first_some f (x :: xs) =
+      case f x of NONE => first_some f xs | found => found
+
+fun infrastructure_call exp =
+  let
+    fun both (left, right) = first_some infrastructure_call [left, right]
+    fun many ({args, ...} : AST.exp AST.separated) = first_some infrastructure_call args
+  in
+    case exp of
+        AST.App (f, x) =>
+          (case Option.mapPartial infrastructure_name (head_name f) of
+               NONE => both (f, x)
+             | found => found)
+      | AST.Parens {exp, ...} => infrastructure_call exp
+      | AST.Typed {exp, ...} => infrastructure_call exp
+      | AST.Sequence {elems, ...} => many elems
+      | AST.Tuple {elems, ...} => many elems
+      | AST.List {elems, ...} => many elems
+      | AST.Record {elems = {args, ...}, ...} =>
+          first_some (fn AST.LabEq {exp, ...} => infrastructure_call exp | _ => NONE) args
+      | AST.Infix {left, right, ...} => both (left, right)
+      | AST.AndAlso {left, right, ...} => both (left, right)
+      | AST.OrElse {left, right, ...} => both (left, right)
+      | AST.LetInEnd {dec, exps, ...} =>
+          (case first_some infrastructure_dec dec of NONE => many exps | found => found)
+      | AST.Handle {exp, elems, ...} => first_some infrastructure_call (exp :: map #exp elems)
+      | AST.Case {exp, elems, ...} => first_some infrastructure_call (exp :: map #exp elems)
+      | AST.IfThenElse {exp1, exp2, else_, ...} =>
+          first_some infrastructure_call (exp1 :: exp2 :: List.mapPartial (Option.map #exp3) [else_])
+      | AST.While {exp1, exp2, ...} => both (exp1, exp2)
+      | AST.Raise {exp, ...} => infrastructure_call exp
+      | AST.HOLFullQuote {quote, ...} => first_some antiquote_call quote
+      | AST.HOLQuote {quote, ...} => first_some antiquote_call quote
+      | _ => NONE
+  end
+and antiquote_call (AST.QuoteAntiq {exp, ...}) = infrastructure_call exp
+  | antiquote_call _ = NONE
+and infrastructure_dec (AST.DecVal {elems = {args, ...}, ...}) =
+      first_some (fn ({eq, ...} : AST.valbind) => Option.mapPartial (infrastructure_call o #exp) eq) args
+  | infrastructure_dec (AST.DecLocal {dec1, dec2, ...}) = first_some infrastructure_dec (dec1 @ dec2)
+  | infrastructure_dec (AST.DecExp exp) = infrastructure_call exp
+  | infrastructure_dec _ = NONE
+
+fun declaration_label source start dec =
+  let
+    fun label kind names =
+      (kind, case names of [] => kind ^ "@" ^ Int.toString start | _ => String.concatWith "," names)
+    fun ml kind names = label (getOpt (infrastructure_dec dec, kind)) names
+    fun named kind (_, name) = (kind, name)
+    fun type_name (AST.UnquotedId (_, name)) = name
+      | type_name (AST.QuotedId (_, name)) = name
+  in
+    case dec of
+        AST.HOLDefinition {id, termination, ...} =>
+          named (if isSome termination then "definition-with-termination" else "definition") id
+      | AST.HOLDatatype _ => label "datatype" []
+      | AST.HOLInductiveDecl {id, co, ...} => named (if co then "coinductive" else "inductive") id
+      | AST.HOLQuoteDecl {id, ...} => named "quote" id
+      | AST.HOLType {id, overload, ...} => (if overload then "overload" else "type", type_name id)
+      | AST.HOLTheoremDecl {id, ...} => named "theorem" id
+      | AST.HOLSimpleThm {id, ...} => named "theorem" id
+      | AST.HOLResume {id = (_, name), attrs, ...} => ("resume", #name (resume_label_and_attrs name attrs))
+      | AST.HOLFinalise {id, ...} => named "finalise" id
+      | AST.HOLTheory {id, ...} => named "theory" id
+      | AST.HOLTheoryEnd _ => label "theory-end" []
+      | AST.DecVal {elems = {args, ...}, ...} => ml "val" (List.mapPartial (value_name source) args)
+      | AST.DecFun {fvalbind = {args, ...}, ...} => label "fun" (function_names args)
+      | AST.DecExp exp => ml "expression" (List.mapPartial head_name [exp])
+      | AST.DecLocal _ => label "local" []
+      | AST.DecOpen {elems, ...} => label "open" (map #2 elems)
+      | _ => label "other" []
+  end
+
 (* The source's theorem boundaries (if BOUNDARIES gives a mode) and its
    termination proofs (if TERMINATIONS), from one parse.  Terminations are
    strict: after a parse error there are none.  With Recovering that error is
@@ -173,7 +313,7 @@ datatype boundary_mode = KeepErrored | Strict | Recovering
 fun scan_spans source_path source {boundaries = mode, terminations = want_terminations, declarations = want_declarations} =
   let val errors = ref []
       val error_count = ref 0
-    val declarations = ref ([] : (int * int) list)
+      val declarations = ref ([] : declaration list)
       fun error_text (loc, span, msg) = parse_error_text source_path source loc span msg
       (* A parse error fails a strict request, so it stops the parse. *)
       val fatal = mode = SOME Strict orelse (want_terminations andalso mode <> SOME Recovering)
@@ -220,7 +360,13 @@ fun scan_spans source_path source {boundaries = mode, terminations = want_termin
         | record_declaration declaration =
             let val (start, stop) = HOLSourceAST.decSpan declaration
             in
-              if start < stop then declarations := (start, statement_boundary source stop) :: !declarations else ()
+              if start < stop then
+                let val (kind, name) = declaration_label source start declaration
+                in
+                  declarations := {start = start, stop = statement_boundary source stop,
+                                   kind = kind, name = name} :: !declarations
+                end
+              else ()
             end
       fun loop (acc as (bs, ts)) =
         let val errors_before = !error_count

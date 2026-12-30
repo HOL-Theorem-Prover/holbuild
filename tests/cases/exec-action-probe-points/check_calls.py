@@ -561,7 +561,7 @@ class CallFixture:
         coordinator.outcome = None
         assert not run_call(
             coordinator, self.worker_args, self.releases,
-            Protection(None, None), claim, pins, Phases(), time.monotonic(),
+            Protection(None, None), claim, pins, Phases(), time.monotonic(), received=time.monotonic(),
         )
 
 def saved_before(worker: CallCoordinator, spec: str) -> Point:
@@ -929,7 +929,7 @@ def check_handles_during_edit(call: CallFixture, overlap_spec: str, url: str, ti
             def run_edit() -> None:
                 assert not run_call(
                     editor, worker_args, releases, Protection(None, None),
-                    seed, edit_pins, Phases(), time.monotonic(),
+                    seed, edit_pins, Phases(), time.monotonic(), received=time.monotonic(),
                 )
 
             def open_old_handles() -> None:

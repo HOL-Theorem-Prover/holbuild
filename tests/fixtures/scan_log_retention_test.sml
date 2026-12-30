@@ -29,8 +29,30 @@ val dst = OS.Path.concat (scratch, "scan-upload.log");
 val noise = CharVector.tabulate (mib - 1, fn _ => #"x") ^ "\n";
 val primary = "holbuild failed theorem: first\nfirst error\n";
 val timing_row = "holbuild proof-execution\t1\t1\t1000000000000000000\t1000000000000000001\t0\tfinished\n";
-val footer_rows = (Base.proof_log_footer_limit - 256) div size timing_row;
-val footer = Base.proof_execution_block "test" (String.concat (List.tabulate (footer_rows, fn _ => timing_row))) ^ Base.probe_block [];
+val declaration_path = OS.Path.concat (scratch, "declarations");
+val declarations = "declaration\t0\t12\t100\ttrue\nparents\t0\nfinal-parents\ncomplete\n";
+val _ = Base.write_text declaration_path declarations;
+val footer_bytes =
+  size (Base.declaration_timing_block "test" "holbuild declaration-timing\tval\t76\t0\t12\t100\ttrue\n" ^
+        Base.proof_execution_block "test" "" ^ Base.probe_block []);
+val footer_rows = (Base.proof_log_footer_limit - footer_bytes) div size timing_row;
+val _ = Base.write_text (OS.Path.concat (scratch, Base.proof_executions_file))
+  (String.concat (List.tabulate (footer_rows, fn _ => timing_row)));
+val footer_path = OS.Path.concat (scratch, "scan-footer.log");
+val log = HolbuildTheoryRunLog.create
+  {build_log = footer_path, points_dir = scratch, refresh = fn () => (), marked = true, recording = true,
+   time_steps = true, preparation_timing = false, observes_checked = false, needs_validation = false,
+   probe_attempt = "test", source_hash = "source", deps_key = "deps", resume_before = 0,
+   declarations = {spans = [(0, 12)], line_pragmas = [], names = [{start = 0, stop = 12, kind = "val", name = "v"}]},
+   probes = {point_saves = fn () => 0, publish_handle = fn _ => (), publish_continuations = fn () => [],
+             observe = fn _ => fn _ => fn _ => fn _ => (), report_declaration_timings = fn () => ()}};
+val reserved = Position.toInt (HolbuildTheoryRunLog.reserved_bytes log ());
+val _ = HolbuildTheoryRunLog.finish log {checked = true, validated = true};
+val footer = Base.read_text footer_path;
+val _ = assert (Base.proof_log_footer_limit - size timing_row < size footer andalso
+                size footer <= reserved andalso reserved <= Base.proof_log_footer_limit) "footer reservation at the limit";
+val _ = assert (String.isSubstring "holbuild declaration-timing\tval\t76\t0\t12\t100\ttrue\n" footer)
+               "named declaration missing at the limit";
 fun check_upload (kept : Status.scan_summary) diagnostic_mib footer =
   let
     val out = TextIO.openOut src

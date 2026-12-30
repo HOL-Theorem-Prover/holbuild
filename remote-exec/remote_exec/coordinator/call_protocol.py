@@ -420,8 +420,21 @@ class TheoryNotStored(_Publication):
 type EditPublication = Annotated[TheoryReady | TheoryNotStored, Field(discriminator="status")]
 
 
+type _Milliseconds = Annotated[int, Field(ge=0)]
+
+
+class SubmitTiming(BaseModel):
+    """Where the coordinator spent a new call's submission; the rest of the request is network."""
+
+    turn_ms: _Milliseconds
+    write_ms: _Milliseconds
+    commit_ms: _Milliseconds
+    producers_ms: _Milliseconds
+
+
 class CallId(BaseModel):
     call_id: UUID
+    timing: SubmitTiming | None = Field(default=None, exclude_if=partial(is_, None))
 
 
 class CallHeartbeat(BaseModel):

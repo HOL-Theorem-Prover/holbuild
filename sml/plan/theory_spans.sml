@@ -189,12 +189,16 @@ fun declaration_scan records =
     val spans = List.mapPartial
       (fn ["declaration", a, b] => SOME (int "declaration start" a, int "declaration end" b)
         | _ => NONE) records
+    val names = List.mapPartial
+      (fn ["declaration-name", a, b, kind, name] =>
+            SOME {start = int "declaration start" a, stop = int "declaration end" b, kind = kind, name = name}
+        | _ => NONE) records
     val line_pragmas = List.mapPartial
       (fn ["line-pragma", offset, line, col] =>
             SOME {offset = int "line pragma offset" offset, line = int "line pragma line" line,
                   col = if col = "" then NONE else SOME (int "line pragma column" col)}
         | _ => NONE) records
-  in {spans = spans, line_pragmas = line_pragmas} end
+  in {spans = spans, names = names, line_pragmas = line_pragmas} end
 
 fun scan_declarations source_path source_text =
   declaration_scan (#1 (response_records ["declarations"] source_path source_text))

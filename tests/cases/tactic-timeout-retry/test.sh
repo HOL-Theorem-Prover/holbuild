@@ -83,9 +83,13 @@ require_grep $'^holbuild slow-proof-step\tt\t[0-9]*\tstep\tok\t[0-9.]*\t1000.000
 
 PYTHONPATH="$HOLBUILD_ROOT/python" python3 - "$tmpdir/stalled/src/AScript.sml" "$build_log" <<'PY'
 import sys
+from dataclasses import replace
 from pathlib import Path
 
-from holbuild_checkout import ProofExecutionOutcome, ProofRun, deducted_proof_time_us
+from holbuild_checkout import (
+    DeclarationRun, DeclarationTiming, ProofExecutionOutcome, ProofRun,
+    deducted_proof_time_us, deducted_script_time_us,
+)
 
 script = Path(sys.argv[1]).read_bytes()
 log = Path(sys.argv[2]).read_text()
@@ -131,6 +135,157 @@ assert [step.outcome for step in rolled_back] == [
 winner = rolled_back[-1]
 assert deducted_proof_time_us(run.executions, rollback_start) == winner.ended_us - winner.began_us
 
+declarations = DeclarationRun.from_log(log, run_id=run_id)
+assert declarations is not None
+theorem, = (row for row in declarations.timings if row.name == "rollback")
+assert theorem.kind == "theorem" and theorem.elapsed_us and theorem.finished
+assert deducted_script_time_us(declarations.timings, script.index(b"Theorem t:")) == 0
+assert DeclarationRun.from_log(log, run_id=run_id + "-other") is None
+assert DeclarationRun.from_log(log.replace("holbuild declaration-timings-end\n", ""), run_id=run_id) is None
+assert DeclarationRun.from_log(log.replace("\ttrue\nholbuild declaration-timings-end", "\tunknown\nholbuild declaration-timings-end"),
+                               run_id=run_id) is None
+
+local = DeclarationTiming("local", "local@0", 0, 30, 100, True)
+termination = DeclarationTiming("definition-with-termination", "recursive", 30, 50, 100, True)
+open_decl = DeclarationTiming("open", "Theory", 50, 60, 100, True)
+export = DeclarationTiming("export-theory", "export_theory", 60, 70, 100, True)
+definition = DeclarationTiming("definition", "ready", 70, 80, 11, True)
+named_call = DeclarationTiming("val", "cv_auto_trans", 80, 90, 19, True)
+excluded = (local, termination, open_decl, export)
+assert deducted_script_time_us(excluded, 15) == 0
+assert deducted_script_time_us(excluded + (definition, named_call), 70) == 30
+assert deducted_script_time_us(excluded + (definition, named_call), 71) == 19
+assert deducted_script_time_us((replace(definition, elapsed_us=None), named_call), 71) == 19
+assert deducted_script_time_us((replace(definition, elapsed_us=None), named_call), 70) is None
+assert deducted_script_time_us((replace(theorem, finished=False),), 0) is None
+assert deducted_script_time_us((replace(definition, finished=False),), 0) is None
+assert deducted_script_time_us(None, 0) is None
+
+PY
+
+# Exercise the receipt kinds through a marked build of real declarations.
+write_manifest "$tmpdir/timing"
+cat > "$tmpdir/timing/src/TimingScript.sml" <<'SML'
+Theory Timing
+Ancestors arithmetic
+Libs numLib
+
+val loader = load;
+fun declare_loader () = load "numLib";
+val _ = (load "numLib");
+val full_quote = ``^(load "numLib"; numSyntax.zero_tm)``;
+val short_quote = `^(load "numLib"; numSyntax.zero_tm)`;
+val (left, right) = (1, 2);
+val SOME found = List.find (fn n => n = left) [left, right];
+datatype mode = Enabled | Disabled;
+val (Enabled, Result) = (Enabled, 1);
+val {mode = Enabled, count} = {mode = Enabled, count = 2};
+val {Enabled, short_count} = {Enabled = Enabled, short_count = 2};
+fun Enabled x = x;
+val (Enabled, after_shadow) = (1, 2);
+local
+  datatype hidden_mode = HiddenEnabled | HiddenDisabled
+in
+  datatype visible_mode = datatype hidden_mode
+end;
+val (HiddenEnabled, replicated) = (HiddenEnabled, 1);
+datatype token = Plus | Minus;
+infix 6 Plus;
+fun (x Plus y) z = x + y + z;
+nonfix Plus;
+val (Plus, infix_shadow) = (1, 2);
+val (encoded, (* source-bytes *) other) = (1, 2);
+val (clip_left, (* clipped-comment *) clip_right) = (1, 2);
+val (a, (* clipped-controls *) joined) = (1, 2);
+
+Type timing_num = ``:num``
+Overload timing_zero = ``0:num``
+Inductive timing_zero_rel:
+  !n:num. n = 0 ==> timing_zero_rel n
+End
+CoInductive timing_greatest:
+  !n:num. timing_greatest (SUC n) ==> timing_greatest n
+End
+Definition count_down_def:
+  count_down n = if n = 0 then 0 else count_down (n - 1)
+Termination
+  WF_REL_TAC `measure I` >> simp[]
+End
+
+local
+  val hidden = 0
+in
+  val visible = hidden
+end;
+open Theory;
+val _ = export_theory ();
+SML
+python3 - "$tmpdir/timing/src/TimingScript.sml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+source = path.read_bytes()
+prefix = b"(clip_left, (* "
+comment = b"x" * (96 - len(prefix)) + "é after the cutoff".encode()
+controls = (("x" * 10 + "\u0085") * 8 + "é after the cutoff").encode()
+path.write_bytes(source.replace(b"source-bytes", b"\xc3\xa9 \xff\r\n\t\xed\xa0\x80")
+                       .replace(b"clipped-comment", comment)
+                       .replace(b"clipped-controls", controls))
+PY
+(cd "$tmpdir/timing" && "$HOLBUILD_BIN" build --probes-may-follow TimingTheory) > "$tmpdir/timing.log" 2>&1 ||
+  { cat "$tmpdir/timing.log" >&2; exit 1; }
+PYTHONPATH="$HOLBUILD_ROOT/python" python3 - "$tmpdir/timing/src/TimingScript.sml" \
+  "$tmpdir/timing/.holbuild/logs/current/retry/TimingTheory/build.log" <<'PY'
+import sys
+from pathlib import Path
+
+from holbuild_checkout import DeclarationRun, deducted_script_time_us
+
+source = Path(sys.argv[1]).read_bytes()
+log = Path(sys.argv[2]).read_text()
+run_id = log.rsplit("\nholbuild proof-executions-v1\t", 1)[1].splitlines()[0]
+run = DeclarationRun.from_log(log, run_id=run_id)
+assert run is not None
+expected = {
+    "loader": "val",
+    "declare_loader": "fun",
+    "load": "load",
+    "full_quote": "load",
+    "short_quote": "load",
+    "(left, right)": "val",
+    "SOME found": "val",
+    "(Enabled, Result)": "val",
+    "{mode = Enabled, count}": "val",
+    "{Enabled, short_count}": "val",
+    "(Enabled, after_shadow)": "val",
+    "(HiddenEnabled, replicated)": "val",
+    "Plus": "fun",
+    "(Plus, infix_shadow)": "val",
+    "(encoded, (* é ? ? *) other)": "val",
+    "(a, (* " + ("x" * 10 + "?") * 8 + "é...": "val",
+    "timing_num": "type",
+    "timing_zero": "overload",
+    "timing_zero_rel": "inductive",
+    "timing_greatest": "coinductive",
+    "count_down_def": "definition-with-termination",
+    "Theory": "open",
+    "export_theory": "export-theory",
+}
+actual = {row.name: row.kind for row in run.timings}
+assert expected.items() <= actual.items(), (expected, actual)
+prefix = "(clip_left, (* "
+assert actual[prefix + "x" * (96 - len(prefix)) + "..."] == "val"
+excluded = tuple(row for row in run.timings if row.name in
+                 {"load", "full_quote", "short_quote", "timing_zero"})
+assert deducted_script_time_us(excluded, source.index(b"val loader")) == 0
+local_start = source.index(b"local\n  val hidden")
+local, = (row for row in run.timings if row.start_byte == local_start)
+assert local.kind == "local"
+change = source.index(b"val visible")
+assert local.start_byte < change < local.end_byte
+assert deducted_script_time_us(run.timings, source.index(b"CoInductive ")) == 0
+assert deducted_script_time_us(run.timings, change) == 0
 PY
 
 # A selector whose matching scan itself times out reports its last attempt.

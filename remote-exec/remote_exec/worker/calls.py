@@ -135,12 +135,18 @@ class _Attempt:
         preparations: PreparationQueue | None,
         *,
         checks_only: bool,
+        claimed: float,
     ) -> None:
         self.coordinator = coordinator
         self.claim = claim
         self.pins = pins
         self.checks_only = checks_only
         self.cancelled = False
+        self.claimed = claimed
+        self.spans: dict[str, int] = {}
+        self.span("call-accept", claimed)
+        self.accepted = self.spawned = time.monotonic()
+        self.ended: float | None = None
         received = now_us()
         deadline_us = claim.edit_deadline_us(received)
         wall = claim.wall_s if deadline_us is None else (deadline_us - received) / 1_000_000
@@ -160,6 +166,15 @@ class _Attempt:
         self.edit_result_at: float | None = None
         self.edit_ready = False
         self.wall_marker: Path | None = None
+
+    def span(self, name: str, since: float) -> None:
+        self.spans[name] = round((time.monotonic() - since) * 1000)
+
+    def record_spans(self, outcome: FinishOutcome) -> None:
+        """Add the worker's own spans to a completed proof call's phases."""
+        if outcome == "done" and self.claim.previous_source is None:
+            self.span("call-worker", self.claimed)
+            self.phase_ms = {**(self.phase_ms or {}), **self.spans}
 
     def driver_refusal(self, release: str) -> FinishOutcome | None:
         if not RELEASE.fullmatch(release):
@@ -298,6 +313,7 @@ class _Attempt:
             self.edit_ready = True
 
     def terminal(self, status: bytes) -> FinishOutcome:
+        self.ended = time.monotonic()
         match status.split(b" ", 1):
             case [b"completed"]:
                 return "done"
@@ -529,6 +545,9 @@ def _drive(
                 return finished
 
             outcome = _run_bridge(listener, driver.process, lease, attempt, cooperate_dir, heap, release_tail)
+        attempt.span("call-driver", attempt.spawned)
+        if attempt.ended is not None:
+            attempt.span("call-teardown", attempt.ended)
         if outcome == "done" and previous_source is None:
             attempt.phase_ms = _call_phases(timing)
         return outcome
@@ -661,7 +680,11 @@ def _driver(
     heap: int,
     attempt: _Attempt,
 ) -> Generator[_Driver]:
-    if attempt.claim.previous_source is not None:
+    if attempt.claim.previous_source is None:
+        attempt.span("call-release", attempt.accepted)
+        attempt.spawned = time.monotonic()
+        env["HOLBUILD_CALL_SPAWN_US"] = str(now_us())
+    else:
         env["HOLBUILD_REMOTE_EDIT_EXEC_START_US"] = str(now_us())
     process = subprocess.Popen(command, cwd=root, env=env, start_new_session=True, stdin=subprocess.DEVNULL)
     driver = None
@@ -699,9 +722,10 @@ def run_call(
     preparations: PreparationQueue | None = None,
     *,
     reaper: Reaper | None = None,
+    received: float,
 ) -> bool:
     checks_only = cast(bool, getattr(args, "checks_only", False))
-    attempt = _Attempt(coordinator, claim, pins, preparations, checks_only=checks_only)
+    attempt = _Attempt(coordinator, claim, pins, preparations, checks_only=checks_only, claimed=received)
     with Lease(
         coordinator, str(claim.attempt_token), claim.lease_s, protection, claimed=started, renew=attempt.heartbeat
     ).held(phases) as lease:
@@ -730,6 +754,7 @@ def run_call(
         elif outcome == "done" and attempt.pin_failed:
             outcome = "failed"
         lease.completing.set()
+        attempt.record_spans(outcome)
         try:
             attempt.finish(outcome)
         finally:
