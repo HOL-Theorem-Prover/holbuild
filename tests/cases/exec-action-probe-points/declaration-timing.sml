@@ -23,7 +23,7 @@ datatype preloaded_layout = rows | columns | read_parents | write_parents | mark
                           | holbuild_ctxt | holbuild_slot | holbuild_snapshot;
 infix holbuild_ctxt;
 val _ = List.app load ["probe_points_runtime.sml", "diagnostic_limits.sml", "proof_ir_types.sml",
-                       "tactic_compat_runtime.sml", "term_mismatch_hints.sml", "proof_runtime.sml"];
+                       "tactic_compat_runtime.sml", "mismatch_report.sml", "term_mismatch_hints.sml", "proof_runtime.sml"];
 structure HolbuildProofRuntime = HolbuildProofRuntimeOf
   (structure HolbuildRuntime = HolbuildRuntime
    structure HolbuildCheckpointSaveRuntime = HolbuildCheckpointSaveRuntime);
