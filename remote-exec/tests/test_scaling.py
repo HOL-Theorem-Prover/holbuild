@@ -3971,3 +3971,40 @@ async def test_ordinary_drain_does_not_change_fleet_ranking(coordinator: Coordin
     coordinator.report_worker("home", "ordinary", ["high", "standard"], draining=True)
     assert coordinator._burst_ranks(coordinator.clock()) == ranked
     assert coordinator._kept_hosts(1, "high") == kept
+
+
+@pytest.mark.parametrize("slow", [False, True])
+async def test_repeat_wait_log_only_after_the_saver_deadline(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, caplog: pytest.LogCaptureFixture, slow: bool,
+) -> None:
+    await save_repeat(http, cache)
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    caplog.set_level("INFO", logger="uvicorn.claims")
+    batch = await submit_as(http, "edit", "repeat")
+    if slow:
+        away = asdict(make_host_report("away"))
+        picked = await claim(http, worker="away", host=away, wait_s=5)
+    else:
+        picked = await claim(http, worker="check", kind="check", host_workers=16, host={"id": "home"})
+    assert picked["batch_id"] == str(batch)
+    lines = [line for line in caplog.messages if line.startswith("repeat wait ")]
+    if slow:
+        line, = lines
+        assert f"batch={batch}" in line and "saver='home'" in line
+        assert "claiming=0 idle=1" in line and "expired" in line
+        assert "wake:'away':'away':ordinary" in line and "worker='away' kind=ordinary" in line
+    else:
+        assert not lines
+
+
+async def test_slow_repeat_records_ordinary_offer_without_check_workers(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, caplog: pytest.LogCaptureFixture,
+) -> None:
+    await save_repeat(http, cache)
+    caplog.set_level("INFO", logger="uvicorn.claims")
+    batch = await submit_as(http, "edit", "repeat")
+    await asyncio.sleep(0.55)
+    picked = await claim(http, worker="home-ordinary", host=asdict(make_host_report("home")))
+    assert picked["batch_id"] == str(batch)
+    line, = [line for line in caplog.messages if line.startswith("repeat wait ")]
+    assert "untracked" in line and "worker='home-ordinary'" in line

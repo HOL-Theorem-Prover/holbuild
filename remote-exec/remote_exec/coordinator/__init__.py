@@ -52,6 +52,7 @@ from .call_protocol import (
 )
 from .call_receipt import read_call_receipt
 from .calls import CallCoordinator, CallMetrics, EditBuildRelease
+from .check_wait import CheckGrant, CheckWaitLog, WaitTrace
 from .database import BatchTurns, DatabaseAuth, create_database_engine, is_auth_failure
 from .holds import LOCALITY_HOLD_SECONDS, CheckRouting, Holds, publication_cap
 from .hosts import (
@@ -722,6 +723,7 @@ class Coordinator:
             self.producers,
             self._edit_build_settled,
         )
+        self.check_waits = CheckWaitLog()
         self.check_routes: dict[tuple[UUID, str], CheckRouting] = {}
         self.check_timers: dict[tuple[UUID, str], asyncio.TimerHandle] = {}
         # First expired hold for each last host, until the host next claims a build.
@@ -1588,6 +1590,7 @@ class Coordinator:
             self._log_contention(row.contention)
 
     def _settle_check_grant(self, check: ReadyCheck, observation: ClaimObservation | None) -> None:
+        self.check_waits.settle(check, observation, claims_logger)
         granted = observation.last_claimed_at if observation is not None else None
         if (started := self.holds.check_leased(check, granted)) is not None:
             self.locality.pending_held += 1
@@ -1756,6 +1759,7 @@ class Coordinator:
             return None
         key = theory_key(row.theory, row.checkout)
         saver = self.locality_index.last_host.get(key)
+        captured = self.check_waits.capture(check, route, now, self.hosts)
         room = None
         if reading.host is not None:
             admission = self._admit_lease(
@@ -1771,7 +1775,7 @@ class Coordinator:
             grant = self._grant_record(
                 token, row, row_state, ctx, reading, route, room, key, saver, ahead=bool(ahead_parents)
             )
-            leased_at = await records.record_grant(conn, grant, self.settings.lease_seconds)
+            leased_at = await self._record_lease(conn, grant, ctx.observation, captured)
         except BaseException:
             if ctx.observation is None:
                 self._rollback_grant(token)
@@ -1792,6 +1796,27 @@ class Coordinator:
             tuple(row_state.inline or ()),
             row_state.claim_trace(grant, leased_at),
         )
+
+    async def _record_lease(
+        self,
+        conn: AsyncConnection,
+        grant: records.Grant,
+        observation: ClaimObservation | None,
+        captured: WaitTrace | None,
+    ) -> datetime:
+        live = captured
+        if live is not None:
+            live.versions = deque(maxlen=32)
+        try:
+            leased_at = await records.record_grant(conn, grant, self.settings.lease_seconds)
+            if captured is not None:
+                captured = captured.at_lease(leased_at)
+        finally:
+            if live is not None:
+                live.versions = None
+        if observation is not None:
+            observation.check_grant = CheckGrant(grant, leased_at, captured)
+        return leased_at
 
     def _note_grant(
         self,
@@ -2237,10 +2262,12 @@ class Coordinator:
             include_pending=include_pending,
         )
 
-    def _check_hosts_by_tier(self, now: datetime) -> _CheckHosts:
+    def _check_hosts_by_tier(self, now: datetime, *, register_waiters: bool = True) -> _CheckHosts:
         @functools.cache
         def kept(tier: str) -> set[str]:
-            return self._kept_hosts(1, tier)
+            if register_waiters:
+                return self._kept_hosts(1, tier)
+            return self._kept_hosts(1, tier, register_waiters=False)
 
         @functools.cache
         def eligible(tier: str, include_pending: bool) -> tuple[str, ...]:
@@ -3139,7 +3166,7 @@ class Coordinator:
         setattr(self.locality, f"pending_{end}", getattr(self.locality, f"pending_{end}") + 1)
         if release:
             self._release_holds(publication)
-        self._refresh_check_wakes()
+        self._refresh_check_wakes(publication, end)
 
     def _release_holds(self, publication: Publication) -> None:
         for head in self.holds.awaiting(publication, asyncio.get_running_loop().time()):
@@ -3179,6 +3206,7 @@ class Coordinator:
         tier: str = "standard",
         *,
         ahead: bool = False,
+        register_waiters: bool = True,
     ) -> set[str]:
         """Pack enough hosts for the tier's live leases and ready work, leaving other burst hosts to drain.
 
@@ -3196,7 +3224,9 @@ class Coordinator:
             now,
             full,
             {(lease.host, lease.worker) for lease in ordinary},
-            self._packing_waiters(tier, ahead=ahead, burst_only=burst_only, full=full),
+            self._packing_waiters(
+                tier, ahead=ahead, burst_only=burst_only, full=full, register_waiters=register_waiters
+            ),
             leases,
             self._burst_ranks(now),
         )
@@ -3225,6 +3255,7 @@ class Coordinator:
         ahead: bool,
         burst_only: bool,
         full: set[str],
+        register_waiters: bool,
     ) -> Counter[str]:
         return Counter(
             w.rank.host_id
@@ -3234,7 +3265,7 @@ class Coordinator:
             and tier in w.tiers
             and (not burst_only or "high" in w.tiers)
             and (w.ahead or not ahead)
-            and self._waiter_available(w, full)
+            and self._waiter_available(w, full, register_waiters=register_waiters)
         )
 
     def _packing_capacity(self, host: str, packing: _HostPacking) -> _HostCapacity | None:
@@ -3415,10 +3446,11 @@ class Coordinator:
             self.holds.after_last_grant(check) and not self._route_check(check, now, check_hosts=check_hosts).hosts
         )
 
-    def _waiter_available(self, waiter: ClaimWaiter, full: set[str]) -> bool:
+    def _waiter_available(self, waiter: ClaimWaiter, full: set[str], *, register_waiters: bool = True) -> bool:
         host = waiter.rank.host_id
         if host in full:
-            self.waiting_for_room[host] = 0
+            if register_waiters:
+                self.waiting_for_room[host] = 0
             return False
         return self.hosts.quarantine(host, self.clock, kind=waiter.kind) is None
 
@@ -3460,17 +3492,28 @@ class Coordinator:
         self,
         check: ReadyCheck,
         *,
+        outcome: PublicationEnd | None = None,
         changed_only: bool = False,
         new_ready: bool = False,
         check_hosts: _CheckHosts | None = None,
     ) -> bool:
         now = self.clock()
         route = self._route_check(check, now, check_hosts=check_hosts)
+        # A claim can see a peer lease expire before the wake timer does.
+        # Even an unchanged old route can hide the newer hold's release.
+        trace = self.check_waits.traces.get(check.key)
+        if trace is not None and check.at is not None and check.at < trace.start <= now:
+            # Host packing normally registers full hosts for a later wake.
+            current = self._route_check(
+                trace.check, now, check_hosts=self._check_hosts_by_tier(now, register_waiters=False)
+            )
+            trace.route(now, current, outcome)
         previous = self.check_routes.get(check.key)
         if changed_only and route == previous:
             return False
         if not self._remember_check_route(check, route, now):
             return False
+        self.check_waits.observe(check, route, now, self.hosts, outcome)
         if route.hosts:
             for host in route.hosts:
                 if (
@@ -3495,8 +3538,27 @@ class Coordinator:
         # A saver can still be reading its ranking when the offer arrives.
         if (saver := route.saver) is not None and route.offers(saver, "check"):
             self.check_ready[saver] += 1
-        if not self.claim_waiters:
+        trace = self.check_waits.traces.get(check.key)
+        chosen = self._check_waiter(check, route, now, saver_only=saver_only) if self.claim_waiters else None
+        if chosen is None:
+            if trace is not None:
+                trace.offer(now, empty=True)
             return False
+        if trace is not None:
+            trace.wake(now, chosen.rank.host_id, chosen.worker, chosen.kind)
+        chosen.wake.set_result(Wake(check.tier, False, check=check))
+        self.claim_waiters.remove(chosen)
+        return True
+
+    def _check_waiter(
+        self,
+        check: ReadyCheck,
+        route: CheckRouting,
+        now: datetime,
+        *,
+        saver_only: bool,
+    ) -> ClaimWaiter | None:
+        trace = self.check_waits.traces.get(check.key)
         waiters = (
             w
             for w in self.claim_waiters
@@ -3509,27 +3571,32 @@ class Coordinator:
         kept: set[str] = (
             set() if route.ordinary_hold or saver_only else self._kept_hosts(int(not route.hosts), check.tier)
         )
-        chosen = min(
-            (
-                w
-                for w in waiters
-                if w.kind == "check" or not self._tail_host(w.rank, kept) or route.ordinary_bypass(w.rank.host_id)
-            ),
+
+        def eligible(w: ClaimWaiter) -> bool:
+            if w.kind == "check" or not self._tail_host(w.rank, kept) or route.ordinary_bypass(w.rank.host_id):
+                return True
+            if trace is not None:
+                trace.offer(now, empty=False)
+            return False
+
+        return min(
+            filter(eligible, waiters),
             key=lambda w: (w.kind != "check", w.rank.host_id != route.saver, w.rank),
             default=None,
         )
-        if chosen is None:
-            return False
-        chosen.wake.set_result(Wake(check.tier, False, check=check))
-        self.claim_waiters.remove(chosen)
-        return True
 
-    def _refresh_check_wakes(self) -> None:
+    def _refresh_check_wakes(self, publication: Publication | None = None, end: PublicationEnd | None = None) -> None:
         if not self.holds.checks:
             return
         check_hosts = self._check_hosts_by_tier(self.clock())
         for check in self.holds.checks.values():
-            self._wake_check(check, changed_only=True, check_hosts=check_hosts)
+            outcome = None
+            if publication is not None and publication.key in (
+                check.theory,
+                self.locality_index.deps_key(check.theory),
+            ):
+                outcome = end
+            self._wake_check(check, changed_only=True, check_hosts=check_hosts, outcome=outcome)
 
     def _wake_ready(self, batch_id: UUID, row: records.ReadyAction, ready: int) -> None:
         theory = theory_key(row.theory, row.checkout)
@@ -3731,6 +3798,7 @@ class Coordinator:
         self.packing_installed = read.number
         for key in read.tracked.keys() - read.observed:
             if self.holds.checks.get(key) is read.tracked[key]:
+                self.check_waits.forget(key)
                 self.holds.checks.pop(key)
                 self._clear_check_wake(key)
         since, held = read.leased, read.held
@@ -3924,6 +3992,7 @@ class Coordinator:
         for batch_id in effects.closed:
             self.missing_inputs.pop(batch_id, None)
         if effects.closed:
+            self.check_waits.close_batches(effects.closed)
             effects.terminal.update(key for key in self.holds.check_keys() if key[0] in effects.closed)
         retired = effects.unready | effects.terminal
         for read in self.check_wake_reads:
@@ -3935,6 +4004,7 @@ class Coordinator:
             if (missing := self.missing_inputs.get(batch_id)) is not None:
                 missing.pop(input_key, None)
         for key in retired:
+            self.check_waits.forget(key)
             self.holds.checks.pop(key, None)
             self._clear_check_wake(key)
             self._forget_ranked_check(key)
@@ -5322,6 +5392,8 @@ class Coordinator:
 
     def _forget_silent_hosts(self, now: datetime) -> None:
         forgotten = self.hosts.forget_silent(now)
+        if not self.hosts.host_bases:
+            self.check_waits.traces.clear()
         if forgotten:
             for host in self.check_ready.keys() - self.hosts.check_workers.keys():
                 del self.check_ready[host]
