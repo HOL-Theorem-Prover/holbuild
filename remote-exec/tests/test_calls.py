@@ -466,6 +466,7 @@ async def check_scan_worker(
             pins,
             Phases(),
             time.monotonic(),
+            received=time.monotonic(),
         )
         frame_result, tail = await follow(http, admitted)
         assert frame_result["frame"]["kind"] == "candidate"
@@ -3647,10 +3648,15 @@ async def test_optional_before_tail_preserves_only_an_accepted_terminal_result(
             pins,
             Phases(),
             time.monotonic(),
+            received=time.monotonic(),
         )
         *frames, tail = await follow(http, str(claim.call_id))
         assert tail["outcome"] == outcome
         assert [row["frame"]["kind"] for row in frames] == (["candidate", "saved"] if saved else ["candidate"])
+        if outcome != "failed":
+            assert {"call-worker", "call-accept", "call-release", "call-driver", "call-teardown"} <= tail[
+                "phase_ms"
+            ].keys()
         assert sweep_can_lock(named_family_lease(tmp_path, request)) is not saved
     finally:
         await asyncio.to_thread(pins.close)
@@ -3696,6 +3702,7 @@ async def test_optional_before_relay_timeout_keeps_the_result_and_pin(
                 pins,
                 Phases(),
                 time.monotonic(),
+                received=time.monotonic(),
             )
             *frames, tail = await follow(http, str(claim.call_id))
             assert tail["outcome"] == "on_host"
@@ -3758,6 +3765,7 @@ async def test_worker_relays_the_drivers_failure_detail_to_client(
             pins,
             Phases(),
             time.monotonic(),
+            received=time.monotonic(),
         )
         *frames, tail = await follow(http, str(claim.call_id))
         assert tail["state"] == "failed" and tail["outcome"] == outcome
@@ -3819,6 +3827,7 @@ async def test_worker_refuses_a_driver_it_cannot_use(
             pins,
             Phases(),
             time.monotonic(),
+            received=time.monotonic(),
         )
         [tail] = await follow(http, str(claim.call_id))
         assert tail["outcome"] == outcome
@@ -4024,6 +4033,7 @@ with socket.socket(socket.AF_UNIX) as bridge:
             pins,
             Phases(),
             time.monotonic(),
+            received=time.monotonic(),
             preparations=preparations,
             reaper=reaper,
         )
@@ -4093,6 +4103,7 @@ async def test_worker_acks_committed_frame_even_if_taking_the_pin_fails(
             pins,
             Phases(),
             time.monotonic(),
+            received=time.monotonic(),
         )
         assert last_pin.is_set()
         frame, tail = await follow(http, str(claim.call_id))
@@ -4139,6 +4150,7 @@ async def test_worker_stops_during_release_preparation(
                     pins,
                     Phases(),
                     time.monotonic(),
+                    received=time.monotonic(),
                 )
             )
             if stop == "cancel":
@@ -4181,6 +4193,7 @@ async def test_worker_drains_when_frame_posts_outlast_the_call_limit(
             pins,
             Phases(),
             time.monotonic(),
+            received=time.monotonic(),
         )
     )
     try:
@@ -4220,6 +4233,7 @@ async def test_worker_leaves_a_locally_expired_call_available_for_another_attemp
             pins,
             Phases(),
             time.monotonic(),
+            received=time.monotonic(),
         )
         call_id, token = str(claim.call_id), str(claim.attempt_token)
         assert (await call_claim(http, worker="proof-worker")).status_code == 204
@@ -4258,6 +4272,7 @@ async def test_worker_retries_a_lost_frame_answer_during_drain(
             pins,
             Phases(),
             time.monotonic(),
+            received=time.monotonic(),
         )
         assert worker.posts == 3
         assert [row["type"] for row in await follow(replica, str(claim.call_id))] == ["frame", "tail"]
@@ -4292,6 +4307,7 @@ async def test_worker_retries_a_frame_and_releases_pins_after_collection_and_exp
                 pins,
                 Phases(),
                 time.monotonic(),
+                received=time.monotonic(),
             )
             return str(claimed.call_id)
 
@@ -4362,7 +4378,7 @@ root = Path(os.environ["HOLBUILD_CACHE"])
 release = Releases(release_root, "", cache, None, baked_root=baked, drain=worker.drain)
 run_call(worker, argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0), release,
          Protection(None, None), CallClaim.from_wire(json.loads(data)), CallPins(root, worker),
-         Phases(), time.monotonic())
+         Phases(), time.monotonic(), received=time.monotonic())
 """,
         str(replica.base_url),
         proof_call_driver.remote_cache,
