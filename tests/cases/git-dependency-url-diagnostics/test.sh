@@ -56,7 +56,8 @@ mv "$tmpdir/unavailable" "$repo"
 context > "$tmpdir/context.log" 2>&1 || { cat "$tmpdir/context.log" >&2; exit 1; }
 require_redacted "$tmpdir/context.log"
 require_grep 'git=https://example\.invalid/declared\.git' "$tmpdir/context.log"
-mirror_url=$(find "$HOLBUILD_CACHE/git/remotes" -name '*.holbuild-url')
+mirror_hash=$(printf %s "$git_url" | sha1sum | cut -d' ' -f1)
+mirror_url=$HOLBUILD_CACHE/git/remotes/$mirror_hash.git.holbuild-url
 [[ $(cat "$mirror_url") == "$override_url" ]]
 [[ $(git --git-dir "${mirror_url%.holbuild-url}" config --get remote.origin.url) == "$git_url" ]]
 

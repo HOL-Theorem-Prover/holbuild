@@ -562,12 +562,18 @@ fun project_package ({root, artifact_root, graph_artifact_root, manifest, defini
 
 fun root_package_name project = package_name (project_package project)
 
+fun declared_git_retrieval (project : t) git =
+  HolbuildGitCache.resolve_git {root = manifest_root (#manifest project), git = git}
+
 fun materialize_dependency shared (project : t) (dep as Dependency {name, source, ...}) =
   case source of
       GitSource {git, rev} =>
         if hol_toolchain_dependency dep orelse Option.isSome (override_path (#overrides project) name) then ()
         else
-          let val effective_git = Option.getOpt(override_git (#overrides project) name, git)
+          let val effective_git =
+                    case override_git (#overrides project) name of
+                        SOME retrieval_git => retrieval_git
+                      | NONE => declared_git_retrieval project git
           in ignore (HolbuildGitCache.materialize {name = name, git = effective_git, rev = rev,
                                                    artifact_root = #graph_artifact_root project,
                                                    shared = shared}) end
@@ -700,7 +706,8 @@ fun package_of_dependency_project resolution artifact_parent project
                  SOME retrieval_git =>
                    HolbuildPackageProvenance.AlternateGitRetrieval
                      {declared_git = git, retrieval_git = retrieval_git}
-               | NONE => HolbuildPackageProvenance.DeclaredGitRetrieval {git = git})
+               | NONE => HolbuildPackageProvenance.DeclaredGitRetrieval
+                             {git = declared_git_retrieval project git})
     val provenance =
       case source of
           GitSource {git, rev} =>
