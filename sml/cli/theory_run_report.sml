@@ -18,6 +18,7 @@ structure HolbuildTheoryRunReport :> sig
   val fallback : t -> Time.time -> LargeInt.int -> string -> unit
   val use_log : t -> string -> unit
   val name_source : t -> string -> string -> unit
+  val withdraw_source : t -> unit
   val note_proof_failure : t -> HolbuildStatus.proof_failure option -> unit
   val attempt_verdict : t -> (unit -> unit) -> HolbuildBuildExecTheoryActions.verdict_event ->
     HolbuildBuildExecWorkerInputs.action_failure option -> string -> HolbuildStatus.scan_summary option -> unit
@@ -112,6 +113,7 @@ struct
   fun use_log ({attempt_log, ...} : t) path = attempt_log := SOME path
   fun name_source ({marked, proof_source, ...} : t) file deps =
     if marked then proof_source := SOME {file = file, deps = deps} else ()
+  fun withdraw_source ({proof_source, ...} : t) = proof_source := NONE
   fun note_proof_failure ({proof_failure, ...} : t) row = proof_failure := row
   fun verdict ({verdict, ...} : t) = !verdict
   fun start_export ({export_start, ...} : t) = export_start := SOME (Time.now ())

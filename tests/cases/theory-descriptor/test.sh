@@ -356,24 +356,24 @@ source.write_text(original_text)
 (cold_root / source).write_text(original_text)
 
 
-def run_script(name, text):
-    """The last event of a run of TEXT with no session or marks: cold, then from the heap that run saved."""
+def run_script(name, text, plan_flags=(), run_flags=()):
+    """The exit status and events of a run of TEXT: cold, then from the heap that run saved."""
     root = work / name
     for directory in ("src", "data"):
         shutil.copytree(cold_root / directory, root / directory)
     (root / source).write_text(text)
     source.write_text(text)
     table, loads = work / f"{name}-deps", work / f"{name}-loads"
-    document = plan_document("--plan-deps-out", str(table), "--load-index-out", str(loads))
+    document = plan_document(*plan_flags, "--plan-deps-out", str(table), "--load-index-out", str(loads))
     source.write_text(original_text)
     descriptor.write_text(next(node for node in document["nodes"] if node["target"])["descriptor"])
     run = [*base, "run-theory", "--event-fd", "1", "--holdir", holdir, "--descriptor", str(descriptor),
-           "--cone-index-dir", str(work / f"{name}-cones")]
+           "--cone-index-dir", str(work / f"{name}-cones"), *run_flags]
     for args in (["--plan-deps", str(table), "--plan-deps-key", document["plan_deps_key"],
                   "--load-index", str(loads), "--write-cone-index", "--force=theory"],
                  ["--deps-output-key", receipt["deps_output_key"]]):
         result = subprocess.run([*run, *args], cwd=root, capture_output=True, text=True, timeout=60)
-        yield json.loads(result.stdout.splitlines()[-1])
+        yield result.returncode, [json.loads(line) for line in result.stdout.splitlines()]
 
 
 # A script that ends HOL itself reports no parents, so they come from what the run recorded.
@@ -381,15 +381,46 @@ link_parent = 'val _ = Theory.link_parents ("Stray", "0") [];\n'
 restored_parent = "val before_link = Context.snapshot ();\n" + link_parent + "val _ = Context.restore before_link;\n"
 exit_failure = "val _ = OS.Process.exit OS.Process.failure;\n"
 exit_success = "val _ = OS.Process.exit OS.Process.success;\n"
+planted_failure = 'val _ = raise Fail "planted failure";\n'
 without_theorems = original_text[:original_text.index("Theorem first")]
 for name, text, outcomes in (
     ("linked-parent", original_text + link_parent + exit_failure, ["invalid_cone", "invalid_cone"]),
     ("restored-parent", original_text + restored_parent + exit_failure, ["proof", "proof"]),
     ("early-success", original_text + link_parent + exit_success, ["proof"]),
     ("no-theorems", without_theorems + exit_failure, ["proof", "proof"]),
+    # HOL has bisimulationTheory, with another hash.
+    ("changed-parent", original_text + link_parent.replace("Stray", "bisimulation") + planted_failure,
+     ["invalid_cone", "invalid_cone"]),
 ):
-    for outcome, event in zip(outcomes, run_script(name, text)):
-        assert outcome == event.get("reason", event.get("kind")), (name, event)
+    for outcome, (_, events) in zip(outcomes, run_script(name, text)):
+        assert outcome == events[-1].get("reason", events[-1].get("kind")), (name, events)
+
+# A script can load theories that neither its plan nor HOL has. If it passes, it's refused. If it fails, the
+# cold run says why, and offers no place in the script to go on from.
+(_, passed), (_, saved) = run_script("unplanned-parent-passes", original_text + link_parent)
+assert [event["type"] for event in passed if event["type"] in ("verdict", "outputs", "failed")] == ["failed"], passed
+assert passed[-1]["kind"] == "rejected" and "Stray" in passed[-1]["detail"], passed
+assert saved[-1]["reason"] == "invalid_cone", saved
+
+last_theorem = "Theorem last: T\nProof\n  slow (simp[])"
+failing_theorem = last_theorem.replace("simp[]", 'FAIL_TAC "planted failure"')
+for name, theorem, offers in (("planned-parents-fail", failing_theorem, True),
+                              ("unplanned-parent-fails", link_parent + failing_theorem, False)):
+    text = original_text.replace(last_theorem, theorem)
+    assert text != original_text
+    own_session = work / f"{name}-session"
+    runs = run_script(name, text, ["--probes-may-follow"], ["--session-checkpoints", str(own_session)])
+    code, failed = next(runs)
+    verdict, = [event for event in failed if event["type"] == "verdict"]
+    assert code == 1 and verdict["failure"] == failed[-1]["kind"] == "proof", (name, failed)
+    build_log, = (work / name / ".holbuild/logs/current").rglob("build.log")
+    assert "planted failure" in build_log.read_text(), name
+    offered = [verdict["probe_points"], verdict["proof_source"],
+               list(own_session.glob("checkpoint-store/checked-index.lease/*/current")),
+               list(own_session.glob("checkpoint-store/probe-*/*"))]
+    assert all(offered) if offers else not any(offered), (name, offered)
+    _, saved = next(runs)
+    assert saved[-1].get("reason", saved[-1].get("kind")) == ("proof" if offers else "invalid_cone"), (name, saved)
 
 fresh_cache = work / "cold-cache"
 fresh_cache.mkdir()
