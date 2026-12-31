@@ -336,9 +336,9 @@ Proof
 QED
 '''
 resumed_script = replace(plain_script, session=work / "resumed-session")
-failing_descriptor, _ = planned(failing, marked, script=resumed_script)
-run_theory(failing_descriptor, marked, cwd=project, script=resumed_script)
-done = run_theory(failing_descriptor, marked, "--event-fd", "1", "--edit-base-sha", sha256(failing),
+stopped = check(failing, marked, script=resumed_script)
+assert not stopped.passed, stopped
+done = run_theory(stopped.descriptor, marked, "--event-fd", "1", "--edit-base-sha", sha256(failing),
                   cwd=project, script=resumed_script)
 verdict, = [event for event in events(done) if event["type"] == "verdict"]
 assert verdict["resume_kind"] == "failed_prefix", verdict
