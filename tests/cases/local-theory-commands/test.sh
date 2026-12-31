@@ -1112,9 +1112,12 @@ for steps, failing, saves, rewound, direct in (
             assert (current[0].read_bytes() if current else None) == previous_index
             (save_pause / "release").touch()
 
+    stores = temp / "first-check-stores.trace"
+    traced = previous_sha is None and shutil.which("strace")
     try:
         code, events, log = streamed("SessionTheory", target_key, command=command, cwd=second_root,
-                                     env=edit_env, react=release_save)
+                                     env=edit_env, react=release_save,
+                                     prefix=("strace", "-f", "-qq", "-e", "trace=openat", "-o", str(stores)) if traced else ())
     finally:
         (save_pause / "release").touch()
     verdicts = [event for event in events if event["type"] == "verdict"]
@@ -1143,6 +1146,10 @@ for steps, failing, saves, rewound, direct in (
     assert not list(edit_session.rglob("handles")) and "holbuild probe-point\t" not in log, log
     if failing:
         assert (save_pause / "reached").exists() == saves, log
+        if traced:
+            base_copy = f'/{hashlib.sha256(session_base.read_bytes()).hexdigest()}", O_RDONLY'
+            reread = [line for line in stores.read_text().splitlines() if base_copy in line]
+            assert index.read_text().count("\ncontext-ref ") and not reread, reread
         carried = (previous_index is not None and
                    continuation_generation(index.read_text()).name == continuation_generation(previous_index.decode()).name)
         assert carried != saves, index.read_text()

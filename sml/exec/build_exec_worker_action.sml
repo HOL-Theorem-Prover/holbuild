@@ -1526,7 +1526,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                         ignore (Shared.Checked.write slot
                           {generation = generation, carry_previous = true, attempt = attempt_id,
                            inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE, edit_scan_failures = NONE} (!marked_spec) spec deps),
-                           action = action, base_state = HolbuildToolchain.base_state tc,
+                           action = action,
+                           publish_chain = Actions.checkpoint_publisher store
+                             (Actions.probe_family (#deps_key action) (#sha256 (#source spec))) (HolbuildToolchain.base_state tc),
                            source = source, source_hash = #sha256 (#source spec), context_paths = [],
                            resumed = NONE, resume_before = size source, prefix_complete = true,
                            declaration_ends = map #2 (#spans (#declarations checkpoints)),
@@ -2127,7 +2129,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
               end
             val verified_edit_parents = ref ([] : (string * string) list)
             fun observe_checked {publishable, context_paths, resumed, declaration_path, handles, continuations,
-                                 resume_before, prefix_complete, source_hash, saves_before_contexts, timed_out} =
+                                 resume_before, prefix_complete, source_hash, saves_before_contexts, timed_out, publish_chain = _} =
               (checked_saves := !checked_saves + length context_paths + saves_before_contexts;
                finish_checked false;
                if not publishable then () else
@@ -2191,7 +2193,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                                   {generation = checked_generation, carry_previous = true, attempt = attempt_id,
                                    inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE, edit_scan_failures = NONE}
                                                     (!marked_spec) spec (valOf (#deps checkpoints))),
-                                   action = action, base_state = HolbuildToolchain.base_state tc,
+                                   action = action,
+                                   publish_chain =
+                                     Actions.checkpoint_publisher store family (HolbuildToolchain.base_state tc),
                                    source = original_source, source_hash = source_hash, context_paths = context_paths,
                                    resumed = resumed, resume_before = resume_before, prefix_complete = prefix_complete,
                                    declaration_ends = map #2 (#spans (#declarations checkpoints)),

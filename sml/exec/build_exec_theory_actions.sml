@@ -1597,7 +1597,9 @@ type checked_evidence =
   {publishable : bool, context_paths : {start : int, boundary : int, path : string} list,
    resumed : edit_resume option, handles : string list, continuations : (int * string) list,
    resume_before : int, prefix_complete : bool, source_hash : string, declaration_path : string,
-   saves_before_contexts : int, timed_out : bool}
+   saves_before_contexts : int, timed_out : bool,
+   (* Remembers the states the run has stored already. *)
+   publish_chain : string list -> string list}
 
 type run_hooks =
   {check_cancelled : unit -> unit, inputs_stand : unit -> bool, retrying : unit -> unit,
@@ -2148,6 +2150,7 @@ fun prepare direct_resume
          resumed = resume, handles = handles, continuations = continuations,
          resume_before = #resume_before run_spec, prefix_complete = #prefix_complete run_spec, source_hash = source_hash,
          declaration_path = declaration_path, timed_out = Storage.file_exists timeout_marker,
+         publish_chain = publish_chain,
          saves_before_contexts = point_saves +
            (if fresh_preload andalso Storage.checkpoint_exists deps_loaded then 1 else 0) +
            length (List.filter (fn (path, previous) => wrote_checkpoint path previous) previous_prefixes)})
