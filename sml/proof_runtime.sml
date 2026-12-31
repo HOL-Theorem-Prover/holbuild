@@ -2365,12 +2365,25 @@ fun scan_probe_preview dir render =
     val _ = OS.FileSys.remove preview
   in result end
 
+(* How many goals each `each:` step along PATH ran over, outermost first, read
+   from its open frame; none unless every one of them is open. *)
+fun each_counts path =
+  let
+    fun count (EachFrame (frame_path, iter, remaining, _)) =
+          if path_has_prefix (frame_path @ [HolbuildProofIr.PathEach iter]) path
+          then SOME (iter + remaining) else NONE
+      | count (CaseFrame _) = NONE
+    val counts = List.mapPartial count (rev (#frames (Attempt.current ())))
+    fun is_each (HolbuildProofIr.PathEach _) = true
+      | is_each _ = false
+  in if length counts = length (List.filter is_each path) then counts else [] end
+
 (* Probe points (probe_points_runtime.sml): reports one of this proof's, at
    PATH, with the goals of the point rendered from the first; COUNT is the
    goals it is applied to.  A state is saved here when SAVED is given: it holds
    the statement and what the state itself stands at, which is the point's own
    unless a timeout's outer combinator saves it. *)
-fun probe_point_at live_failure kind path span note saved count goals =
+fun probe_point_at live_failure kind path each span note saved count goals =
   case Declaration.current () of
       NONE => ()
     | SOME {kind = proof_kind, name, failed_prefix_path = prefix_path, failed_prefix_ok = prefix_ok, attrs, depth, start, ...} =>
@@ -2418,6 +2431,7 @@ fun probe_point_at live_failure kind path span note saved count goals =
           let
             val point = {kind = if scanning () then "scan-failed" else kind,
                          decl = name, decl_start = start, path = path_text path,
+                         each = if scanning () then [] else each,
                          span = span, goal_count = count, goal = goal, note = note}
           in
             if scanning () then
@@ -2468,11 +2482,12 @@ fun probe_state_here path application focus =
 
 (* The step that failed, as it was when it failed, with the goals it was
    applied to. *)
-type failed_step = {path : HolbuildProofIr.proof_path, span : (int * int) option, goals : Abbrev.goal list,
-                    application : string, reported : int option, scan_state : probe_state option}
+type failed_step = {path : HolbuildProofIr.proof_path, each : int list, span : (int * int) option,
+                    goals : Abbrev.goal list, application : string, reported : int option,
+                    scan_state : probe_state option}
 
-fun failed_step_at path span goals application reported : failed_step =
-  {path = path, span = SOME span, goals = goals, application = application, reported = reported,
+fun failed_step_at path each span goals application reported : failed_step =
+  {path = path, each = each, span = SOME span, goals = goals, application = application, reported = reported,
    scan_state = if scanning () then SOME (probe_state_here path application (length goals)) else NONE}
 
 fun replay_wants kind path span =
@@ -2480,15 +2495,16 @@ fun replay_wants kind path span =
       SOME {start, ...} => HolbuildProbePoints.wants_point start (path_text path) span kind
     | NONE => false
 
-fun replay_failure note ({path, span, goals, application, ...} : failed_step) =
+fun replay_failure note ({path, each, span, goals, application, ...} : failed_step) =
   if replay_wants "failed" path span then
-    probe_point_at true "failed" path span note
+    probe_point_at true "failed" path each span note
       (SOME (probe_state_here path application (length goals))) (length goals) goals
   else ()
 
 fun failed_step_now goals : failed_step =
   let val span = Option.getOpt (Failure.span (), (0, size (Declaration.tactic_text ())))
-  in failed_step_at (Attempt.path ()) span goals (step_source span) (!HolbuildProbePoints.failed_execution) end
+    val path = Attempt.path ()
+  in failed_step_at path (each_counts path) span goals (step_source span) (!HolbuildProbePoints.failed_execution) end
 
 (* The failed step a timeout left behind: the combinator that handles the
    timeout puts the runtime back before it reports. *)
@@ -2509,23 +2525,23 @@ fun note_first_scan_failure () =
   if isSome (!scan_config) andalso not (scanning ()) andalso not (isSome (!scan_failure_at))
   then scan_failure_at := SOME (Time.now ()) else ()
 
-fun probe_failed_step e note outer ({path, span, goals, application, reported, scan_state} : failed_step) =
+fun probe_failed_step e note outer ({path, each, span, goals, application, reported, scan_state} : failed_step) =
   let
     val _ = note_first_scan_failure ()
     val _ = if scanning () then () else Option.app HolbuildProbePoints.report_failed_execution reported
     val _ = Failure.mark_emitted ()
     fun save () =
       case outer of
-          NONE => probe_point "failed" path span note
+          NONE => probe_point "failed" path each span note
                     (SOME (probe_state_here path application (length goals))) (length goals) goals
         | SOME (state as {path = outer_path, goals = outer_goals, focus, ...}) =>
-            (probe_point "failed" path span "outer-combinator" NONE (length goals) goals;
-             probe_point "continuation" outer_path NONE "" (SOME state) focus (take_goals focus outer_goals))
-    fun report_location () = probe_point "failed" path span note NONE (length goals) goals
+            (probe_point "failed" path each span "outer-combinator" NONE (length goals) goals;
+             probe_point "continuation" outer_path [] NONE "" (SOME state) focus (take_goals focus outer_goals))
+    fun report_location () = probe_point "failed" path each span note NONE (length goals) goals
   in
     case scan_state of
         SOME state => pending_scan_point := SOME
-          {finish = fn reported => if reported then probe_point "failed" path span note (SOME state) (#focus state) goals else (),
+          {finish = fn reported => if reported then probe_point "failed" path each span note (SOME state) (#focus state) goals else (),
            close_in_child = fn () => ()}
       | NONE =>
           if HolbuildProbePoints.enabled ()
@@ -2551,7 +2567,7 @@ fun probe_structural_failure reported note path proof_step e =
         {goals = [], total_count = 0, generated_count = 0, tail_count = 0}
       val start_pos = HolbuildProofIr.step_start proof_step
       val end_pos = HolbuildProofIr.step_end proof_step
-      val step = failed_step_at path (start_pos, end_pos) (take_goals generated_count goals)
+      val step = failed_step_at path (each_counts path) (start_pos, end_pos) (take_goals generated_count goals)
         (HolbuildProofIr.step_label proof_step ^ " " ^ step_source (start_pos, end_pos)) reported
     in
       replay_failure note step;
@@ -2571,7 +2587,7 @@ fun probe_construction_failure reported path proof_step e =
       val end_pos = HolbuildProofIr.step_end proof_step
     in
       probe_failed_step e "construction" NONE
-        (failed_step_at path (start_pos, end_pos) goals
+        (failed_step_at path [] (start_pos, end_pos) goals
           (HolbuildProofIr.step_label proof_step ^ " " ^ step_source (start_pos, end_pos)) reported)
     end
 
@@ -2596,7 +2612,7 @@ fun probe_hole_step proof_step =
             val focused = take_goals generated_count goals
           in
             if generated_count = 0 then ()
-            else probe_point "hole" (Attempt.path ())
+            else probe_point "hole" (Attempt.path ()) (each_counts (Attempt.path ()))
                    (SOME (HolbuildProbePoints.hole_span (Declaration.tactic_text ()) start_pos end_pos program))
                    "" (SOME (probe_state_here (Attempt.path ()) program generated_count)) generated_count focused
           end
@@ -2611,7 +2627,7 @@ fun probe_nested_hole (span, goal) =
         if replay_wants "hole" path (SOME span) then
           SOME {path = path, goals = [goal], focus = 1, application = "cheat"}
         else NONE
-    in probe_point "hole" path (SOME span) "nested" saved 1 [goal] end) ()
+    in probe_point "hole" path (each_counts path) (SOME span) "nested" saved 1 [goal] end) ()
 
 fun replay_step selected path proof_step =
   let
@@ -2641,7 +2657,7 @@ fun replay_step selected path proof_step =
                   val state = {path = path, goals = if selected orelse by_span then focused else goals,
                                focus = generated_count, application = step_source span}
                 in
-                  probe_point "step" path (SOME span) "" (SOME state) generated_count focused
+                  probe_point "step" path (each_counts path) (SOME span) "" (SOME state) generated_count focused
                 end
             end
   end
@@ -2906,7 +2922,7 @@ fun report_finish_failure name plan e =
     fun probe () =
       if failure_points_enabled () andalso last >= 0 andalso not (Failure.emitted ())
       then probe_failed_step e "after-failure" NONE
-             (failed_step_at [HolbuildProofIr.PathStep last] (0, size (Declaration.tactic_text ()))
+             (failed_step_at [HolbuildProofIr.PathStep last] [] (0, size (Declaration.tactic_text ()))
                (history_top_goals () handle _ => []) ("finish " ^ name) NONE)
       else ()
   in

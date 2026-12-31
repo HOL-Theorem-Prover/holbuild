@@ -139,6 +139,27 @@ QED
 val _ = export_theory();
 SML
 
+# The goals split into 3 and each of those into 2; the last theorem's failure is
+# reported after its `each:` step is already left.
+cat > "$project/src/EachScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Each";
+
+Theorem nested_each:
+  (T /\ T) /\ (T /\ T) /\ (T /\ T)
+Proof
+  (CONJ_TAC >| [ALL_TAC, CONJ_TAC]) >> (CONJ_TAC >> (cheat >> TRY ALL_TAC))
+QED
+
+Theorem unwound_each:
+  T /\ T
+Proof
+  (CONJ_TAC >> (FAIL_TAC "no" >> TRY ALL_TAC)) ORELSE (CONJ_TAC >> (FAIL_TAC "no" >> TRY ALL_TAC))
+QED
+
+val _ = export_theory();
+SML
+
 cat > "$project/src/LScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "L";
@@ -497,6 +518,28 @@ build "$tmpdir/l.log" --probes-may-follow LTheory && { echo "expected a failure"
 opened=$(failed_of "$tmpdir/l.log" open_select)
 [[ $(field "$opened" kind) == failed && $(field "$opened" state) == saved && -n $(own_state "$opened") ]]
 [[ $(field "$opened" note) == after-failure ]]
+
+# A handle inside `each:` steps says how many goals each ran over, outermost
+# first; the others say nothing.
+[[ -z $(field "$step" each) ]]
+build "$tmpdir/each.log" --probes-may-follow EachTheory && { echo "expected a failure" >&2; exit 1; }
+holes=$(handle_of "$tmpdir/each.log" nested_each)
+[[ $(wc -l <<<"$holes") == 6 ]]
+[[ $(while read -r line; do field "$line" each; done <<<"$holes" | sort -u) == 3,2 ]]
+unwound=$(failed_of "$tmpdir/each.log" unwound_each)
+[[ $(field "$unwound" note) == outer-combinator && $(field "$unwound" each) == 2 ]]
+continuation=$(handle_of "$tmpdir/each.log" unwound_each | grep -aP "\tkind=continuation\t")
+[[ -z $(field "$continuation" each) ]]
+
+# The counts are no part of a point's name.
+python3 - "$(head -n 1 <<<"$holes")" <<'PY'
+import hashlib, re, sys
+f = dict(field.split("=", 1) for field in sys.argv[1].split("\t")[1:])
+goal = re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t", "r": "\r"}.get(m[1], m[1]), f["goal"])
+sha = lambda text: hashlib.sha256(text.encode()).hexdigest()
+name = [f["deps"], f["file"], f["kind"], f["decl"], f["decl_start"], f["path"], f["span"], f["visit"], f["goals"], sha(goal), f["runtime"]]
+assert sha("\n".join(name)) == f["point"]
+PY
 
 # A selector that matches no goal, and a leaf whose tactic cannot be
 # constructed, are failing steps too.

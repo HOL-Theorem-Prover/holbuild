@@ -302,19 +302,56 @@ for where in ("warm", "cold"):
     assert len(kept_points) == 4, kept_points
 
 # The line of the place is a handle without a state, so it names the place too.
-for location, goal in (
-    (gap, gap_result),
-    (step(plain, "gaps", "strip_tac"), f"{whole} | T ⇒ T ∨ F"),
-    (step(plain, "list_step", "ALLGOALS (ACCEPT_TAC TRUTH)"), "T ∧ T | T,T"),
-    (step(plain, "each_goal", "ACCEPT_TAC TRUTH", 2), "T ∧ (T ⇒ T) | T ⇒ T"),
+for location, goal, each in (
+    (gap, gap_result, None),
+    (step(plain, "gaps", "strip_tac"), f"{whole} | T ⇒ T ∨ F", None),
+    (step(plain, "list_step", "ALLGOALS (ACCEPT_TAC TRUTH)"), "T ∧ T | T,T", None),
+    (step(plain, "each_goal", "ACCEPT_TAC TRUTH", 2), "T ∧ (T ⇒ T) | T ⇒ T", "2"),
 ):
     write_request(plain, location)
     frames = call(plain, "warm", "completed")
     assert records(frames) == [goal], frames
     line, = [text for tag, text in frames if tag == "place"]
+    assert point_fields(line).get("each") == each, line
     write_request(plain, f"handle={line}")
     again = call(plain, "warm", "completed")
     assert records(again) == [goal] and place(again) == point_fields(line) and len(saved()) == 1, (line, again)
+
+# The points a check reports say how many goals the `each:` steps around them ran over.
+split = check(plain.text + "\nTheorem split: T /\\ T\nProof\n  CONJ_TAC >> (TRY NO_TAC >> cheat)\nQED\n", marked,
+              script=replace(plain_script, session=work / "each-session"))
+assert [point_fields(point).get("each") for point in split.points] == [None, None, None, "2", "2"], split.points
+
+# A proof resumed inside an `each:` still counts the goals it has behind it, but a tactic that
+# can't be built there ran over none.
+once = work / "each-once"
+failing = plain.text + f'''
+fun fail_on_1_once (g as (_, tm)) =
+  if aconv tm ``1 = 1`` andalso not (OS.FileSys.access ("{once}", [])) then
+    (TextIO.closeOut (TextIO.openOut "{once}"); raise Fail "seed failure")
+  else ALL_TAC g;
+
+Theorem resumed: (1 = 1 /\\ 2 = 2) /\\ (3 = 3 /\\ 4 = 4)
+Proof
+  CONJ_TAC >> (CONJ_TAC >> fail_on_1_once >> cheat >> TRY ALL_TAC)
+QED
+'''
+unbuilt = failing.replace(">> cheat >>", ">> ((raise Fail \"unbuilt\") : tactic) >>")
+for name, edited, counted in (("unbuilt", unbuilt, ("failed", None)), ("same", failing, ("hole", "2"))):
+    once.unlink(missing_ok=True)
+    resumed_script = replace(plain_script, session=work / f"{name}-session")
+    stopped = check(failing, marked, script=resumed_script)
+    assert not stopped.passed, stopped
+    edited_descriptor, _ = planned(edited, marked, script=resumed_script)
+    done = run_theory(edited_descriptor, marked, "--event-fd", "1", "--edit-base-sha", sha256(failing),
+                      cwd=project, script=resumed_script)
+    verdict, = [event for event in events(done) if event["type"] == "verdict"]
+    assert verdict["resume_kind"] == "failed_prefix", verdict
+    log = (project / ".holbuild/logs/current/run-theory-call/PlainTheory/build.log").read_text()
+    assert set(re.findall(r" holrewoundn=(\d+)", log)) == {"0"}, log
+    by_path = {fields["path"]: fields for fields in map(point_fields, verdict["probe_points"])}
+    reached = by_path["step:1/each:0/step:2"]
+    assert (reached["kind"], reached.get("each")) == counted, by_path
 
 # A place the proof doesn't get to has no line and no state.
 write_request(plain, gap.removesuffix("1") + "2")
