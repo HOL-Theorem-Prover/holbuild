@@ -935,12 +935,13 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
     val used_edit_state = ref (NONE : string option)
 
     fun edit_result verdict decline detail =
-      Option.app (fn ({request, admit_ms, emit, ...} : Edit.observer) =>
+      Option.app (fn ({request, admit_ms, result, ...} : Edit.observer) =>
         if !edit_answered then () else
           let
             val rows = getOpt (Option.map (#executions o #1) (!edit_verdict), "")
             val counts = length (String.tokens (fn c => c = #"\n") rows)
             val log = getOpt (Option.map (#log o #1) (!edit_verdict), build_log ())
+            val observed = Option.map #1 (!edit_verdict)
             val evidence =
               if verdict <> "failed" then []
               else
@@ -949,8 +950,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                   fun quote row = "\"" ^ Json.json_escape row ^ "\""
                 in
                   ["\"handles\":[" ^ String.concatWith "," (map quote handles) ^ "]",
-                   Json.json_string_field "goal_log" (HolbuildTheoryDiagnostics.failed_goal_log log)] @
-                  Json.scan_summary_fields (Option.mapPartial (#scan o #1) (!edit_verdict))
+                   Json.json_string_field "goal_log" (HolbuildTheoryDiagnostics.failed_goal_log log)]
                 end
             val view = Diagnostics.hol_log_phases true log (#started (observed_child ()))
                          (Option.map #ended (#outcome (observed_child ())))
@@ -982,8 +982,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                ("admit", admit_ms + #2 (Cache.admission_since edit_admission_before)), ("start_hol", measured "holload"),
                ("replay", replay), ("run", measured "holscript"),
                ("print_goal", measured "holprint"), ("answer", answer_ms)]
-            val body = "{" ^ String.concatWith ","
-              ([Json.json_string_field "verdict" verdict,
+            val fields =
+              [Json.json_string_field "verdict" verdict,
                 Json.json_string_field "file" (#file request),
                 Json.json_string_field "record" (#record request),
                 Json.json_bool_field "prepare" (#prepare request),
@@ -993,15 +993,19 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                   [Json.json_object_field "phases_ms"
                      (map (fn (name, ms) => "\"" ^ name ^ "\":" ^ LargeInt.toString (LargeInt.max (0, ms))) timings),
                    Json.json_int_field "executions" counts]] @
-                evidence @ Json.json_optional_string_field "declaration_rows"
-                  (if isSome decline then NONE else Option.mapPartial (#declaration_rows o #1) (!edit_verdict)) @
+                evidence
+            val rest = Json.json_optional_string_field "declaration_rows"
+                  (if isSome decline then NONE else Option.mapPartial #declaration_rows observed) @
                 Json.json_optional_string_field "used_state"
                   (if List.exists (fn (phase, _) => phase = "resctxn" orelse phase = "resfpn") (!Actions.resume_steps)
                    then !used_edit_state else NONE) @ Json.json_optional_string_field "reason" (Option.map Edit.reason decline) @
-                Json.json_optional_string_field "action" (if !input_key = "" then NONE else SOME (!input_key))) ^ "}"
+                Json.json_optional_string_field "action" (if !input_key = "" then NONE else SOME (!input_key))
+            val scan = if verdict = "failed" then Option.mapPartial #scan observed else NONE
+            fun body room = "{" ^ String.concatWith ","
+              (fields @ Json.scan_summary_with_notes room NONE scan @ rest) ^ "}"
 
           in
-            time_edit "verdict" (fn () => emit "edit-result" body);
+            time_edit "verdict" (fn () => result body);
             edit_answered := true;
             if verdict = "passed" then edit_passed_at := SOME (Time.now ()) else ()
           end) edit

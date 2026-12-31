@@ -33,8 +33,9 @@ val plain = full (fn i => {row = row i, declaration_line = NONE, hol_exception =
 val rich = full annotated;
 val retained = Status.limit_scan_summary (size (Status.scan_summary_text (SOME plain))) rich;
 val _ = assert (retained = rich) "notes displaced original failures";
-fun payload report = String.concatWith "," (Status.scan_summary_fields (SOME report));
-val added = size (payload rich) - size (payload plain);
+fun payload failure report = String.concatWith ","
+  (Status.scan_summary_with_notes (ref (64 * mib)) (SOME failure) (SOME report));
+val added = size (payload (annotated 0) rich) - size (payload (hd failures) plain);
 val _ = assert (added > 31000 andalso added <= 32768) "incorrect escaped scan notes limit";
 
 val boundary = 64 * mib - 1;
@@ -52,6 +53,14 @@ fun near_limit extra =
   end;
 val _ = near_limit 0;
 val _ = near_limit 1;
+
+val edit_scan = {reason = "limit", failures = [first], omitted = 0};
+fun edit_body room = "{" ^ String.concatWith "," (Status.scan_summary_with_notes room NONE (SOME edit_scan)) ^ "}";
+val frame = Status.with_note_limit edit_body;
+val wrapped = Status.with_note_limit (fn room =>
+    CharVector.tabulate (boundary - size frame, fn _ => #" ") ^ "{\"edit_check\":" ^ edit_body room ^ "}");
+val _ = assert (String.isSubstring "\"notes\":" frame andalso size wrapped <= boundary andalso
+                String.isSuffix (edit_body (ref 0) ^ "}") wrapped) "edit record exceeded line budget";
 
 val scratch = valOf (OS.Process.getEnv "SCAN_LOG_TEST_DIR");
 val path = OS.Path.concat (scratch, "scan-hints");
@@ -112,7 +121,7 @@ fun check_upload (kept : Status.scan_summary) diagnostic_mib footer =
     val _ = assert (String.isSuffix footer log) "proof footer cut"
   in
     assert (List.exists (fn field => field = Status.json_int_field "additional_failures_omitted" (#omitted kept))
-                        (Status.scan_summary_fields (SOME retained))) "JSON omission count lost"
+                        (Status.scan_summary_with_notes (ref 0) NONE (SOME retained))) "JSON omission count lost"
   end;
 val _ = check_upload marked 0 footer;
 val _ = check_upload unmarked 30 "";

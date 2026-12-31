@@ -33,7 +33,7 @@ val failures = ref ([] : (string * bool * string) list)
 val max_failures = 20
 val first_failure = ref (NONE : Time.time option)
 (* Fields a later part of holbuild adds to the summary, made at exit. *)
-val extra_fields = ref (fn () => [] : string list)
+val extra_fields = ref (fn (_ : int ref) => [] : string list)
 val mutex = Mutex.mutex ()
 
 (* Polling cannot certify that no execution occurred between snapshots. *)
@@ -375,7 +375,7 @@ fun finish () = best_effort (fn () =>
         let
           val (ended, phases) = locked (fn () => (Time.now (), rev (!client_phases)))
           val write = if !command_kind = SOME "call" then write_call_record else PR.write_record
-          val summary = object
+          val fields =
           ([J.json_string_field "schema" "holbuild-command-v1",
            J.json_string_field "version" HolbuildVersion.version] @
            (case !command_kind of SOME kind => [J.json_string_field "kind" kind] | NONE => []) @
@@ -395,9 +395,11 @@ fun finish () = best_effort (fn () =>
           [J.json_object_field "local_outcomes"
              (ListPair.mapEq (fn (name, i) => J.json_int_field name (Array.sub (counts, i)))
                (["built", "restored_local", "restored_remote", "up_to_date"], [0, 1, 2, 3]))] @
-          call_fields () @ !extra_fields ()) ^ "\n"
+          call_fields ())
+          fun line room = J.replace_invalid_utf8 (object (fields @ !extra_fields room))
+          val summary = if !command_kind = SOME "edit-check" then J.with_note_limit line else line (ref 0)
         in
-          write path (J.replace_invalid_utf8 summary)
+          write path (summary ^ "\n")
         end)
 
 fun initialize () =

@@ -1036,6 +1036,6 @@ fun summary_fields () =
               J.json_optional_string_field "reason" reason)]
         end
 
-val _ = HolbuildCommandSummary.extra_fields := summary_fields
+val _ = HolbuildCommandSummary.extra_fields := (fn _ => summary_fields ())
 
 end

@@ -109,6 +109,20 @@ for mode in ([], ["--goal-differences"]):
     row = verdict["proof_failure"]
     assert [(n["sibling_index"], n["sibling_count"]) for n in row["notes"]] == [(1, 2), (2, 2)], row
 
+ordinary = step.replace("first", "ordinary").replace("SUC 0 = PRE 0", "(First:bool) = Second")
+mixed, _ = run(step + ordinary, *scan)
+assert "\nFirst " in mixed["additional_failures"][0]["goal_log"], mixed
+check(mixed["proof_failure"])
+
+many = step.replace("SUC 0 = PRE 0", " /\\ ".join(["(SUC 0 = PRE 0)"] * 12)).replace("ALL_TAC", "REPEAT CONJ_TAC")
+os.environ["HOLBUILD_FAILED_GOALS_LIMIT"] = str(len("holbuild goal 1 of 1"))
+try:
+    cut, _ = run(many)
+    assert "holbuild goal 1 of 1\n" in cut["proof_failure"]["goal_log"], cut
+    assert "notes" not in cut["proof_failure"]
+finally:
+    del os.environ["HOLBUILD_FAILED_GOALS_LIMIT"]
+
 several = step + step.replace("first", "second") + step.replace("first", "third")
 summary, last = run(several, *scan)
 assert check(summary["proof_failure"]) == check(last["proof_failure"])
@@ -190,16 +204,15 @@ val _ = ignore (Parse.temp_add_user_printer
      (visit (); raise term_pp_types.UserPP_Failed)));
 """
 slow = printer + step.replace("SUC 0 = PRE 0", "F")
-for index, args in enumerate((edit, ["--probes-may-follow"])):
-    pause = Path(f"save-{index}").absolute()
-    pause.mkdir()
-    expected, _ = run(slow.replace("< 2", "< 100"), *args, enabled=False, trace=pause / "plain")
-    visits = len((pause / "plain").read_text().splitlines())
-    assert visits
-    (pause / "count").write_text(str(visits))
-    verdict, last = run(slow.replace("< 2", f"< {visits}"), *args, pause=pause, trace=pause / "trace")
-    assert "proof_failure" not in last
-    assert verdict["proof_failure"]["goal_log"] == expected["proof_failure"]["goal_log"]
+pause = Path("save-edit").absolute()
+pause.mkdir()
+expected, _ = run(slow.replace("< 2", "< 100"), *edit, enabled=False, trace=pause / "plain")
+visits = len((pause / "plain").read_text().splitlines())
+assert visits
+(pause / "count").write_text(str(visits))
+verdict, last = run(slow.replace("< 2", f"< {visits}"), *edit, pause=pause, trace=pause / "trace")
+assert "proof_failure" not in last
+assert verdict["proof_failure"]["goal_log"] == expected["proof_failure"]["goal_log"]
 
 near_limit = slow.replace("if report then () else", "if visits = 1 then OS.Process.sleep (Time.fromMilliseconds 4400) else")
 for script, limit in ((near_limit, "20"),

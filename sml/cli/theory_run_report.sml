@@ -182,11 +182,8 @@ struct
          timings_field timings]
          @ run_fields
          @ Status.json_optional_string_field "failure_kind" failure_kind
-         @ (case (failed, !proof_failure) of
-                (SOME Failure.ProofFailure, SOME row) =>
-                  [Wire.field "proof_failure" (Wire.object (Status.scan_failure_with_notes room row))]
-              | _ => [])
          @ Status.scan_summary_with_notes room
+             (case failed of SOME Failure.ProofFailure => !proof_failure | _ => NONE)
              (Option.map (Status.limit_scan_summary (Base.fleet_scan_row_limit true 0 0)) scan)))));
       verdict := (case failed of NONE => PassingVerdict | SOME cause => FailingVerdict cause)
     end

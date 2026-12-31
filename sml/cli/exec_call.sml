@@ -78,12 +78,14 @@ fun drive maxheap (limit, floor, preparation) spec_digest attempt =
             if kind = "edit-build" then
               raise Edit.Decline (Edit.BuildInFlight, "the ordinary build already holds the publication lease")
             else raise Error ("the call worker stopped accepting " ^ kind)
-          else if kind = "edit-result" then
-            (HolbuildCommandSummary.extra_fields := (fn () => ["\"edit_check\":" ^ text]); answered := true)
           else if kind = "edit-publication" then
             let val prior = !HolbuildCommandSummary.extra_fields
-            in HolbuildCommandSummary.extra_fields := (fn () => prior () @ ["\"edit_publication\":" ^ text]) end
+            in HolbuildCommandSummary.extra_fields := (fn room => prior room @ ["\"edit_publication\":" ^ text]) end
           else ()
+        fun result render =
+          (emit "edit-result" (HolbuildStatus.with_note_limit render);
+           HolbuildCommandSummary.extra_fields := (fn room => ["\"edit_check\":" ^ render room]);
+           answered := true)
         val began = Time.now ()
         val admitted = Channel.send_frame channel "admit" ""
         val admit_ms = Time.toMilliseconds (Time.- (Time.now (), began))
@@ -93,7 +95,7 @@ fun drive maxheap (limit, floor, preparation) spec_digest attempt =
            share_heaps = true, deps_heap_only = false, toolchain = fn _ => toolchain (check channel),
            ahead_parents = [], pipeline = false, last_host = false, checkout = checkout,
            answer_before_upload = false, cone_records = true,
-           edit = SOME {request = request, admit_ms = admit_ms, emit = emit, complete = complete}})
+           edit = SOME {request = request, admit_ms = admit_ms, emit = emit, result = result, complete = complete}})
         val status = if not admitted then "memory-refused" else if !answered then "completed" else "failed"
       in if !completed then () else ignore (Channel.send_frame channel "status" status) end
     fun proof_call channel =

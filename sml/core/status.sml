@@ -70,9 +70,8 @@ structure HolbuildStatus : sig
   val scan_failure_fields : proof_failure -> string list
   val scan_failure_with_notes : int ref -> proof_failure -> string list
   val with_note_limit : (int ref -> string) -> string
-  val scan_summary_with_notes : int ref -> scan_summary option -> string list
+  val scan_summary_with_notes : int ref -> proof_failure option -> scan_summary option -> string list
   val limit_scan_summary : int -> scan_summary -> scan_summary
-  val scan_summary_fields : scan_summary option -> string list
   val scan_summary_text : scan_summary option -> string
   val scan_log_text : Position.int -> scan_summary option -> string
   val scan_log_summary : string -> string -> scan_summary option option
@@ -555,23 +554,24 @@ fun limit_scan_summary limit ({reason, failures, omitted} : scan_summary) =
 fun scan_failure_with_notes room (failure : proof_failure) =
   scan_failure_fields failure @ note_fields room (#notes failure)
 
-fun scan_summary_with_notes _ NONE = []
-  | scan_summary_with_notes room (SOME ({reason, failures, omitted} : scan_summary)) =
-      let
-        val budget = ref (Int.min (!room, 32768))
-        val initial = !budget
-        val records = List.mapPartial (fn row =>
-          case scan_failure_with_notes budget row of
-              [] => NONE
-            | fields => SOME ("{" ^ String.concatWith "," fields ^ "}")) failures
-        val _ = room := !room - (initial - !budget)
-      in
-        [json_string_field "scan_stop" reason,
-         "\"additional_failures\":[" ^ String.concatWith "," records ^ "]"] @
-        (if omitted = 0 then [] else [json_int_field "additional_failures_omitted" omitted])
-      end
-
-fun scan_summary_fields summary = scan_summary_with_notes (ref 32768) summary
+fun scan_summary_with_notes room primary summary =
+  let
+    val budget = if isSome summary then ref (Int.min (!room, 32768)) else room
+    val first = case primary of
+        NONE => []
+      | SOME failure => [json_object_field "proof_failure" (scan_failure_with_notes budget failure)]
+    fun record row =
+      case scan_failure_with_notes budget row of
+          [] => NONE
+        | fields => SOME ("{" ^ String.concatWith "," fields ^ "}")
+  in
+    case summary of
+        NONE => first
+      | SOME ({reason, failures, omitted} : scan_summary) =>
+          first @ [json_string_field "scan_stop" reason,
+                   "\"additional_failures\":[" ^ String.concatWith "," (List.mapPartial record failures) ^ "]"] @
+          (if omitted = 0 then [] else [json_int_field "additional_failures_omitted" omitted])
+  end
 
 fun scan_summary_text NONE = ""
   | scan_summary_text (SOME ({reason, failures, omitted} : scan_summary)) =
@@ -628,7 +628,7 @@ fun json_failure_fields room _ ({confirmed = SOME {kind, source_file}, ...} : fa
     json_optional_string_field "plan_position" (plan_position_from_lines lines) @
     json_optional_int_field "input_goal_count" (input_goal_count_from_lines lines) @
     json_optional_bool_field "top_goal_truncated" (top_goal_truncated message) @
-    json_evidence_limit_fields message @ scan_summary_with_notes room (#scan artifacts)
+    json_evidence_limit_fields message @ scan_summary_with_notes room NONE (#scan artifacts)
   end
 
 fun utf8_prefix limit text =

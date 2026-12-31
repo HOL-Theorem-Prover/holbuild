@@ -60,14 +60,15 @@ fun slices text =
       in
         case Int.scan StringCvt.DEC Substring.getc digits of
             SOME (total, _) =>
-              let val numbered_goals = numbered first total rest
+              if total < 2 orelse not (Substring.isPrefix (header first total) rest) then []
+              else let val numbered_goals = numbered first total rest
               in
                 case (top, numbered_goals) of
                     ([(_, _, body)], (1, _, _) :: more) => (1, total, body) :: more
                   | ([(_, _, body)], _) => (1, total, body) :: numbered_goals
                   | _ => numbered_goals
               end
-          | NONE => top
+          | NONE => []
       end
   in case all of NONE => top | SOME rest => siblings rest end
 

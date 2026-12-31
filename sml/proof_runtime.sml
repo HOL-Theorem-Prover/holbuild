@@ -2031,9 +2031,20 @@ struct
              (!with_goalstack_trace_ref) (limit, shown_count)
                (fn () => render_goal emit (remaining, conclusion)))
         in ((remaining, conclusion), render) end
+      fun shared_count () =
+        if index = 1 orelse not (Settings.goal_differences ()) orelse not (String.isPrefix "First " shown)
+        then NONE
+        else
+          case Int.fromString (String.extract (shown, 6, NONE)) of
+              SOME n =>
+                if n > 0 andalso n <= Int.min (length assumptions, (!goalstack_trace_ref) limit) andalso
+                   String.isPrefix ("First " ^ Int.toString n ^ " assumptions as in goal 1:\n") shown
+                then SOME n else NONE
+            | NONE => NONE
       val (goal, render) =
-        if String.isPrefix "First " shown then compact (valOf (Int.fromString (String.extract (shown, 6, NONE))))
-        else ((assumptions, conclusion), fn emit => render_goal emit (assumptions, conclusion))
+        case shared_count () of
+            SOME n => compact n
+          | NONE => ((assumptions, conclusion), fn emit => render_goal emit (assumptions, conclusion))
     in {terms = goal, index = index, total = total, shown = shown, render = render} end
 
   fun publish path failures =
@@ -2052,6 +2063,7 @@ struct
                 H.Notes notes => String.concat (map (encode row) notes)
               | H.Omitted _ => ""
           end
+          handle Interrupt => raise Interrupt | _ => ""
         fun loop [] results = results
           | loop (failure :: rest) results =
               if left () <= 0.0 then results
