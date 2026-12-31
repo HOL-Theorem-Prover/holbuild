@@ -1894,11 +1894,14 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
             val reusable = ProofSetup.checkpoint_enabled policy andalso Actions.checkpoint_source_reusable policy action
             (* An edit check, or a build that may start from what an earlier
                marked build saved. *)
-            val defer_restore =
+            val resumes_checked =
               (isSome edit_request orelse share_preload) andalso retains_checked andalso reusable andalso isSome shared andalso
               ProofSetup.checkpoint_saves_enabled policy
+            (* A build restores first: it can only answer a failure early
+               once it has. *)
+            val defer_restore = isSome edit_request andalso resumes_checked
             (* The preload family of the record a resumed build started from:
-               it restored no heap of its own to retain. *)
+               it loads no deps heap of its own to retain. *)
             val resumed_preload = ref (NONE : string option option)
             (* A checked resume has its own dependency anchor. Only replay
                needs to place the shared heap in this action's root. *)
@@ -2499,13 +2502,13 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                    first_changed = size original_source, deps_output_key = #deps_output_key (valOf cutoff),
                    parents_match = check_all,
                    started = fn {preload_family, ...} => resumed_preload := SOME preload_family,
-                   replay = fn () => (restore_once (); execute reset_checked NONE)}
+                   replay = fn () => execute reset_checked NONE}
               end
             fun run_hol () =
               (finish_checked false;
                case edit_request of
                    SOME request => edit_run request
-                 | NONE => if defer_restore then build_run () else execute reset_checked NONE)
+                 | NONE => if resumes_checked then build_run () else execute reset_checked NONE)
             val metadata =
               phase "hol" (fn () =>
                 if pipelined then LocalBuild.with_outline_watch stage (fn () => publish_outline action policy stage) run_hol
