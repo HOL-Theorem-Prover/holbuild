@@ -60,6 +60,7 @@ from remote_exec.coordinator import Coordinator, call_notifications, call_querie
 from remote_exec.coordinator.call_notifications import ReadyCall
 from remote_exec.formats import WorkerKind
 from remote_exec.worker.call_pins import CallPins
+from remote_exec.worker import calls, telemetry
 from remote_exec.worker.calls import run_call
 from remote_exec.worker.client import Coordinator as WorkerCoordinator
 from remote_exec.worker.preparation import PreparationQueue
@@ -71,6 +72,26 @@ from worker_server import Server
 
 
 CALL_DRIVER_VERSION = "0.15.76"
+
+
+def test_a_call_is_answered_with_the_admission_lock_free(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal: 65536000 kB\nMemAvailable: 16777216 kB\n")
+    monkeypatch.setenv("HOLBUILD_TEST_MEMINFO", str(meminfo))
+    monkeypatch.setattr(telemetry.PendingStart, "_until_lease", lambda *_: None)
+    answers: list[bool] = []
+
+    def answer(_bridge: object, accepted: bool = True) -> None:
+        # The driver takes the lock next, and waits a poll if it cannot.
+        with (tmp_path / "lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        answers.append(accepted)
+
+    monkeypatch.setattr(calls._Bridge, "answer", answer)
+    with socket.socket() as connection, subprocess.Popen(["true"]) as driver:
+        admission = calls._admit(calls._Bridge(connection, lambda: True), str(tmp_path), driver, None)
+    assert admission is not None and answers == [True]
+    assert admission.try_release()
 
 
 @pytest_asyncio.fixture
@@ -4363,6 +4384,7 @@ import time
 from pathlib import Path
 from remote_exec.call_work import CallClaim
 from remote_exec.worker.call_pins import CallPins
+from remote_exec.worker import calls, telemetry
 from remote_exec.worker.calls import run_call
 from remote_exec.worker.client import Coordinator
 from remote_exec.worker.protection import Protection

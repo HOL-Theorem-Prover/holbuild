@@ -449,15 +449,17 @@ class PendingStart:
         assert self.path is not None
         directory = self.path.parent
         try:
-            while process.poll() is None:
+            # No lease can exist yet, and an early check would hold the lock the child is taking.
+            while True:
+                try:
+                    process.wait(timeout=0.05)
+                    return
+                except subprocess.TimeoutExpired:
+                    pass
                 with _directory_lock(directory):
                     if not self.path.exists() or _session_has_lease(directory, process.pid):
                         self.close()
                         return
-                try:
-                    process.wait(timeout=0.05)
-                except subprocess.TimeoutExpired:
-                    continue
         finally:
             if self.file is not None:
                 with _directory_lock(directory):
