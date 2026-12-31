@@ -518,7 +518,7 @@ def _drive(
         if cooperate_dir is not None:
             cooperate_dir = os.path.realpath(cooperate_dir)
         heap = effective_max_heap(args, attempt.claim.max_heap_mb) or DEFAULT_MAX_HEAP_MB
-        command = [holbuild, "--remote-cache", releases.remote_cache, "--max-heap", str(heap)]
+        command = [holbuild, "--gcthreads=1", "--remote-cache", releases.remote_cache, "--max-heap", str(heap)]
         if cooperate_dir is not None:
             command += ["--cooperate-dir", cooperate_dir]
         command += [
