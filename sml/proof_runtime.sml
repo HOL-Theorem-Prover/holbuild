@@ -2486,9 +2486,8 @@ type failed_step = {path : HolbuildProofIr.proof_path, each : int list, span : (
                     goals : Abbrev.goal list, application : string, reported : int option,
                     scan_state : probe_state option}
 
-fun failed_step_at path span goals application reported : failed_step =
-  {path = path, each = each_counts path, span = SOME span, goals = goals, application = application,
-   reported = reported,
+fun failed_step_at path each span goals application reported : failed_step =
+  {path = path, each = each, span = SOME span, goals = goals, application = application, reported = reported,
    scan_state = if scanning () then SOME (probe_state_here path application (length goals)) else NONE}
 
 fun replay_wants kind path span =
@@ -2504,7 +2503,8 @@ fun replay_failure note ({path, each, span, goals, application, ...} : failed_st
 
 fun failed_step_now goals : failed_step =
   let val span = Option.getOpt (Failure.span (), (0, size (Declaration.tactic_text ())))
-  in failed_step_at (Attempt.path ()) span goals (step_source span) (!HolbuildProbePoints.failed_execution) end
+    val path = Attempt.path ()
+  in failed_step_at path (each_counts path) span goals (step_source span) (!HolbuildProbePoints.failed_execution) end
 
 (* The failed step a timeout left behind: the combinator that handles the
    timeout puts the runtime back before it reports. *)
@@ -2567,7 +2567,7 @@ fun probe_structural_failure reported note path proof_step e =
         {goals = [], total_count = 0, generated_count = 0, tail_count = 0}
       val start_pos = HolbuildProofIr.step_start proof_step
       val end_pos = HolbuildProofIr.step_end proof_step
-      val step = failed_step_at path (start_pos, end_pos) (take_goals generated_count goals)
+      val step = failed_step_at path (each_counts path) (start_pos, end_pos) (take_goals generated_count goals)
         (HolbuildProofIr.step_label proof_step ^ " " ^ step_source (start_pos, end_pos)) reported
     in
       replay_failure note step;
@@ -2587,7 +2587,7 @@ fun probe_construction_failure reported path proof_step e =
       val end_pos = HolbuildProofIr.step_end proof_step
     in
       probe_failed_step e "construction" NONE
-        (failed_step_at path (start_pos, end_pos) goals
+        (failed_step_at path [] (start_pos, end_pos) goals
           (HolbuildProofIr.step_label proof_step ^ " " ^ step_source (start_pos, end_pos)) reported)
     end
 
@@ -2922,7 +2922,7 @@ fun report_finish_failure name plan e =
     fun probe () =
       if failure_points_enabled () andalso last >= 0 andalso not (Failure.emitted ())
       then probe_failed_step e "after-failure" NONE
-             (failed_step_at [HolbuildProofIr.PathStep last] (0, size (Declaration.tactic_text ()))
+             (failed_step_at [HolbuildProofIr.PathStep last] [] (0, size (Declaration.tactic_text ()))
                (history_top_goals () handle _ => []) ("finish " ^ name) NONE)
       else ()
   in
