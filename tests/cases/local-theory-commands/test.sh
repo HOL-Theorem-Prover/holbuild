@@ -93,6 +93,9 @@ plan --context hol:bool --context local-theory-commands:MiddleTheory \
 plan MiddleTheory ParentFacts > "$tmp/targets.json"
 plan ChildTheory ParentFacts > "$tmp/transitive-targets.json"
 plan --load ParentFacts > "$tmp/loaded.json"
+plan ParentFacts > "$tmp/library.json"
+plan ChildTheory UnusedLib > "$tmp/mixed-library.json"
+plan UnusedLib > "$tmp/empty-library.json"
 printf '\n(* A transitive input changed. *)\n' >> src/SharedLib.sml
 "$HOLBUILD_BIN" plan --json --cache-dir "$tmp/cache" --skip-checkpoints > "$tmp/changed.json"
 
@@ -169,6 +172,9 @@ assert [node["id"] for node in ordinary_cone] == ["ParentTheory", "MiddleTheory"
 assert plan("transitive-targets.json")[1] == order
 assert plan("staged.json")[1] == plan("contexts.json")[1] == ordinary_cone
 assert [node["id"] for node in plan("loaded.json")[1]] == ["ParentTheory"]
+assert plan("library.json")[1] == plan("loaded.json")[1]
+assert plan("mixed-library.json")[1] == order
+assert plan("empty-library.json")[1] == []
 timeout, _ = plan("timeout.json")
 tiny_timeout, _ = plan("tiny-timeout.json")
 assert tiny_timeout["ParentTheory"]["reuse"]["proof_timeout"] == 0.000001
@@ -225,8 +231,6 @@ reject_plan 'unknown build target: MissingTheory' MissingTheory
 reject_plan 'goal-differences requires proof steps' --skip-proof-steps --goal-differences ParentTheory
 reject_plan 'build target path is not a known source' src/MissingScript.sml
 reject_plan 'unknown group' @missing
-reject_plan 'No planned theory loads: ParentFacts' ParentFacts
-reject_plan 'No planned theory loads: UnusedLib' ChildTheory UnusedLib
 for invalid in --scratch-input --tool-cache --max-heap; do
   reject_plan "plan .* $invalid" "$invalid" 100 ParentTheory
 done
