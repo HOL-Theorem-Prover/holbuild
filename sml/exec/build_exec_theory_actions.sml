@@ -1721,8 +1721,15 @@ fun report_primary_failure ({verdict = {observer, ...}, scan, failure_source, ..
                  SOME row => SOME row
                | NONE =>
                    let val path = timeout_marker ^ ".proof-failure"
-                   in if Storage.file_exists path then SOME (#1 (FailureScan.read_proof_failure failure_source path))
-                      else NONE
+                   in
+                     if not (Storage.file_exists path) then NONE
+                     else
+                       let val (row, _) = FailureScan.read_proof_failure failure_source path
+                       in
+                         if HolbuildMismatchReport.enabled () then SOME (FailureScan.with_notes
+                           (HolbuildMismatchNotes.read (path ^ "-hints")) 0 row)
+                         else SOME row
+                       end
                    end))
     (Option.mapPartial #proof_failure observer)
 
@@ -1974,6 +1981,7 @@ fun prepare direct_resume
       else ()
     val _ = Base.remove_file timeout_marker
     val _ = Base.remove_file (timeout_marker ^ ".proof-failure")
+    val _ = if HolbuildMismatchReport.enabled () then Base.remove_file (timeout_marker ^ ".proof-failure-hints") else ()
     val _ = if scan_enabled then FailureScan.reset stage else ()
     val _ = if recording then (Base.remove_file script_active; Base.remove_file script_finished) else ()
     val probe_store = Storage.share_store (Base.checkpoint_cache_root ())
@@ -2327,7 +2335,7 @@ fun await_early_failure request (attempt as {policy, ...} : attempt) checkpoint
 
 fun run_child (request as {tc, ...} : theory_run) ({check_cancelled, inputs_stand, observe_child, ...} : run_hooks)
       (attempt as {policy, ...} : attempt)
-      ({stage = run_stage as {files = {stage, preload, theory_exporter, ...}, log_dir, ...},
+      ({stage = run_stage as {files = {stage, preload, theory_exporter, timeout_marker, ...}, log_dir, ...},
         checkpoint = checkpoint as {deps_loaded, script, ...},
         child = {start, gate, fresh_preload, run_context, resumes, restore_files, early_failure, capture, link_modules},
         reports = reports as {verdict = {ready = verdict_ready, observer, ...}, scan, ...}, ...} : prepared_run) =
@@ -2364,6 +2372,9 @@ fun run_child (request as {tc, ...} : theory_run) ({check_cancelled, inputs_stan
                 Option.app (fn {pass, ...} => watch_child (fn () => pass observation) child) gate;
                 await_verdict request attempt checkpoint run_stage reports
                   {ready = ready, failure_ready = failure_ready, report = report} child
+                handle e as ScriptFailure _ =>
+                  (if HolbuildMismatchReport.enabled () then report_primary_failure reports timeout_marker else ();
+                   raise e)
               end
           | _ =>
               case early_failure of

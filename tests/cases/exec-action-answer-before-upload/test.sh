@@ -781,7 +781,36 @@ from cold-slow cache 22
 write_t 26
 export_t after-save --no-checkpoint-saves
 probe_spec=$spec
-write_t 25
+# Only this resumed tactic installs the recording printer. Its two 1s
+# are printed in the initial report and revisited by the replay.
+extra_step=$(cat <<'SML'
+(fn g =>
+  let
+    (* The resumed save installs the new .ok last, replacing the restored one. *)
+    val marker = List.last (PolyML.SaveState.showHierarchy ()) ^ ".ok"
+    val original = OS.FileSys.fileId marker
+    fun print_one dir =
+      let
+        val released = OS.FileSys.access (OS.Path.concat (dir, "release"), [])
+        val trace = TextIO.openAppend (OS.Path.concat (dir, "printing"))
+      in
+        TextIO.output (trace,
+          if not released then "report\n"
+          else if OS.FileSys.compare (original, OS.FileSys.fileId marker) = EQUAL then "premature\n"
+          else "search\n");
+        TextIO.closeOut trace;
+        if released then OS.Process.sleep (Time.fromSeconds 3) else ()
+      end
+    val _ = temp_add_user_printer ("saved-order", ``(1:num)``,
+      fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ =>
+        (Option.app print_one (OS.Process.getEnv "HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE");
+         raise term_pp_types.UserPP_Failed))
+  in ALL_TAC g end) >>
+SML
+)
+# The printer tactic replaces the last identity step to keep prefix 25.
+extra_step="$extra_step " write_t 24 25
+extra_step=
 export_t saving
 printf 'MemTotal: 67108864 kB\nMemAvailable: 67108864 kB\n' > "$tmpdir/meminfo"
 mkdir "$tmpdir/saving-publish.pause"
@@ -801,7 +830,7 @@ action_pids+=("$admission_pid")
 for _ in $(seq 1 100); do [[ -e "$tmpdir/admission-held" ]] && break; sleep 0.1; done
 require_file "$tmpdir/admission-held"
 HOLBUILD_COOPERATE_DIR=$tmpdir/coop HOLBUILD_TEST_MEMINFO=$tmpdir/meminfo HOLBUILD_TEST_CGROUP= \
-  HOLBUILD_TEST_PUBLISH_LOCK_PAUSE=$tmpdir/saving-publish.pause \
+  HOLBUILD_INTERNAL_MISMATCH_HINTS=1 HOLBUILD_TEST_PUBLISH_LOCK_PAUSE=$tmpdir/saving-publish.pause \
   pause_env=HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE start saving a1 --last-host --inline-log \
     --machine-max-mem 2048 --child-charge 2048
 wait "$admission_pid"
@@ -809,6 +838,11 @@ reaped "$admission_pid"
 [[ -e "$tmpdir/saving.pause/reached" ]] || { cat "$tmpdir/saving.log" >&2; exit 1; }
 pending saving
 failed saving 25
+[[ $(cat "$tmpdir/saving.pause/printing") == $'report\nreport' ]] || {
+  echo "expected only the original goal before the failed prefix save" >&2
+  cat "$tmpdir/saving.pause/printing" >&2
+  exit 1
+}
 require_grep 'waiting for machine memory' "$tmpdir/saving.log"
 admission_ms=$(exec_action_phase_ms saving holadmit)
 if (( admission_ms < 5000 )); then
@@ -869,6 +903,8 @@ if [[ ! -e "$tmpdir/saving-publish.pause/reached" || ! -e "$tmpdir/following.pau
   cat "$tmpdir/saving.log" "$tmpdir/following.log" >&2
   exit 1
 fi
+require_grep '^search$' "$tmpdir/saving.pause/printing"
+require_no_grep '^premature$' "$tmpdir/saving.pause/printing"
 unmount_slot a1
 mount_slot a2
 touch "$tmpdir/following.pause/release"

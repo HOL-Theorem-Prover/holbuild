@@ -1,6 +1,6 @@
 structure HolbuildStatus : sig
   type proof_exception = {origin_structure : string, origin_function : string, message : string}
-  type proof_failure = {row : string, declaration_line : int option, hol_exception : proof_exception option}
+  type proof_failure = {row : string, declaration_line : int option, hol_exception : proof_exception option, notes : HolbuildMismatchNotes.note list}
   type scan_summary = {reason : string, failures : proof_failure list, omitted : int}
   type debug_artifacts = {log : string option, scan : scan_summary option}
   type failure = {message : string, artifacts : debug_artifacts,
@@ -68,8 +68,10 @@ structure HolbuildStatus : sig
   val set_waiting_for_memory: string option -> unit
   val skip: t -> node_identity -> string -> unit
   val scan_failure_fields : proof_failure -> string list
+  val scan_failure_with_notes : int ref -> proof_failure -> string list
+  val with_note_limit : (int ref -> string) -> string
+  val scan_summary_with_notes : int ref -> proof_failure option -> scan_summary option -> string list
   val limit_scan_summary : int -> scan_summary -> scan_summary
-  val scan_summary_fields : scan_summary option -> string list
   val scan_summary_text : scan_summary option -> string
   val scan_log_text : Position.int -> scan_summary option -> string
   val scan_log_summary : string -> string -> scan_summary option option
@@ -91,7 +93,7 @@ datatype outcome = Built | UpToDate | Restored | RestoredRemote
 
 val command_outcome = ref (fn (_ : outcome) => ())
 type proof_exception = {origin_structure : string, origin_function : string, message : string}
-type proof_failure = {row : string, declaration_line : int option, hol_exception : proof_exception option}
+type proof_failure = {row : string, declaration_line : int option, hol_exception : proof_exception option, notes : HolbuildMismatchNotes.note list}
 type scan_summary = {reason : string, failures : proof_failure list, omitted : int}
 type debug_artifacts = {log : string option, scan : scan_summary option}
 type failure = {message : string, artifacts : debug_artifacts,
@@ -484,6 +486,40 @@ fun proof_metadata_fields ({declaration_line, hol_exception, ...} : proof_failur
              json_string_field "message" message] ^ "}"]
      | NONE => [])
 
+fun note_object ({kind, text, sibling_index, sibling_count, slice_sha256} : HolbuildMismatchNotes.note) =
+  "{" ^ String.concatWith ","
+    [json_string_field "kind" kind, json_string_field "text" text,
+     json_int_field "sibling_index" sibling_index, json_int_field "sibling_count" sibling_count,
+     json_string_field "slice_sha256" slice_sha256] ^ "}"
+
+(* Charge the actual escaped bytes, including the field delimiter. Once a
+   note doesn't fit the rest of the line must lose their notes too. *)
+fun note_fields room [] = []
+  | note_fields room notes =
+      if !room <= 0 then [] else
+      let
+        val prefix = "\"notes\":["
+        fun fill [] kept = kept
+          | fill (note :: rest) kept =
+              let
+                val encoded = note_object note
+                val charge = size encoded + (if null kept then size prefix + 2 else 1)
+              in
+                if charge > !room then (room := 0; kept)
+                else (room := !room - charge; fill rest (encoded :: kept))
+              end
+      in
+        case fill notes [] of
+            [] => []
+          | encoded => [prefix ^ String.concatWith "," (rev encoded) ^ "]"]
+      end
+
+fun with_note_limit render =
+  let
+    val plain = render (ref 0)
+    val room = 67108864 - size plain - 1
+  in if room <= 0 orelse not (HolbuildMismatchReport.enabled ()) then plain else render (ref room) end
+
 fun scan_failure_fields (failure as {row, ...} : proof_failure) =
   let
     val quote = fn text => "\"" ^ json_escape text ^ "\""
@@ -515,16 +551,27 @@ fun limit_scan_summary limit ({reason, failures, omitted} : scan_summary) =
           end
   in keep limit [] failures end
 
-fun scan_summary_fields NONE = []
-  | scan_summary_fields (SOME ({reason, failures, omitted} : scan_summary)) =
-      let
-        val records = List.mapPartial (fn row =>
-          case scan_failure_fields row of [] => NONE | fields => SOME ("{" ^ String.concatWith "," fields ^ "}")) failures
-      in
-        [json_string_field "scan_stop" reason,
-         "\"additional_failures\":[" ^ String.concatWith "," records ^ "]"] @
-        (if omitted = 0 then [] else [json_int_field "additional_failures_omitted" omitted])
-      end
+fun scan_failure_with_notes room (failure : proof_failure) =
+  scan_failure_fields failure @ note_fields room (#notes failure)
+
+fun scan_summary_with_notes room primary summary =
+  let
+    val budget = if isSome summary then ref (Int.min (!room, 32768)) else room
+    val first = case primary of
+        NONE => []
+      | SOME failure => [json_object_field "proof_failure" (scan_failure_with_notes budget failure)]
+    fun record row =
+      case scan_failure_with_notes budget row of
+          [] => NONE
+        | fields => SOME ("{" ^ String.concatWith "," fields ^ "}")
+  in
+    case summary of
+        NONE => first
+      | SOME ({reason, failures, omitted} : scan_summary) =>
+          first @ [json_string_field "scan_stop" reason,
+                   "\"additional_failures\":[" ^ String.concatWith "," (List.mapPartial record failures) ^ "]"] @
+          (if omitted = 0 then [] else [json_int_field "additional_failures_omitted" omitted])
+  end
 
 fun scan_summary_text NONE = ""
   | scan_summary_text (SOME ({reason, failures, omitted} : scan_summary)) =
@@ -543,7 +590,7 @@ fun scan_log_summary source text =
       let val row = case String.fields (fn c => c = #"\t") original of
                         _ :: fields => String.concatWith "\t" (String.toString source :: fields)
                       | [] => original
-      in {row = row, declaration_line = NONE, hol_exception = NONE} end
+      in {row = row, declaration_line = NONE, hol_exception = NONE, notes = []} end
     fun read rows omitted [] = NONE
       | read rows omitted (line :: rest) =
           case payload scan_stop_marker line of
@@ -560,10 +607,10 @@ fun scan_log_summary source text =
       | _ => NONE
   end
 
-fun json_failure_fields _ ({confirmed = SOME {kind, source_file}, ...} : failure) =
+fun json_failure_fields room _ ({confirmed = SOME {kind, source_file}, ...} : failure) =
       [json_string_field "kind" kind] @
       json_optional_string_field "source_file" source_file
-  | json_failure_fields source_override {message, artifacts, ...} =
+  | json_failure_fields room source_override {message, artifacts, ...} =
   let
     val message = without_source_excerpts message
     val lines = String.fields (fn c => c = #"\n") message
@@ -581,7 +628,7 @@ fun json_failure_fields _ ({confirmed = SOME {kind, source_file}, ...} : failure
     json_optional_string_field "plan_position" (plan_position_from_lines lines) @
     json_optional_int_field "input_goal_count" (input_goal_count_from_lines lines) @
     json_optional_bool_field "top_goal_truncated" (top_goal_truncated message) @
-    json_evidence_limit_fields message @ scan_summary_fields (#scan artifacts)
+    json_evidence_limit_fields message @ scan_summary_with_notes room NONE (#scan artifacts)
   end
 
 fun utf8_prefix limit text =
@@ -676,9 +723,10 @@ fun preparation_declarations {generation, prefix_complete} timing declarations =
         json_int_field "declarations" (length declarations), json_bool_field "prefix_complete" prefix_complete])
     end
 
-fun emit_json event fields =
+fun emit_with_notes event fields =
   (Mutex.lock json_mutex;
-   (let val line = json_fields (json_string_field "event" event :: fields)
+   (let val line = with_note_limit (fn room =>
+          String.concat ["{", String.concatWith "," (json_string_field "event" event :: fields room), "}"]) ^ "\n"
     in
       HolbuildBoundedOutput.text (TextIO.stdOut, line);
       TextIO.flushOut TextIO.stdOut
@@ -686,15 +734,17 @@ fun emit_json event fields =
    before Mutex.unlock json_mutex)
   handle e => (Mutex.unlock json_mutex; raise e)
 
+fun emit_json event fields = emit_with_notes event (fn _ => fields)
+
 fun json_message stream_name text =
   emit_json "message"
     [json_string_field "stream" stream_name,
      json_string_field "message" text]
 
 fun error (failure as {message, artifacts, ...} : failure) =
-  emit_json "error"
-    ([json_string_field "message" (message ^ scan_summary_text (#scan artifacts)),
-      json_object_field "failure" (json_failure_fields NONE failure)] @
+  emit_with_notes "error"
+    (fn room => [json_string_field "message" (message ^ scan_summary_text (#scan artifacts)),
+      json_object_field "failure" (json_failure_fields room NONE failure)] @
      json_debug_artifacts_fields artifacts)
 
 fun env_truthy s = s = "1" orelse s = "true" orelse s = "yes" orelse s = "on"
@@ -1101,9 +1151,9 @@ fun cache_trace line =
 fun failure_printed () = not (json_mode () orelse failures_suppressed ())
 
 fun emit_node_failure (identity : node_identity) (failure as {artifacts, ...} : failure) =
-  emit_json "node_failed"
-    (json_node_fields identity @
-     [json_object_field "failure" (json_failure_fields (json_node_source (#key identity)) failure)] @
+  emit_with_notes "node_failed"
+    (fn room => json_node_fields identity @
+     [json_object_field "failure" (json_failure_fields room (json_node_source (#key identity)) failure)] @
      json_debug_artifacts_fields artifacts)
 
 fun fail status (identity as {key, label, ...} : node_identity) (failure as {message, artifacts, ...} : failure) =

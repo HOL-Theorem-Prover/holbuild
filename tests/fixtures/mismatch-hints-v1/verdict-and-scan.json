@@ -1,0 +1,138 @@
+{
+  "early": {
+    "type": "verdict",
+    "ok": false,
+    "proof_failure": {
+      "theorem": "first",
+      "goal_log": "holbuild failed tactic top input goal:\ng 0 = g 0\nholbuild end failed tactic top input goal\n"
+    }
+  },
+  "verdict": {
+    "type": "verdict",
+    "ok": false,
+    "proof_failure": {
+      "theorem": "first",
+      "goal_log": "holbuild failed tactic top input goal:\ng 0 = g 0\nholbuild end failed tactic top input goal\n",
+      "notes": [
+        {
+          "kind": "lookalike",
+          "text": "\"g 0\" prints the same but differs: prim_rec$PRE vs num$SUC",
+          "sibling_index": 1,
+          "sibling_count": 1,
+          "slice_sha256": "651b8cdc30bd9c332a04a3383bcbb3f68827c64c24d31c35a2e791975bdcdadc"
+        },
+        {
+          "kind": "hidden_tyvar",
+          "text": "Hidden type variable α in \"g 0\"",
+          "sibling_index": 1,
+          "sibling_count": 1,
+          "slice_sha256": "651b8cdc30bd9c332a04a3383bcbb3f68827c64c24d31c35a2e791975bdcdadc"
+        },
+        {
+          "kind": "match_mismatch",
+          "text": "Matching failed for \"g 0\"",
+          "sibling_index": 1,
+          "sibling_count": 1,
+          "slice_sha256": "651b8cdc30bd9c332a04a3383bcbb3f68827c64c24d31c35a2e791975bdcdadc"
+        }
+      ]
+    }
+  },
+  "failed": {
+    "type": "failed",
+    "kind": "proof",
+    "proof_failure": {
+      "theorem": "first",
+      "goal_log": "holbuild failed tactic top input goal:\ng 0 = g 0\nholbuild end failed tactic top input goal\n",
+      "notes": [
+        {
+          "kind": "lookalike",
+          "text": "\"g 0\" prints the same but differs: prim_rec$PRE vs num$SUC",
+          "sibling_index": 1,
+          "sibling_count": 1,
+          "slice_sha256": "651b8cdc30bd9c332a04a3383bcbb3f68827c64c24d31c35a2e791975bdcdadc"
+        },
+        {
+          "kind": "hidden_tyvar",
+          "text": "Hidden type variable α in \"g 0\"",
+          "sibling_index": 1,
+          "sibling_count": 1,
+          "slice_sha256": "651b8cdc30bd9c332a04a3383bcbb3f68827c64c24d31c35a2e791975bdcdadc"
+        },
+        {
+          "kind": "match_mismatch",
+          "text": "Matching failed for \"g 0\"",
+          "sibling_index": 1,
+          "sibling_count": 1,
+          "slice_sha256": "651b8cdc30bd9c332a04a3383bcbb3f68827c64c24d31c35a2e791975bdcdadc"
+        }
+      ]
+    }
+  },
+  "live": {
+    "type": "proof_failure",
+    "theorem": "first",
+    "goal_log": "holbuild failed tactic top input goal:\ng 0 = g 0\nholbuild end failed tactic top input goal\n"
+  },
+  "scan": {
+    "type": "verdict",
+    "ok": false,
+    "proof_failure": {
+      "theorem": "first",
+      "goal_log": "holbuild failed tactic top input goal:\ng 0 = g 0\nholbuild end failed tactic top input goal\n",
+      "notes": [
+        {
+          "kind": "lookalike",
+          "text": "\"g 0\" prints the same but differs: prim_rec$PRE vs num$SUC",
+          "sibling_index": 1,
+          "sibling_count": 1,
+          "slice_sha256": "651b8cdc30bd9c332a04a3383bcbb3f68827c64c24d31c35a2e791975bdcdadc"
+        },
+        {
+          "kind": "hidden_tyvar",
+          "text": "Hidden type variable α in \"g 0\"",
+          "sibling_index": 1,
+          "sibling_count": 1,
+          "slice_sha256": "651b8cdc30bd9c332a04a3383bcbb3f68827c64c24d31c35a2e791975bdcdadc"
+        },
+        {
+          "kind": "match_mismatch",
+          "text": "Matching failed for \"g 0\"",
+          "sibling_index": 1,
+          "sibling_count": 1,
+          "slice_sha256": "651b8cdc30bd9c332a04a3383bcbb3f68827c64c24d31c35a2e791975bdcdadc"
+        }
+      ]
+    },
+    "scan_stop": "end_of_file",
+    "additional_failures": [
+      {
+        "theorem": "second",
+        "goal_log": "holbuild failed tactic top input goal:\ng 0 = g 0\nholbuild end failed tactic top input goal\n",
+        "notes": [
+          {
+            "kind": "lookalike",
+            "text": "\"g 0\" prints the same but differs: prim_rec$PRE vs num$SUC",
+            "sibling_index": 1,
+            "sibling_count": 1,
+            "slice_sha256": "651b8cdc30bd9c332a04a3383bcbb3f68827c64c24d31c35a2e791975bdcdadc"
+          },
+          {
+            "kind": "hidden_tyvar",
+            "text": "Hidden type variable α in \"g 0\"",
+            "sibling_index": 1,
+            "sibling_count": 1,
+            "slice_sha256": "651b8cdc30bd9c332a04a3383bcbb3f68827c64c24d31c35a2e791975bdcdadc"
+          },
+          {
+            "kind": "match_mismatch",
+            "text": "Matching failed for \"g 0\"",
+            "sibling_index": 1,
+            "sibling_count": 1,
+            "slice_sha256": "651b8cdc30bd9c332a04a3383bcbb3f68827c64c24d31c35a2e791975bdcdadc"
+          }
+        ]
+      }
+    ]
+  }
+}

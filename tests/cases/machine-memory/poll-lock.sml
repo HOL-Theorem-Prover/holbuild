@@ -10,6 +10,8 @@ use "sml/temp_path.sml";
 use "sml/hash.sml";
 use "sml/core/process_group.sml";
 use "sml/core/file_util.sml";
+use "sml/mismatch_report.sml";
+use "sml/core/mismatch_notes.sml";
 use "sml/core/status.sml";
 use "sml/core/machine_memory.sml";
 

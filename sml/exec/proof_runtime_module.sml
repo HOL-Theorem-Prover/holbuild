@@ -33,7 +33,7 @@ structure Checkpoints = HolbuildTheoryCheckpoints
 val probe_points_source = "sml/probe_points_runtime.sml"
 val deferred_source = "sml/deferred_proofs_runtime.sml"
 val proof_sources =
-  ["sml/diagnostic_limits.sml", "sml/proof_ir_types.sml", probe_points_source,
+  ["sml/diagnostic_limits.sml", "sml/mismatch_report.sml", "sml/proof_ir_types.sml", probe_points_source,
    "sml/tactic_compat_runtime.sml", "sml/term_mismatch_hints.sml", "sml/step_collector_runtime.sml",
    "sml/proof_runtime.sml"]
 val sources = proof_sources @ [deferred_source]

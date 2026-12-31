@@ -9,7 +9,7 @@ fun row i = String.concatWith "\t"
   ([String.toString "AScript.sml", "10", "1", "later" ^ Int.toString i,
     "0", "0", "1", "FAIL_TAC", "error", goal, "0", "0", "first"]);
 val failures : Status.proof_failure list =
-  List.tabulate (2200, fn i => {row = row i, declaration_line = NONE, hol_exception = NONE});
+  List.tabulate (2200, fn i => {row = row i, declaration_line = NONE, hol_exception = NONE, notes = []});
 val _ = assert (List.foldl (fn ({row, ...}, n) => n + size row) 0 failures > 64 * mib) "test summary is too small";
 val summary = {reason = "end_of_file", failures = failures, omitted = 0};
 val marked = Status.limit_scan_summary (Base.fleet_scan_row_limit true 0 (Position.fromInt Base.proof_log_footer_limit)) summary;
@@ -23,7 +23,56 @@ val _ = check_summary (Base.fleet_scan_row_limit false (Position.fromInt (30 * m
 val small = {reason = "limit", failures = [hd failures], omitted = 0};
 val _ = assert (Status.limit_scan_summary (Base.fleet_scan_row_limit true 0 (Position.fromInt Base.proof_log_footer_limit)) small = small) "trimmed an ordinary summary";
 
+(* The scan budget is independent of base row retention. Charge escaped
+   tabs, slashes and quotes and keep a prefix of the notes. *)
+val note = {kind = "lookalike", text = String.concat (List.tabulate (75, fn _ => "\t\\\"")),
+            sibling_index = 1, sibling_count = 1, slice_sha256 = CharVector.tabulate (64, fn _ => #"a")};
+fun annotated i : Status.proof_failure = {row = row i, declaration_line = NONE, hol_exception = NONE, notes = [note]};
+fun full make : Status.scan_summary = {reason = "limit", failures = List.tabulate (64, make), omitted = 0};
+val plain = full (fn i => {row = row i, declaration_line = NONE, hol_exception = NONE, notes = []});
+val rich = full annotated;
+val retained = Status.limit_scan_summary (size (Status.scan_summary_text (SOME plain))) rich;
+val _ = assert (retained = rich) "notes displaced original failures";
+fun payload failure report = String.concatWith ","
+  (Status.scan_summary_with_notes (ref (64 * mib)) (SOME failure) (SOME report));
+val added = size (payload (annotated 0) rich) - size (payload (hd failures) plain);
+val _ = assert (added > 31000 andalso added <= 32768) "incorrect escaped scan notes limit";
+
+val boundary = 64 * mib - 1;
+val first = annotated 0;
+fun render room = String.concatWith "," (Status.scan_failure_with_notes room first);
+val plain_row = render (ref 0);
+val rich_row = render (ref 32768);
+fun near_limit extra =
+  let
+    val padding = CharVector.tabulate (boundary - size rich_row + extra, fn _ => #" ")
+    val line = Status.with_note_limit (fn room => padding ^ render room)
+  in
+    assert (size line <= boundary) "newline over the machine limit";
+    assert (String.isSuffix (if extra = 0 then rich_row else plain_row) line) "changed base fields at limit"
+  end;
+val _ = near_limit 0;
+val _ = near_limit 1;
+
+val edit_scan = {reason = "limit", failures = [first], omitted = 0};
+fun edit_body room = "{" ^ String.concatWith "," (Status.scan_summary_with_notes room NONE (SOME edit_scan)) ^ "}";
+val frame = Status.with_note_limit edit_body;
+val wrapped = Status.with_note_limit (fn room =>
+    CharVector.tabulate (boundary - size frame, fn _ => #" ") ^ "{\"edit_check\":" ^ edit_body room ^ "}");
+val _ = assert (String.isSubstring "\"notes\":" frame andalso size wrapped <= boundary andalso
+                String.isSuffix (edit_body (ref 0) ^ "}") wrapped) "edit record exceeded line budget";
+
 val scratch = valOf (OS.Process.getEnv "SCAN_LOG_TEST_DIR");
+val path = OS.Path.concat (scratch, "scan-hints");
+val shown = "holbuild failed tactic top input goal:\ng 0 = g 0\nholbuild end failed tactic top input goal\n";
+val evidence = String.concatWith "\t" (List.tabulate (9, fn _ => "0") @ [String.toString shown]);
+fun encoded sha = "0\tlookalike\t1\t1\t" ^ sha ^ "\ttext\n";
+val body = encoded (HolbuildSha256.string_hex "g 0 = g 0") ^ encoded (HolbuildSha256.string_hex "another goal");
+val _ = Base.write_text path (HolbuildSha256.string_hex body ^ "\n" ^ body);
+val _ = assert (length (HolbuildMismatchNotes.read path 0 evidence) = 1) "kept stale goal hash";
+val _ = Base.write_text path (HolbuildSha256.string_hex body ^ "\n" ^ body ^ "x");
+val _ = assert (null (HolbuildMismatchNotes.read path 0 evidence)) "used damaged hints";
+
 val src = OS.Path.concat (scratch, "scan-source.log");
 val dst = OS.Path.concat (scratch, "scan-upload.log");
 val noise = CharVector.tabulate (mib - 1, fn _ => #"x") ^ "\n";
@@ -72,7 +121,7 @@ fun check_upload (kept : Status.scan_summary) diagnostic_mib footer =
     val _ = assert (String.isSuffix footer log) "proof footer cut"
   in
     assert (List.exists (fn field => field = Status.json_int_field "additional_failures_omitted" (#omitted kept))
-                        (Status.scan_summary_fields (SOME retained))) "JSON omission count lost"
+                        (Status.scan_summary_with_notes (ref 0) NONE (SOME retained))) "JSON omission count lost"
   end;
 val _ = check_upload marked 0 footer;
 val _ = check_upload unmarked 30 "";
