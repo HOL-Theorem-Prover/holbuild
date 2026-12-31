@@ -4384,7 +4384,6 @@ import time
 from pathlib import Path
 from remote_exec.call_work import CallClaim
 from remote_exec.worker.call_pins import CallPins
-from remote_exec.worker import calls, telemetry
 from remote_exec.worker.calls import run_call
 from remote_exec.worker.client import Coordinator
 from remote_exec.worker.protection import Protection
