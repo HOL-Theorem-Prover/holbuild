@@ -17,11 +17,7 @@
    would turn "-H 64" into a usage error.  The match is Poly's own: an
    argument that starts with the option's name.  The kernel's copy of the
    command line (/proc/self/cmdline, which holbuild reads for the runtime
-   options a user gave) doesn't hold the defaults.
-
-   `holbuild call` also gets --gcthreads=1: Poly/ML starts a GC thread per
-   CPU, which on a 64-CPU host is much of the start of a command that does
-   little work of its own.  A user's own --gcthreads comes later and wins. */
+   options a user gave) doesn't hold the defaults. */
 
 #include <errno.h>
 #include <spawn.h>
@@ -91,21 +87,16 @@ int main(int argc, char **argv)
 {
     if (argc >= 4 && strcmp(argv[1], "--internal-record-child-status") == 0)
         return record_child_status(argv[2], argv + 3);
-    char **args = malloc(((size_t)argc + 4) * sizeof *args);
+    for (int i = 1; i < argc; i++)
+        if (sizes_heap(argv[i]))
+            return polymain(argc, argv, &poly_exports);
+    char **args = malloc(((size_t)argc + 3) * sizeof *args);
     if (args == NULL)
         return polymain(argc, argv, &poly_exports);
-    int added = 0;
     args[0] = argv[0];
-    if (argc >= 2 && strcmp(argv[1], "call") == 0)
-        args[++added] = "--gcthreads=1";
-    int sized = 0;
-    for (int i = 1; i < argc; i++)
-        sized |= sizes_heap(argv[i]);
-    if (!sized) {
-        args[++added] = "--minheap=128";
-        args[++added] = "--maxheap=4096";
-    }
+    args[1] = "--minheap=128";
+    args[2] = "--maxheap=4096";
     /* argv[argc] is the terminating NULL. */
-    memcpy(args + added + 1, argv + 1, argc * sizeof *args);
-    return polymain(argc + added, args, &poly_exports);
+    memcpy(args + 3, argv + 1, argc * sizeof *args);
+    return polymain(argc + 2, args, &poly_exports);
 }
