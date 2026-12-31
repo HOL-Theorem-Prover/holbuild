@@ -992,7 +992,7 @@ fun write_theory_script tc capture defer_proofs policy completion_checkout root 
   in
   if not (ProofSetup.checkpoint_enabled policy) then
     ((if ProofSetup.promotes_preload policy then Base.write_promoting_preload else Base.write_plain_preload) load_lines preload;
-     Base.write_text generated_script (ProofSetup.instrumented_source tc defer_proofs policy scan false (SOME timeout_marker) source_name source_text 0 checkpoints [] terminations declarations time_declarations);
+     Base.write_text generated_script (ProofSetup.instrumented_source tc defer_proofs policy scan {share_failed_prefix = false, restored = false} (SOME timeout_marker) source_name source_text 0 checkpoints [] terminations declarations time_declarations);
      {context = base_context, files = [preload, script_start], failure_checkpoints = [],
       failed_prefix_context = NONE, resume_before = 0, prefix_complete = true})
   else
@@ -1008,7 +1008,7 @@ fun write_theory_script tc capture defer_proofs policy completion_checkout root 
            List.app (fn {context_path, ...} => Base.ensure_parent context_path) declaration_checkpoints)
       fun run_from_deps_checkpoint () =
         (ensure_source_checkpoint_parents ();
-         Base.write_text generated_script (ProofSetup.instrumented_source tc NONE policy scan false (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations time_declarations);
+         Base.write_text generated_script (ProofSetup.instrumented_source tc NONE policy scan {share_failed_prefix = false, restored = true} (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations time_declarations);
          ProofSetup.checkpoint_resume_message logical ["from: deps-loaded checkpoint"];
          resume_steps := [("resdepsn", 1)];
          {context = TheoryCache.HolState deps_loaded, files = [script_start], failure_checkpoints = [deps_loaded],
@@ -1020,7 +1020,7 @@ fun write_theory_script tc capture defer_proofs policy completion_checkout root 
          ensure_source_checkpoint_parents ();
          if ProofSetup.saves_progress policy then Base.write_preload capture load_lines deps_loaded deps_ok preload
          else Base.write_plain_preload load_lines preload;
-         Base.write_text generated_script (ProofSetup.instrumented_source tc NONE policy scan (not (ProofSetup.saves_progress policy)) (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations time_declarations);
+         Base.write_text generated_script (ProofSetup.instrumented_source tc NONE policy scan {share_failed_prefix = not (ProofSetup.saves_progress policy), restored = false} (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations time_declarations);
          {context = base_context, files = [preload, script_start], failure_checkpoints = [],
           failed_prefix_context = NONE, resume_before = 0, prefix_complete = true})
       fun write_prefix_script origin contexts checkpoint =
@@ -1043,7 +1043,7 @@ fun write_theory_script tc capture defer_proofs policy completion_checkout root 
       fun run_from_replay {boundary, path, safe_name, kind, failure_checkpoints} =
         let
           val _ = ensure_source_checkpoint_parents ()
-          val _ = Base.write_text generated_script (ProofSetup.instrumented_source tc NONE policy scan false (SOME timeout_marker) source_name source_text boundary checkpoints declaration_checkpoints terminations declarations time_declarations)
+          val _ = Base.write_text generated_script (ProofSetup.instrumented_source tc NONE policy scan {share_failed_prefix = false, restored = true} (SOME timeout_marker) source_name source_text boundary checkpoints declaration_checkpoints terminations declarations time_declarations)
           val _ = ProofSetup.checkpoint_resume_message logical
             ["from: " ^ kind ^ " checkpoint after " ^ safe_name,
              "continuing at: " ^ ProofSetup.source_location_text (#source_file action) source_text boundary]
@@ -1566,8 +1566,9 @@ type verdict_observer =
    proof_failure : (HolbuildStatus.proof_failure option -> unit) option,
    point_ready : (string list -> unit) option, replay_until : int option,
    scan_log : FailureScan.log_observer option,
+   (* Whether the parents are confirmed. If not, the run's saved places aren't offered. *)
    validate : ({log : string, declaration_path : string, parents : (string * string) list option,
-                passed : bool} -> unit) option}
+                passed : bool} -> bool) option}
 
 exception RetryCheckedHierarchy
 (* A declared input was replaced while the theory's child ran. *)
@@ -1700,10 +1701,8 @@ fun validate_attempt ({state, observer, log, declaration_path, ...} : verdict) p
       val parents = Option.mapPartial (fn path =>
         if Storage.file_exists path then SOME (current_parents path) else NONE) parents_path
         handle IO.Io _ => NONE | OS.SysErr _ => NONE | Base.Error _ => NONE
-    in
-      accept {log = log, declaration_path = declaration_path, parents = parents, passed = passed};
-      state := {answer = #answer (!state), validated = true}
-    end)
+      val validated = accept {log = log, declaration_path = declaration_path, parents = parents, passed = passed}
+    in state := {answer = #answer (!state), validated = validated} end)
     (Option.mapPartial #validate observer)
 
 fun report_verdict ({record, log, run_id, replay_timing_path, resumed_declaration, ...} : verdict)
@@ -2268,7 +2267,7 @@ fun await_verdict request (attempt as {policy, ...} : attempt) checkpoint
           val parents = marker ^ ".parents"
           val _ = validate_attempt verdict false (SOME parents)
           val detail = failure_message_text (describe_failure request policy stage scan NONE msg)
-          val footer = RunLog.failure_footer run_log (SOME (marker ^ ".handles"))
+          val footer = RunLog.failure_footer run_log {validated = validated verdict, preview = SOME (marker ^ ".handles")}
           val _ = report_primary_failure reports timeout_marker
         in
           report_verdict verdict report footer
@@ -2447,7 +2446,7 @@ fun settle_failure
     fun report_failure report path =
       let
         val detail = failure_message_text (failure ())
-        val footer = RunLog.failure_footer run_log NONE
+        val footer = RunLog.failure_footer run_log {validated = validated verdict, preview = NONE}
         val _ = report_primary_failure reports timeout_marker
       in
         report_verdict verdict report footer

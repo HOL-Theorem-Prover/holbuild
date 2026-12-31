@@ -10,6 +10,8 @@ structure HolbuildTheoryCone : sig
   (* The resolver of the load index with this KEY, kept in DIRECTORY or given in SEED. *)
   val resolver_at : string -> string -> {key : string, seed : string option} -> resolver
   val snapshot_parents_match : HolbuildToolchain.t -> snapshot -> (string * string) list -> bool
+  (* Whether neither the snapshot nor HOL has a theory of this name. *)
+  val unknown_parent : HolbuildToolchain.t -> snapshot -> string -> bool
   exception Invalid of string
   val write : string ->
     {project : HolbuildProject.t, plan : HolbuildBuildPlan.t, node : HolbuildBuildPlan.node,
@@ -105,6 +107,10 @@ struct
               SOME actual => hash = actual
             | NONE => Storage.installed_parent_matches (#holdir tc) (name, hash)
     in List.all matches end
+
+  fun unknown_parent (tc : HolbuildToolchain.t) ({parents, ...} : snapshot) parent =
+    not (invalid_name parent orelse List.exists (fn (name, _) => name = parent) parents orelse
+         Storage.installs_theory (#holdir tc) parent)
 
   fun load_table_path directory key = member directory "load-tables" key
 

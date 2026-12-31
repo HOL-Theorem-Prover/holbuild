@@ -42,6 +42,8 @@ structure HolbuildReplay : sig
      may_save : HolbuildBuildExecSharedCheckpoints.Checked.record option -> bool, from_start : bool,
      kept : unit -> 'a kept option} ->
     (launch -> 'a) -> 'a
+  (* The point line HOL last wrote for a replay in this directory. *)
+  val last_point : string -> string
   type saved = {replay_us : LargeInt.int, save_us : LargeInt.int}
   datatype preparation = Finished | Unused | Stopped
   (* Saves the contexts an accepted check left out, until the saves have taken
@@ -187,6 +189,26 @@ fun from_dependencies ({with_dependencies, ...} : 'a kept) run start =
 
 fun from_script_start modules = {boundary = 0, restored = [], deps_heap = NONE, modules = modules}
 
+fun points_in directory = Path.concat (directory, "points")
+
+fun last_point directory =
+  let
+    val (fd, info) = HolbuildFileUtil.open_regular_fd (Path.concat (points_in directory, Base.probe_handles_file))
+    fun ending_at stop later =
+      let
+        val start = Position.max (0, stop - 65536)
+        val _ = Posix.IO.lseek (fd, start, Posix.IO.SEEK_SET)
+        val chunk = Byte.bytesToString (Posix.IO.readVec (fd, Position.toInt (stop - start)))
+        val (earlier, text) = Substring.splitr (fn c => c <> #"\n") (Substring.full chunk)
+        val parts = text :: later
+      in
+        if start = 0 orelse not (Substring.isEmpty earlier) then Substring.concat parts else ending_at start parts
+      end
+  in
+    (ending_at (Posix.FileSys.ST.size info - 1) [] before Posix.IO.close fd)
+    handle e => ((Posix.IO.close fd handle OS.SysErr _ => ()); raise e)
+  end
+
 fun to_locations check tc (staged as {stage, store, action, policy, source, source_hash, analysis, ...} : staged) identity
       {directory, locations, placeholders, statement, save_points, save_before, may_save, from_start, kept} launch =
   let
@@ -195,18 +217,22 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
       case place of Request.End => ()
       | _ => if List.exists (fn (start, _) => start = location_limit source place) (#spans declarations)
              then () else raise Stale) locations
-    val points = Path.concat (directory, "points")
+    val points = points_in directory
     val _ = write_config policy staged points identity
     val setup = Path.concat (directory, "location.sml")
     val opened = opened_point (statement ())
     val ready = "HolbuildCallEntry.replay_ready (HolbuildProbePoints.parents ())"
     fun save_code NONE = "NONE"
       | save_code (SOME {statement_hash}) =
-          let
-            val hash = case statement_hash of NONE => "NONE" | SOME sha => "(SOME " ^ TC.sml_string sha ^ ")"
+          let fun bound text = "(SOME " ^ TC.sml_string text ^ ")"
           in
-            "(case location of HolbuildProbePoints.Before start => SOME (HolbuildProbePoints.save_before start " ^
-            hash ^ ") | _ => NONE)"
+            case locations of
+                [place as Request.Visit {declaration, ...}] =>
+                  "(SOME (HolbuildProbePoints.save_before " ^ Int.toString declaration ^ " " ^
+                  bound (location_code place) ^ "))"
+              | _ =>
+                  "(case location of HolbuildProbePoints.Before start => SOME (HolbuildProbePoints.save_before start " ^
+                  getOpt (Option.map bound statement_hash, "NONE") ^ ") | _ => NONE)"
           end
     fun write_setup before_save = Base.write_text setup
       ("val _ = HolbuildProbePoints.install_replay {locations = [" ^
@@ -225,7 +251,7 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
         val _ = Base.ensure_dir points
         val preload = write_inputs staged
         val _ = Base.write_text generated
-          (Setup.instrumented_source tc NONE policy NONE true (SOME timeout) (#source_name action)
+          (Setup.instrumented_source tc NONE policy NONE {share_failed_prefix = true, restored = not (null restored)} (SOME timeout) (#source_name action)
              source boundary theorem_checkpoints declaration_checkpoints termination_diagnostics declarations true)
         val restore =
           if null restored then "val _ = use " ^ TC.sml_string preload ^ ";\n"
@@ -325,7 +351,7 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
            runtime before that state can contain project opens. *)
         val runtime = if before_byte = 0 then HolbuildProofRuntimeModule.proof_runtime_prelude tc else ""
         val _ = Base.write_text generated
-              (runtime ^ Setup.instrumented_source tc NONE policy NONE false (SOME timeout) (#source_name action)
+              (runtime ^ Setup.instrumented_source tc NONE policy NONE {share_failed_prefix = false, restored = not (null restored)} (SOME timeout) (#source_name action)
             (String.substring (source, 0, boundary)) before_byte
             (List.filter (fn cp => #boundary cp <= boundary) theorem_checkpoints) []
             (List.filter (fn t => #boundary t <= boundary) termination_diagnostics)

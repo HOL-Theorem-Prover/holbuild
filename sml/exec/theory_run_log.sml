@@ -11,7 +11,7 @@ structure HolbuildTheoryRunLog :> sig
                 source_hash : string, deps_key : string, probes : probe_callbacks,
                 declarations : HolbuildTheoryCheckpoints.declaration_scan, resume_before : int} -> t
   val prepare : t -> {validated : bool} -> receipt
-  val failure_footer : t -> string option -> receipt
+  val failure_footer : t -> {validated : bool, preview : string option} -> receipt
   val reserved_bytes : t -> unit -> Position.int
   val finish : t -> {checked : bool, validated : bool} -> unit
 end =
@@ -104,11 +104,13 @@ fun read_probe_handles ({handles_path, ...} : t) execution_block preview =
     Base.probe_handles
       (handles ^ getOpt (Option.map (fn path => Base.read_probe_sidecar path (limit - size handles) overflow) preview, ""))
   end
-fun failure_footer (log as {marked, probe_attempt, ...} : t) preview =
+fun offers_places ({needs_validation, ...} : t) validated = validated orelse not needs_validation
+fun failure_footer (log as {marked, probe_attempt, ...} : t) {validated, preview} =
   let
     val executions = read_executions log
     val execution_block = Base.proof_execution_block probe_attempt executions
-    val handles = if marked then read_probe_handles log execution_block preview else []
+    val handles =
+      if marked andalso offers_places log validated then read_probe_handles log execution_block preview else []
     val declaration_rows =
       if not marked then NONE
       else fitting_declarations
@@ -117,11 +119,11 @@ fun failure_footer (log as {marked, probe_attempt, ...} : t) preview =
   in
     {handles = handles, executions = executions, declaration_rows = declaration_rows}
   end
-fun prepare (log as {marked, recording, needs_validation, prepared_footer, handles_path, execution_path,
+fun prepare (log as {marked, recording, prepared_footer, handles_path, execution_path,
                      probe_failure, probe_attempt, probes = {point_saves, publish_handle, observe, ...}, ...} : t)
             {validated} =
   if not marked then {handles = [], executions = if recording then read_executions log else "", declaration_rows = NONE}
-  else if (needs_validation andalso not validated) orelse isSome (!prepared_footer) then
+  else if not (offers_places log validated) orelse isSome (!prepared_footer) then
     {handles = [], executions = "", declaration_rows = NONE}
   else
     let
@@ -173,7 +175,7 @@ fun finish (log as {marked, time_steps, observes_checked, preparation_timing, pr
        in if executions = "" andalso probe_attempt = "" then ()
           else append_footer log (Base.proof_execution_block probe_attempt executions) end
      else ();
-     if observes_checked andalso checked then
+     if observes_checked andalso checked andalso offers_places log validated then
        let
          val saves = point_saves ()
          val continuations = publish_continuations ()

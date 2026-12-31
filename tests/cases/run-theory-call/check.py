@@ -185,8 +185,14 @@ def saved() -> list[str]:
 
 
 def records(frames: Frames) -> list[str]:
-    assert all(tag in ("candidate", "replay-us") for tag, _ in frames), frames
+    assert all(tag in ("candidate", "replay-us", "place") for tag, _ in frames), frames
     return [text for tag, text in frames if tag == "candidate"]
+
+
+def place(frames: Frames) -> dict[str, str]:
+    """Where a call at a step or hole stopped."""
+    line, = [text for tag, text in frames if tag == "place"]
+    return point_fields(line)
 
 
 def phases() -> set[str]:
@@ -259,6 +265,61 @@ for where in ("warm", "cold"):
     for point in saved():
         assert reopen(point) == [("candidate", "T | ")]
 
+
+def step(run: Run, theorem: str, tactic: str, visit: int = 1) -> str:
+    """Names a run of a tactic by its bytes in the proof."""
+    text = run.text.encode()
+    declaration = text.index(f"Theorem {theorem}:".encode())
+    start = text.index(tactic.encode(), declaration) - (text.index(b"Proof", declaration) + len(b"Proof\n  "))
+    return f"location=step {declaration} - {start}-{start + len(tactic)} {visit}"
+
+
+# So does a call at a step or a hole, which also tells where it stopped. Later holes don't change that.
+first_gap, nested_gap, _ = map(point_fields, plain.points)
+gap = f"location=hole {first_gap['decl_start']} {first_gap['path']} {first_gap['span']} 1"
+inner = f"location=hole {nested_gap['decl_start']} - {nested_gap['span']} 1"
+whole = "T ∧ (T ⇒ T ∨ F) ∧ (F ∨ T)"
+gap_result = f"{whole} | T,-T ⇒ T ∨ F,-F ∨ T"
+for where in ("warm", "cold"):
+    kept_points = set()
+    for location, path, kind, goal in (
+        (gap, first_gap["path"], "hole", gap_result),
+        (inner, nested_gap["path"], "hole", f"{whole} | T ∨ F,-F ∨ T"),
+        (step(plain, "gaps", "rpt conj_tac"), None, "step", f"{whole} | {whole}"),
+        (step(plain, "second", "simp[]"), None, "step", "T ∨ F | T ∨ F"),
+    ):
+        write_request(plain, location)
+        frames = call(plain, where, "completed")
+        result, = records(frames)
+        reached = place(frames)
+        assert result == goal, result
+        assert (reached["kind"], reached["visit"], reached["state"]) == (kind, "1", "none"), reached
+        assert path in (None, reached["path"]) and plain.source.items() <= reached.items(), reached
+        point, = saved()
+        assert point_fields(point)["kind"] == "before", point
+        kept_points.add(point_fields(point)["point"])
+        assert reopen(point) == [("candidate", result)]
+    assert len(kept_points) == 4, kept_points
+
+# The line of the place is a handle without a state, so it names the place too.
+for location, goal in (
+    (gap, gap_result),
+    (step(plain, "gaps", "strip_tac"), f"{whole} | T ⇒ T ∨ F"),
+    (step(plain, "list_step", "ALLGOALS (ACCEPT_TAC TRUTH)"), "T ∧ T | T,T"),
+    (step(plain, "each_goal", "ACCEPT_TAC TRUTH", 2), "T ∧ (T ⇒ T) | T ⇒ T"),
+):
+    write_request(plain, location)
+    frames = call(plain, "warm", "completed")
+    assert records(frames) == [goal], frames
+    line, = [text for tag, text in frames if tag == "place"]
+    write_request(plain, f"handle={line}")
+    again = call(plain, "warm", "completed")
+    assert records(again) == [goal] and place(again) == point_fields(line) and len(saved()) == 1, (line, again)
+
+# A place the proof doesn't get to has no line and no state.
+write_request(plain, gap.removesuffix("1") + "2")
+assert [tag for tag, _ in call(plain, "warm", "unavailable")] == ["replay-us"] and saved() == []
+
 # Nothing is kept after skipped proofs, in a directory that no check has used or only one of
 # another version, or when this run or the one that left the states had inputs of its own.
 older = check(plain.text + "\n(* an older version *)\n", marked, script=replace(plain_script, session=work / "older-session"))
@@ -272,10 +333,13 @@ for run, where, options in (
     (tooled, "warm", []),
     (replace(tooled, script=replace(tooled_script, inputs=())), "cold", []),
 ):
-    kept = states(run.script.session)
-    write_request(run, *before(run, "second"), *options)
-    assert records(call(run, where, "completed")) == ["T | "]
-    assert saved() == [] and {path for path in states(run.script.session) - kept if path.suffix == ".gen"} == set()
+    declaration, = before(run, "second")
+    in_proof = [] if options else [(step(run, "second", "simp[]"), "T ∨ F | T ∨ F")]
+    for location, result in ((declaration, "T | "), *in_proof):
+        kept = states(run.script.session)
+        write_request(run, location, *options)
+        assert records(call(run, where, "completed")) == [result]
+        assert saved() == [] and {path for path in states(run.script.session) - kept if path.suffix == ".gen"} == set()
 
 
 def fill_pipe(stream: BinaryIO, room: int) -> bytes:
@@ -285,7 +349,7 @@ def fill_pipe(stream: BinaryIO, room: int) -> bytes:
     return filler
 
 
-def spoil_save(run: Run, spoil: Callable[[Path, Path], None],
+def spoil_save(run: Run, where: str, spoil: Callable[[Path, Path], None],
                stall: Callable[[BinaryIO], bytes] | None = None, wall: int | None = None) -> tuple[Frames, bool]:
     """The frames of a call whose state is spoiled before it is published, and whether the call outlived its answer.
 
@@ -294,7 +358,7 @@ def spoil_save(run: Run, spoil: Callable[[Path, Path], None],
     """
     scratch, resume = work / "spoiled", work / "resume"
     scratch.mkdir()
-    write_request(run, *before(run, "second"), *([f"wall={wall}"] if wall else []), arguments=f"await {resume}")
+    write_request(run, where, *([f"wall={wall}"] if wall else []), arguments=f"await {resume}")
     reader, writer = os.pipe()
     # A failure here closes the results first, so that the call ends.
     with subprocess.Popen(
@@ -333,10 +397,15 @@ with ExitStack() as locks:
     def hold_lock(_: Path, lock: Path) -> None:
         fcntl.lockf(locks.enter_context(lock.open("a")), fcntl.LOCK_EX)
 
-    for spoil in (lambda save, _: save.unlink(), hold_lock):
-        frames, outlived = spoil_save(plain, spoil)
-        assert records(answer(frames, "completed")) == ["T | "] and frames[-1][0] == "phases", frames
-    assert outlived, "the answer waited for the state"
+    second, = before(plain, "second")
+    for where, result in ((second, "T | "), (gap, gap_result)):
+        for spoil in (lambda save, _: save.unlink(), hold_lock):
+            frames, outlived = spoil_save(plain, where, spoil)
+            assert records(answer(frames, "completed")) == [result] and frames[-1][0] == "phases", frames
+        assert outlived, "the answer waited for the state"
+    # A solver that runs out of time has a place too.
+    frames, _ = spoil_save(plain, gap, hold_lock, wall=10)
+    assert place(answer(frames, "limit"))["path"] == first_gap["path"]
 
     # The call ends though nobody reads the frame of the state it has saved. The pipe has room for all but
     # one byte of the frame, and gets no part of it.
@@ -361,10 +430,10 @@ with ExitStack() as locks:
 
     if sys.platform == "linux":
         kept = states(plain_script.session)
-        spoil_save(plain, hold_lock, fill_results)
+        spoil_save(plain, second, hold_lock, fill_results)
         assert state_saved(), "no state was saved"
         kept = states(plain_script.session)
-        frames, _ = spoil_save(plain, hold_lock, read_late, wall=10)
+        frames, _ = spoil_save(plain, second, hold_lock, read_late, wall=10)
         assert records(answer(frames, "limit")) == ["T | "]
 
 if sys.platform == "linux":
