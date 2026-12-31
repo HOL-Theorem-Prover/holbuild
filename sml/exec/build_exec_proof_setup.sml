@@ -1360,8 +1360,9 @@ fun termination_repl_output policy timeout_marker =
   if repl_on_failure policy then Option.map (termination_repl_path o Path.dir) timeout_marker
   else NONE
 
-(* share_failed_prefix, restored: as in proof_runtime.sml's config. *)
-fun instrumented_source tc defer_proofs policy scan {share_failed_prefix, restored} timeout_marker source_name source_text start_offset checkpoints declaration_checkpoints terminations (declarations : HolbuildTheoryCheckpoints.declaration_scan) time_declarations =
+(* SHARE_FAILED_PREFIX: the script runs from the toolchain's base state with
+   no deps heap (proof_runtime.sml). *)
+fun instrumented_source tc defer_proofs policy scan share_failed_prefix timeout_marker source_name source_text start_offset checkpoints declaration_checkpoints terminations (declarations : HolbuildTheoryCheckpoints.declaration_scan) time_declarations =
   let val steps = proof_steps_enabled policy in
   if steps orelse not (null (#spans declarations)) then
     HolbuildTheoryCheckpoints.instrument
@@ -1374,7 +1375,6 @@ fun instrumented_source tc defer_proofs policy scan {share_failed_prefix, restor
        save_checkpoints = theorem_saves_enabled policy,
        context_checkpoints = context_checkpoints_enabled policy,
        share_failed_prefix = share_failed_prefix,
-       restored = restored,
        checkpoint_seconds = checkpoint_seconds policy,
        tactic_timeout = tactic_timeout policy,
        heavy_tactic_timeout = heavy_tactic_timeout policy,
@@ -1415,7 +1415,6 @@ fun failed_prefix_resume_source prefix_source policy scan contexts timeout_marke
       {checkpoint_enabled = theorem_saves_enabled policy,
        context_checkpoints = (contexts andalso context_checkpoints_enabled policy),
        share_failed_prefix = false,
-       restored = true,
        checkpoint_seconds = checkpoint_seconds policy,
        tactic_timeout = tactic_timeout policy,
        heavy_tactic_timeout = heavy_tactic_timeout policy,
@@ -1521,7 +1520,6 @@ fun failed_prefix_resume_source prefix_source policy scan contexts timeout_marke
          save_checkpoints = theorem_saves_enabled policy,
          context_checkpoints = (contexts andalso context_checkpoints_enabled policy),
          share_failed_prefix = false,
-         restored = true,
          checkpoint_seconds = checkpoint_seconds policy,
          tactic_timeout = tactic_timeout policy,
          heavy_tactic_timeout = heavy_tactic_timeout policy,

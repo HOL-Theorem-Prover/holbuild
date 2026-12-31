@@ -31,7 +31,6 @@ on:
       - sml/deferred_proofs_runtime.sml
       - sml/fingerprint_runtime.sml
       - sml/term_mismatch_hints.sml
-      - sml/step_collector_runtime.sml
       - sml/proof_runtime.sml
       - sml/probe_points_runtime.sml
       - sml/call_runtime.sml

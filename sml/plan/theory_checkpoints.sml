@@ -86,7 +86,7 @@ structure HolbuildTheoryCheckpoints : sig
      runtime: {proof_runtime: string, probe_points: string} option,
      save_checkpoints: bool,
      scan_failures: scan option,
-     share_failed_prefix: bool, restored: bool,
+     share_failed_prefix: bool,
      source: string,
      source_name: string,
      start_offset: int,
@@ -97,7 +97,7 @@ structure HolbuildTheoryCheckpoints : sig
      checkpoint_seconds: real,
      context_checkpoints: bool,
      heavy_tactic_timeout: real option,
-     share_failed_prefix: bool, restored: bool,
+     share_failed_prefix: bool,
      scan_failures: scan option,
      tactic_timeout: real option, termination_repl: string option, timeout_marker: string option, goal_differences: bool, trace_all: bool} -> string
   val start_scan_proof: scan option -> checkpoint -> string * string
@@ -239,12 +239,11 @@ fun declaration_timing_prelude load timeout_marker =
     ["val _ = HolbuildProbePoints.load_declarations (" ^
      option_string_sml (Option.map OS.Path.dir timeout_marker) ^ ");"]
 
-fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed_prefix, restored, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, scan_failures, goal_differences, trace_all} =
+fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, scan_failures, goal_differences, trace_all} =
   ["val _ = HolbuildProofRuntime.install {checkpoint_enabled = " ^
      (if checkpoint_enabled then "true" else "false") ^
      ", context_checkpoints = " ^ (if context_checkpoints then "true" else "false") ^
      ", share_failed_prefix = " ^ (if share_failed_prefix then "true" else "false") ^
-     ", restored = " ^ Bool.toString restored ^
      ", checkpoint_seconds = " ^ Real.toString checkpoint_seconds ^
      ", tactic_timeout = " ^ option_real_sml tactic_timeout ^
      ", heavy_tactic_timeout = " ^ option_real_sml heavy_tactic_timeout ^
@@ -376,11 +375,11 @@ fun start_scan_proof scan checkpoint =
    after the script has run, where later bindings would shadow the
    theorem's; a theorem without them is not deferred, nor is a group with
    a block without them (build_exec's checkpoint_deferral). *)
-fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, declarations = {spans, line_pragmas, ...}, time_declarations, probe_points, save_checkpoints, context_checkpoints, share_failed_prefix, restored, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, scan_failures, goal_differences, trace_all, runtime, defer} :
+fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, declarations = {spans, line_pragmas, ...}, time_declarations, probe_points, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, scan_failures, goal_differences, trace_all, runtime, defer} :
                 {source : string, source_name : string, start_offset : int, checkpoints : checkpoint list,
                  declaration_checkpoints : declaration_checkpoint list,
                  terminations : termination list, declarations : declaration_scan, time_declarations : bool, probe_points : bool, save_checkpoints : bool,
-                 context_checkpoints : bool, share_failed_prefix : bool, restored : bool,
+                 context_checkpoints : bool, share_failed_prefix : bool,
                  checkpoint_seconds : real,
                  tactic_timeout : real option, heavy_tactic_timeout : real option,
                  timeout_marker : string option,
@@ -434,7 +433,6 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
       {checkpoint_enabled = save_checkpoints,
        context_checkpoints = context_checkpoints,
        share_failed_prefix = share_failed_prefix,
-       restored = restored,
        checkpoint_seconds = checkpoint_seconds,
        tactic_timeout = tactic_timeout,
        heavy_tactic_timeout = heavy_tactic_timeout,

@@ -992,7 +992,7 @@ fun write_theory_script tc capture defer_proofs policy completion_checkout root 
   in
   if not (ProofSetup.checkpoint_enabled policy) then
     ((if ProofSetup.promotes_preload policy then Base.write_promoting_preload else Base.write_plain_preload) load_lines preload;
-     Base.write_text generated_script (ProofSetup.instrumented_source tc defer_proofs policy scan {share_failed_prefix = false, restored = false} (SOME timeout_marker) source_name source_text 0 checkpoints [] terminations declarations time_declarations);
+     Base.write_text generated_script (ProofSetup.instrumented_source tc defer_proofs policy scan false (SOME timeout_marker) source_name source_text 0 checkpoints [] terminations declarations time_declarations);
      {context = base_context, files = [preload, script_start], failure_checkpoints = [],
       failed_prefix_context = NONE, resume_before = 0, prefix_complete = true})
   else
@@ -1008,7 +1008,7 @@ fun write_theory_script tc capture defer_proofs policy completion_checkout root 
            List.app (fn {context_path, ...} => Base.ensure_parent context_path) declaration_checkpoints)
       fun run_from_deps_checkpoint () =
         (ensure_source_checkpoint_parents ();
-         Base.write_text generated_script (ProofSetup.instrumented_source tc NONE policy scan {share_failed_prefix = false, restored = true} (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations time_declarations);
+         Base.write_text generated_script (ProofSetup.instrumented_source tc NONE policy scan false (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations time_declarations);
          ProofSetup.checkpoint_resume_message logical ["from: deps-loaded checkpoint"];
          resume_steps := [("resdepsn", 1)];
          {context = TheoryCache.HolState deps_loaded, files = [script_start], failure_checkpoints = [deps_loaded],
@@ -1020,7 +1020,7 @@ fun write_theory_script tc capture defer_proofs policy completion_checkout root 
          ensure_source_checkpoint_parents ();
          if ProofSetup.saves_progress policy then Base.write_preload capture load_lines deps_loaded deps_ok preload
          else Base.write_plain_preload load_lines preload;
-         Base.write_text generated_script (ProofSetup.instrumented_source tc NONE policy scan {share_failed_prefix = not (ProofSetup.saves_progress policy), restored = false} (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations time_declarations);
+         Base.write_text generated_script (ProofSetup.instrumented_source tc NONE policy scan (not (ProofSetup.saves_progress policy)) (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations time_declarations);
          {context = base_context, files = [preload, script_start], failure_checkpoints = [],
           failed_prefix_context = NONE, resume_before = 0, prefix_complete = true})
       fun write_prefix_script origin contexts checkpoint =
@@ -1043,7 +1043,7 @@ fun write_theory_script tc capture defer_proofs policy completion_checkout root 
       fun run_from_replay {boundary, path, safe_name, kind, failure_checkpoints} =
         let
           val _ = ensure_source_checkpoint_parents ()
-          val _ = Base.write_text generated_script (ProofSetup.instrumented_source tc NONE policy scan {share_failed_prefix = false, restored = true} (SOME timeout_marker) source_name source_text boundary checkpoints declaration_checkpoints terminations declarations time_declarations)
+          val _ = Base.write_text generated_script (ProofSetup.instrumented_source tc NONE policy scan false (SOME timeout_marker) source_name source_text boundary checkpoints declaration_checkpoints terminations declarations time_declarations)
           val _ = ProofSetup.checkpoint_resume_message logical
             ["from: " ^ kind ^ " checkpoint after " ^ safe_name,
              "continuing at: " ^ ProofSetup.source_location_text (#source_file action) source_text boundary]

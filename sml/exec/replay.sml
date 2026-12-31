@@ -251,7 +251,7 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
         val _ = Base.ensure_dir points
         val preload = write_inputs staged
         val _ = Base.write_text generated
-          (Setup.instrumented_source tc NONE policy NONE {share_failed_prefix = true, restored = not (null restored)} (SOME timeout) (#source_name action)
+          (Setup.instrumented_source tc NONE policy NONE true (SOME timeout) (#source_name action)
              source boundary theorem_checkpoints declaration_checkpoints termination_diagnostics declarations true)
         val restore =
           if null restored then "val _ = use " ^ TC.sml_string preload ^ ";\n"
@@ -351,7 +351,7 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
            runtime before that state can contain project opens. *)
         val runtime = if before_byte = 0 then HolbuildProofRuntimeModule.proof_runtime_prelude tc else ""
         val _ = Base.write_text generated
-              (runtime ^ Setup.instrumented_source tc NONE policy NONE {share_failed_prefix = false, restored = not (null restored)} (SOME timeout) (#source_name action)
+              (runtime ^ Setup.instrumented_source tc NONE policy NONE false (SOME timeout) (#source_name action)
             (String.substring (source, 0, boundary)) before_byte
             (List.filter (fn cp => #boundary cp <= boundary) theorem_checkpoints) []
             (List.filter (fn t => #boundary t <= boundary) termination_diagnostics)
