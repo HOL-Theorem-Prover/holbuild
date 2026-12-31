@@ -432,7 +432,7 @@ handles too, between `holbuild probe-points:` and `holbuild probe-points-end`.
 - A fleet build can start from a state that an earlier marked build of the same checkout
   saved, unless it has extra inputs or outputs, a tool cache or scratch inputs. It still
   prints the handles of all holes and failed steps, including holes before the place it
-  started from. A hole whose saved state it can't bring along has a handle without one.
+  started from. If it can't bring along a hole's saved state, it replays in full.
 
 Marking is refused with `--no-checkpoint-saves`, `--skip-proof-steps`, `--trknl`,
 `--attach` and `--detach`, and for `impure` targets. In a remote build,
