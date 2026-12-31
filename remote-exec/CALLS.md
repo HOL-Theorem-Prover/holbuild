@@ -139,7 +139,10 @@ Within `call-driver`, a saved-point call records these consecutive phases:
 `call-first-result`, `call-last-result` and `call-deliver-result` overlap
 them: the last totals the time spent relaying result frames and acknowledging
 them to HOL. So does `call-teardown`, from the driver's terminal status to its
-exit. Of the interval from `last_claimed_at` to the action's `finished_at`,
+exit. From `finished_at` to the command record's `ended_at_ms`, the follow
+stream delivers the tail and the client writes its results and record. Those
+two stamps come from the coordinator's clock and the client's.
+Of the interval from `last_claimed_at` to the action's `finished_at`,
 `call-worker` leaves out the coordinator's work after the first stamp and before
 the second, the claim's response and the finish's request in transit, and any
 retry of the finish, which waits at least a second.
