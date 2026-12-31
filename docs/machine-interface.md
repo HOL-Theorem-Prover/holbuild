@@ -409,6 +409,7 @@ After those words come `key=value` fields, separated by tabs:
 |---|---|
 | `theory`, `decl`, `decl_start` | the theory's name without `Theory`, the declaration, and its byte offset in the script |
 | `path`, `span`, `visit` | the step, its range in the tactic's text, and which time it ran, from 1 |
+| `each` | how many goals each `each:` step in `path` ran over, outermost first, comma-separated. Only on `failed`, `step` and `hole` handles inside an `each:`, and left out when not known |
 | `kind` | `failed`, `hole` (a `cheat`), `continuation`, `step` or `scan-failed` |
 | `goals`, `goal` | how many goals the step works on, and the first, with `\n`, `\t`, `\r` and `\\` escaped, up to 64 KiB |
 | `file`, `deps`, `runtime`, `family`, `action`, `attempt`, `lease` | which build it belongs to; `lease` only on a fleet |

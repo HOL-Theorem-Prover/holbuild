@@ -369,7 +369,7 @@ fun escape text =
     text
 
 type point =
-  {kind : string, decl : string, decl_start : int, path : string, span : (int * int) option,
+  {kind : string, decl : string, decl_start : int, path : string, each : int list, span : (int * int) option,
    goal_count : int, goal : string, note : string}
 
 fun span_option (SOME span) = span_text span
@@ -393,7 +393,9 @@ fun handle_line (config : config) family (point : point) visit identity gen stat
        ("file", #file_hash config), ("deps", #deps_key config), ("runtime", #runtime config),
        ("family", family), ("point", identity), ("gen", gen), ("state", state), ("note", #note point),
        ("action", #action config), ("attempt", #attempt config)] @
-      (if #lease config = "" then [] else [("lease", #lease config)])
+      (if #lease config = "" then [] else [("lease", #lease config)]) @
+      (if null (#each point) then []
+       else [("each", String.concatWith "," (map Int.toString (#each point)))])
   in
     "holbuild probe-point" ^ String.concat (map (fn (key, value) => "\t" ^ key ^ "=" ^ value) fields) ^ "\n"
   end
@@ -644,7 +646,7 @@ fun save_before start statement_hash ticket =
   let
     val config = valOf (!config_ref)
     val {goals, ...} = valOf (!saved_ref)
-    val point = {kind = "before", decl = "", decl_start = start, path = "", span = NONE,
+    val point = {kind = "before", decl = "", decl_start = start, path = "", each = [], span = NONE,
                  goal_count = length goals, goal = "", note = ""}
     val id = identity config point 1
     val bound = case statement_hash of NONE => id
