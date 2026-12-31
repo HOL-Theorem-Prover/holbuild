@@ -999,8 +999,8 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
               HolbuildRemoteCache.put_run_action check_cancelled remote (#outputs spec)
                 {key = key, text = manifest}
           in check_cancelled (); result end
-        fun read_back get = HolbuildRemoteCache.required
-          (fn () => get remote key (SOME (#outputs spec)))
+        fun read_back () = HolbuildRemoteCache.required
+          (fn () => HolbuildRemoteCache.get_revalidated_run_entry remote key (SOME (#outputs spec)))
         fun no_entry () = raise WorkerInputs.ActionFailed
           (WorkerInputs.PublishFailure, "the remote cache holds no entry for the run after publishing")
         fun conflict () = raise WorkerInputs.ActionFailed
@@ -1008,7 +1008,7 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
         fun lost_blob (files : (string * string) list) =
           not (HolbuildRemoteCache.run_blobs_served remote (Base.unique_strings (map #2 files)))
         fun confirm_repair () =
-          case read_back HolbuildRemoteCache.get_current_run_entry of
+          case read_back () of
               NONE => raise HolbuildRemoteCache.Unavailable ("could not read the repaired run cache entry " ^ key)
             | SOME resident =>
                 if lost_blob (#outputs resident) then
@@ -1016,7 +1016,7 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
                     ("could not replace remote run cache entry " ^ key ^ ", whose blobs the cache lost")
                 else if #outputs resident = outputs then () else conflict ()
         fun reconcile () = HolbuildRemoteCache.revalidating (fn () =>
-          case read_back HolbuildRemoteCache.get_current_run_entry of
+          case read_back () of
               NONE => (ignore (HolbuildRemoteCache.required put); confirm_repair ())
             | SOME resident =>
                 (HolbuildRemoteCache.repair_run_action_replicas remote
@@ -1030,7 +1030,7 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
       in
         case put () of
             HolbuildCacheBackend.Published =>
-              (case read_back HolbuildRemoteCache.get_run_entry of
+              (case read_back () of
                    NONE => no_entry ()
                  | SOME resident => if #outputs resident = outputs then () else reconcile ())
           | _ => reconcile ()

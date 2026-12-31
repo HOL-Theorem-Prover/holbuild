@@ -261,9 +261,39 @@ if grep -q 'retrying in' "$tmpdir/run-origin-outage.log"; then
   echo 'a complete disk hit retried the optional origin check' >&2
   exit 1
 fi
+echo 503 > "$control/ac-get-status-revalidate-$ac"
+printf 'retry = 1\n' > "$tmpdir/curl-retry.conf"
+: > "$tmpdir/server/requests.log"
+: > "$control/no-cache-gets"
+HOLBUILD_REMOTE_CACHE_CURL_CONFIG=$tmpdir/curl-retry.conf \
+  run_exec_action_in_worker_dir run-origin-outage-cli "$spec"
+expect_exec_action run-origin-outage-cli 0 status=cached "input-key=$run_key"
+require_grep 'using the curl command' "$tmpdir/run-origin-outage-cli.log"
+manifest_gets=$(grep -cFx "GET /ac/$ac" "$tmpdir/server/requests.log")
+[[ $manifest_gets == 2 ]] || { echo "expected 2 manifest GETs, got $manifest_gets" >&2; exit 1; }
+[[ $(grep -cFx "$ac" "$control/no-cache-gets") == 1 ]]
 mv "$control/ac-stale-$ac" "$entry"
 mv "$control/cas-cached-${repaired_first##*/}" "$repaired_first"
 rm "$control/ac-get-status-revalidate-$ac" "$control/cas-head-status-${repaired_first##*/}" "$control/refresh-checks"
+
+# A matching disk entry cannot confirm publication after rebuilding a lost blob.
+mv "$entry" "$control/ac-stale-$ac"
+for status in 404 503; do
+  rm "$repaired_first"
+  echo "$status" > "$control/ac-get-status-revalidate-$ac"
+  : > "$tmpdir/server/requests.log"
+  HOLBUILD_TEST_CACHE_RETRY_DELAYS='' run_exec_action_in_worker_dir run-repair "$spec"
+  expect_exec_action run-repair 3 status=failed failure=unavailable
+  require_grep "^$tmpdir/worker-run-repair/action\$" "$repaired_first"
+  require_no_file "$entry"
+  if grep -qFx "PUT /ac/$ac" "$tmpdir/server/requests.log"; then
+    echo 'a disk-only entry authorized a manifest PUT' >&2
+    exit 1
+  fi
+done
+cmp "$control/ac-stale-$ac" "$tmpdir/run-live"
+mv "$control/ac-stale-$ac" "$entry"
+rm "$control/ac-get-status-revalidate-$ac"
 
 start_repair_worker() {
   local name=$1 repair_dir=$tmpdir/worker-$1
@@ -493,7 +523,6 @@ rm "$lost_control/ac-put-status"
 
 cp "$tmpdir/run-dangling" "$live_root/ac/$ac"
 echo 503 > "$live_control/ac-put-status"
-printf 'retry = 1\n' > "$tmpdir/curl-retry.conf"
 put_count() {
   awk -v path="/ac/$ac" '$1 == "PUT" && $2 == path { count++ } END { print count+0 }' \
     "$tmpdir/server/requests.log" "$tmpdir/server-two/requests.log"

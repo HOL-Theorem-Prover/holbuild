@@ -213,13 +213,15 @@ fun cli_put timeout options headers {url, src} =
 
 fun request_check active = Option.map (fn _ => fn () => check_request_active active) active
 
-fun get_status_using active headers {url, dst, timeout} =
+fun get_status_with cli_options active headers {url, dst, timeout} =
   if HolbuildRemoteCacheConfig.uses_libcurl () then
     observe_request url (fn () =>
       HolbuildHttp.get_with_headers (request_check active) {url = url, dst = dst, headers = headers, timeout = timeout})
   else
-    cli_status timeout (["--compressed", "-o", dst] @ curl_headers headers @
-                        (if Option.isSome active then ["--retry", "0"] else [])) url
+    cli_status timeout (["--compressed", "-o", dst] @ curl_headers headers @ cli_options) url
+
+fun get_status_using active headers =
+  get_status_with (if Option.isSome active then ["--retry", "0"] else []) active headers
 
 val get_status = get_status_using NONE []
 
@@ -1059,7 +1061,7 @@ fun decode_run_entry key names {manifest = text, blobs} : run_entry =
   end handle HolbuildTheoryCacheManifest.Error msg =>
     raise Unavailable ("invalid remote run entry " ^ key ^ ": " ^ msg)
 
-val revalidate_run_action = get_status_using NONE (revalidation_headers true)
+val revalidate_run_action = get_status_with ["--retry", "0"] NONE (revalidation_headers true)
 
 (* The proxy can retain a complete disk entry when it cannot revalidate it. *)
 fun read_current_run_action {fallback_on_error} request =
@@ -1070,6 +1072,9 @@ fun read_current_run_action {fallback_on_error} request =
       in {status = status, disk_only = status = HolbuildHttp.Response 200} end
     else {status = strict, disk_only = false}
   end
+
+fun validated_run_action_status {status, disk_only} =
+  if disk_only then HolbuildHttp.Failed "could not revalidate the resident entry" else status
 
 (* The outer metadata can have a damaged replica. A valid wrapper around
    an invalid run manifest is instead an unavailable run entry. The
@@ -1129,6 +1134,10 @@ fun get_run_entry cache key names = find_run_entry cache key names SOME
 
 fun get_current_run_entry cache key names =
   find_run_entry_using (fn () => #status o read_current_run_action {fallback_on_error = true})
+    (send_urls_probing NONE) cache key names SOME
+
+fun get_revalidated_run_entry cache key names =
+  find_run_entry_using (fn () => validated_run_action_status o read_current_run_action {fallback_on_error = false})
     (send_urls_probing NONE) cache key names SOME
 
 fun action_metadata cache key text =
@@ -1202,12 +1211,8 @@ fun repair_run_action_replicas cache
       raise Unavailable ("could not repair cache replica " ^ redact_userinfo url ^ ": " ^ detail)
     fun read on_transient url =
       case traced "GET" url download (fn () =>
-        let val {status, disk_only} =
-          read_current_run_action {fallback_on_error = false}
-            {url = url, dst = download, timeout = stall_timeout_seconds}
-        in
-          if disk_only then HolbuildHttp.Failed "could not revalidate the resident entry" else status
-        end) of
+        validated_run_action_status (read_current_run_action {fallback_on_error = false}
+          {url = url, dst = download, timeout = stall_timeout_seconds})) of
           HolbuildHttp.Response 404 => NONE
         | HolbuildHttp.Response 200 =>
             (SOME (decode (metadata_manifest (File.read_text download)))
