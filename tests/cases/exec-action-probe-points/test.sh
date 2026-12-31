@@ -1014,6 +1014,8 @@ SML
 spec_check_only_failure=$(dependent_spec --checkpoint-seconds 0)
 publish_pause=$tmpdir/standalone-publish
 mkdir "$publish_pause"
+shared_states() { { grep -rEl '^holbuild-shared-(heap|checkpoint)-v1$' "$tmpdir/remote/ac" || true; } | LC_ALL=C sort; }
+shared_before=$(shared_states)
 (cd "$cwd" && HOLBUILD_TEST_PUBLISH_PAUSE=$publish_pause \
   exec_action_worker marked-check-only-failure "$cache" "$spec_check_only_failure" \
     --checkout parent-check --share-heaps --answer-before-upload) &
@@ -1045,7 +1047,7 @@ file_bytes=$(find "$file_family" "$preload" -type f ! -name '*.toolchain' -print
 standalone=$(grep -rl '^holbuild-shared-failed-prefix-v1$' "$tmpdir/remote/ac")
 diff -u <(printf '%s\n' leaf 'sidecar .meta' 'sidecar .ok' 'sidecar .prefix') \
   <(awk '/^blob=/ {if ($2 == "leaf") print $2; else print $2, $3}' "$standalone" | sort)
-[[ -z $(grep -rEl '^holbuild-shared-(heap|checkpoint)-v1$' "$tmpdir/remote/ac") ]]
+[[ $(shared_states) == "$shared_before" ]]
 
 # The host store only retains dependency heaps that match the preload capture.
 pause_failed_worker() {
