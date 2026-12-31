@@ -58,10 +58,12 @@ end
    targets do; other theories save only failed prefixes).
    share_failed_prefix: the process started from the toolchain's base state
    with no deps heap, so a failed prefix carries every ancestor and is
-   compacted before it is saved. *)
+   compacted before it is saved.
+   restored: the process started from a state an earlier run saved. *)
 type config = {checkpoint_enabled : bool,
                context_checkpoints : bool,
                share_failed_prefix : bool,
+               restored : bool,
                checkpoint_seconds : real,
                tactic_timeout : real option,
                heavy_tactic_timeout : real option,
@@ -341,7 +343,7 @@ structure Settings : sig
 end =
 struct
   val settings = ref ({checkpoint_enabled = false, context_checkpoints = false,
-    share_failed_prefix = false, checkpoint_seconds = 0.0, tactic_timeout = NONE,
+    share_failed_prefix = false, restored = false, checkpoint_seconds = 0.0, tactic_timeout = NONE,
     heavy_tactic_timeout = NONE, timeout_marker = NONE, termination_repl = NONE,
     plan_theorem = NONE, goal_differences = false, trace_all = false, plan_only_marker = NONE} : config)
   val prefix_share = ref false
@@ -1240,6 +1242,8 @@ fun measure_execution measurement retrying f x =
           release_timeout result
         end
 
+structure StepCollector = HolbuildStepCollectorOf ()
+
 fun tactic_timeout span label program f x =
   case (case (Settings.tactic_timeout (), Settings.heavy_tactic_timeout ()) of
             (NONE, NONE) => NONE
@@ -1251,6 +1255,7 @@ fun tactic_timeout span label program f x =
          handle Interrupt => if isSome (!scan_config) then raise tactic_interrupted label else raise Interrupt)
     | SOME seconds =>
         let
+          val _ = StepCollector.before_step ()
           val first_attempt = Timer.startCPUTimer ()
           val wall = Timer.startRealTimer ()
           val name = Option.getOpt (active_theorem_name (), Trace.theorem_name ())
@@ -4368,6 +4373,7 @@ fun install (config : config) =
       then () else print_hol_phases false));
    HolbuildProbePoints.load (Option.map OS.Path.dir (#timeout_marker config));
    Settings.install config;
+   StepCollector.start {restored = #restored config};
    HolbuildProbePoints.execution_count := 0;
    HolbuildProbePoints.failed_execution := NONE;
    HolbuildProbePoints.hole_hook := probe_nested_hole;

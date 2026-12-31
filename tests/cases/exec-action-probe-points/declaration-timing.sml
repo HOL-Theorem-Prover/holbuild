@@ -23,7 +23,8 @@ datatype preloaded_layout = rows | columns | read_parents | write_parents | mark
                           | holbuild_ctxt | holbuild_slot | holbuild_snapshot;
 infix holbuild_ctxt;
 val _ = List.app load ["probe_points_runtime.sml", "diagnostic_limits.sml", "proof_ir_types.sml",
-                       "tactic_compat_runtime.sml", "term_mismatch_hints.sml", "proof_runtime.sml"];
+                       "tactic_compat_runtime.sml", "term_mismatch_hints.sml", "step_collector_runtime.sml",
+                       "proof_runtime.sml"];
 structure HolbuildProofRuntime = HolbuildProofRuntimeOf
   (structure HolbuildRuntime = HolbuildRuntime
    structure HolbuildCheckpointSaveRuntime = HolbuildCheckpointSaveRuntime);
@@ -39,7 +40,7 @@ val recording_config = config 256;
 val _ = HolbuildProbePoints.config_ref := SOME recording_config;
 val _ = HolbuildProbePoints.begin_declaration 10 20;
 val _ = HolbuildProofRuntime.Settings.install
-  {checkpoint_enabled = true, context_checkpoints = true, share_failed_prefix = false,
+  {checkpoint_enabled = true, context_checkpoints = true, share_failed_prefix = false, restored = false,
    checkpoint_seconds = 0.0, tactic_timeout = NONE, heavy_tactic_timeout = NONE,
    timeout_marker = NONE, termination_repl = NONE, plan_theorem = NONE,
    goal_differences = false, trace_all = false, plan_only_marker = NONE};
