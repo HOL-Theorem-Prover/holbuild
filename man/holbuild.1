@@ -218,7 +218,8 @@ for toolchain contexts. Staging requires the single context
 These selectors cannot be combined with positional targets.
 The node array covers only the selected project dependencies and is empty
 when no project targets are needed.
-An explicit library target must be a dependency of a planned theory.
+An explicit library target is recorded as a root and selects the project
+theories it needs. The library itself has no node in the plan.
 The machine plan rejects sources that need an SML source written by a selected theory,
 there or not, and any extra input or
 .B [[generate]]

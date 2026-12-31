@@ -145,7 +145,9 @@ values.
 | an entry of `action.deps` | a position in `strings` for a dependency from outside, or two for the key and name of a record |
 
 `load_index` is null if `--load-index-out` writes it to a file. `roots` has the keys of
-the records you asked for, in order. `split_libraries` names the libraries whose `.sml`
+the records you asked for, in order. A positional library target is a source root.
+The node array includes its required project theories and can be empty when the
+library has none. The library itself has no node. `split_libraries` names the libraries whose `.sml`
 and `.sig` are in different directories, and the modules that a built theory generated.
 
 A node with `pipeline` may be [pipelined](proofs.md#pipelined-builds) by whoever runs the

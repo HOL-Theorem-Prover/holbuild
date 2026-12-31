@@ -342,7 +342,7 @@ struct
         end
       val changed = List.filter (isSome o peek updated) order
       val theories = List.filter (fn key => #kind (row key) = "theory") changed
-      (* A full plan refuses a library target that no planned theory loads. *)
+      (* Use a full plan when a library root lies outside the theories' closure. *)
       fun loaded_by_theories () =
         let fun is_theory key = isSome (#timeout (PlanDeps.entry (table_row key)))
         in set (Plan.closure_fold (Vector.length keys) (fn id => Vector.sub (successors, id))
