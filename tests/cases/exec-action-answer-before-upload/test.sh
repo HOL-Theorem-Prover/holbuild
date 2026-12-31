@@ -786,12 +786,18 @@ probe_spec=$spec
 extra_step=$(cat <<'SML'
 (fn g =>
   let
+    (* The resumed save installs the new .ok last, replacing the restored one. *)
+    val marker = List.last (PolyML.SaveState.showHierarchy ()) ^ ".ok"
+    val original = OS.FileSys.fileId marker
     fun print_one dir =
       let
         val released = OS.FileSys.access (OS.Path.concat (dir, "release"), [])
         val trace = TextIO.openAppend (OS.Path.concat (dir, "printing"))
       in
-        TextIO.output (trace, if released then "search\n" else "report\n");
+        TextIO.output (trace,
+          if not released then "report\n"
+          else if OS.FileSys.compare (original, OS.FileSys.fileId marker) = EQUAL then "premature\n"
+          else "search\n");
         TextIO.closeOut trace;
         if released then OS.Process.sleep (Time.fromSeconds 3) else ()
       end
@@ -898,6 +904,7 @@ if [[ ! -e "$tmpdir/saving-publish.pause/reached" || ! -e "$tmpdir/following.pau
   exit 1
 fi
 require_grep '^search$' "$tmpdir/saving.pause/printing"
+require_no_grep '^premature$' "$tmpdir/saving.pause/printing"
 unmount_slot a1
 mount_slot a2
 touch "$tmpdir/following.pause/release"

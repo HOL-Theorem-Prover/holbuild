@@ -114,6 +114,11 @@ mixed, _ = run(step + ordinary, *scan)
 assert "\nFirst " in mixed["additional_failures"][0]["goal_log"], mixed
 check(mixed["proof_failure"])
 
+wide = two_goals.replace("/\\ (SUC 0 = PRE 0)", "/\\ (First 18446744073709551616 = x)")
+siblings, _ = run(wide, "--goal-differences")
+assert "\nFirst 18446744073709551616" in siblings["proof_failure"]["goal_log"], siblings
+assert siblings["proof_failure"]["notes"][0]["sibling_count"] == 2, siblings
+
 many = step.replace("SUC 0 = PRE 0", " /\\ ".join(["(SUC 0 = PRE 0)"] * 12)).replace("ALL_TAC", "REPEAT CONJ_TAC")
 os.environ["HOLBUILD_FAILED_GOALS_LIMIT"] = str(len("holbuild goal 1 of 1"))
 try:

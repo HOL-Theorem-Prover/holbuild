@@ -2040,7 +2040,7 @@ struct
         if index = 1 orelse not (Settings.goal_differences ()) orelse not (String.isPrefix "First " shown)
         then NONE
         else
-          case Int.fromString (String.extract (shown, 6, NONE)) of
+          case (Int.fromString (String.extract (shown, 6, NONE)) handle Overflow => NONE) of
               SOME n =>
                 if n > 0 andalso n <= Int.min (length assumptions, (!goalstack_trace_ref) limit) andalso
                    String.isPrefix ("First " ^ Int.toString n ^ " assumptions as in goal 1:\n") shown
