@@ -218,20 +218,84 @@ rm "$tmpdir/control/cas-get-status-${first##*/}"
 # output bytes, so rerunning must replace the entry, not just restore CAS.
 cp "$entry" "$tmpdir/run-dangling"
 mv "$first" "$tmpdir/run-lost"
-# A cache can still advertise a blob after its backing bytes disappear.
-echo 200 > "$tmpdir/control/cas-head-status-${first##*/}"
+control=$tmpdir/control
+ac=${entry##*/}
+cp "$tmpdir/run-lost" "$control/cas-cached-${first##*/}"
+cp "$entry" "$control/ac-stale-$ac"
+touch "$control/refresh-checks"
 run_exec_action_in_worker_dir run-repair "$spec"
 expect_exec_action run-repair 0 status=built "input-key=$run_key"
-rm "$tmpdir/control/cas-head-status-${first##*/}"
+require_no_file "$control/cas-cached-${first##*/}"
 repaired_first=$(output_blob "$run_key" first)
 [[ "$repaired_first" != "$first" ]]
 require_grep "^$tmpdir/worker-run-repair/action\$" "$repaired_first"
 cp "$entry" "$tmpdir/run-live"
 
+main_url=$remote_url main_pid=$server_pid
+start_remote_cache_server "$remote_root" "$tmpdir/server-peer"
+peer_url=$remote_url second_pid=$server_pid
+remote_url=$main_url server_pid=$main_pid
+curl --fail --silent --show-error "$peer_url/cas/${repaired_first##*/}" |
+  cmp - "$repaired_first"
+cleanup_pids TERM "$second_pid"
+second_pid=
+
+# The newer entry wins even if the old output is still readable.
+cp "$tmpdir/run-dangling" "$control/ac-stale-$ac"
+cp "$tmpdir/run-lost" "$first"
+: > "$tmpdir/server/requests.log"
+run_exec_action_in_worker_dir run-newer "$spec"
+expect_exec_action run-newer 0 status=cached "input-key=$run_key"
+require_grep "^GET /cas/${repaired_first##*/}\$" "$tmpdir/server/requests.log"
+cmp "$entry" "$tmpdir/run-live"
+rm "$first"
+
+# Both manifest and output can come from disk when the origin check fails.
+mv "$entry" "$control/ac-stale-$ac"
+mv "$repaired_first" "$control/cas-cached-${repaired_first##*/}"
+echo 404 > "$control/ac-get-status-revalidate-$ac"
+echo 503 > "$control/cas-head-status-${repaired_first##*/}"
+HOLBUILD_TEST_CACHE_RETRY_DELAYS=1,1 run_exec_action_in_worker_dir run-origin-outage "$spec"
+expect_exec_action run-origin-outage 0 status=cached "input-key=$run_key"
+if grep -q 'retrying in' "$tmpdir/run-origin-outage.log"; then
+  echo 'a complete disk hit retried the optional origin check' >&2
+  exit 1
+fi
+mv "$control/ac-stale-$ac" "$entry"
+mv "$control/cas-cached-${repaired_first##*/}" "$repaired_first"
+rm "$control/ac-get-status-revalidate-$ac" "$control/cas-head-status-${repaired_first##*/}" "$control/refresh-checks"
+
+start_repair_worker() {
+  local name=$1 repair_dir=$tmpdir/worker-$1
+  repair_release=$2
+  mkdir -p "$repair_dir"
+  link_hol_toolchain_cache "$repair_dir/cache"
+  (
+    cd "$repair_dir"
+    export HOLBUILD_CACHE="$repair_dir/cache"
+    exec "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" exec-action "$spec" \
+      --cache-limit-gb 1000 --result "$tmpdir/$name.result"
+  ) > "$tmpdir/$name.log" 2>&1 &
+  repair_pid=$!
+}
+
+install_entry_during_publication() {
+  local name=$1 from=$2 to=$3
+  touch "$control/cas-put-enable"
+  start_repair_worker "$name" "$control/cas-put-release"
+  wait_for_log_count '^1$' "$control/cas-put-count" 1 30 "$repair_pid"
+  cp "$from" "$to"
+  touch "$repair_release"
+  worker_status=0
+  wait "$repair_pid" || worker_status=$?
+  repair_pid=
+  rm "$control/"{cas-put-enable,cas-put-release,cas-put-count}
+}
+
 # A cached negative response must not authorize overwriting an origin hit.
-ac=${entry##*/}
+rm "$entry"
 touch "$tmpdir/control/ac-stale-miss-$ac"
-run_exec_action_in_worker_dir run-stale-404 "$spec"
+install_entry_during_publication run-stale-404 "$tmpdir/run-live" "$entry"
 cmp "$entry" "$tmpdir/run-live"
 expect_exec_action run-stale-404 3 status=failed failure=publish
 require_grep 'publishstart:[0-9]' "$tmpdir/run-stale-404.result"
@@ -239,32 +303,53 @@ rm "$tmpdir/control/ac-stale-miss-$ac"
 
 # The origin changes between the initial lookup and publication, while
 # ordinary GETs still see the old entry.
-control=$tmpdir/control
 cp "$tmpdir/run-dangling" "$entry"
-for name in ac-stale ac-stale-next; do
-  cp "$tmpdir/run-dangling" "$control/$name-$ac"
-done
-cp "$tmpdir/run-live" "$control/ac-then-$ac"
+cp "$tmpdir/run-dangling" "$control/ac-stale-$ac"
+touch "$control/ac-stale-keep-$ac"
 rm -f "$control/no-cache-gets"
-run_exec_action_in_worker_dir run-concurrent "$spec"
+install_entry_during_publication run-concurrent "$tmpdir/run-live" "$entry"
 expect_exec_action run-concurrent 3 status=failed failure=publish
 cmp "$entry" "$tmpdir/run-live"
 [[ $(grep -cFx "$ac" "$control/no-cache-gets") -ge 2 ]]
+rm "$control/ac-stale-$ac" "$control/ac-stale-keep-$ac"
 
 # A corrupt origin response must not become permission to overwrite.
 cp "$tmpdir/run-dangling" "$entry"
-for name in ac-stale ac-stale-next; do
-  cp "$tmpdir/run-dangling" "$control/$name-$ac"
-done
-printf 'broken manifest\n' > "$control/ac-then-$ac"
-run_exec_action_in_worker_dir run-bad-entry "$spec"
+printf 'broken manifest\n' > "$tmpdir/bad-origin-entry"
+install_entry_during_publication run-bad-entry "$tmpdir/bad-origin-entry" "$entry"
 expect_exec_action run-bad-entry 3 status=failed failure=unavailable
 require_grep 'publishstart:[0-9]' "$tmpdir/run-bad-entry.result"
 printf 'broken manifest\n' | cmp - "$entry"
 
-# Rank the two nodes for this entry. The first node holds the dangling
+# A strict miss can hide a complete disk entry while origin validation fails.
+# Preserve that entry if it appears just as a new result is being published.
+rm "$entry"
+echo 404 > "$control/ac-get-status-revalidate-$ac"
+install_entry_during_publication run-outage-publish "$tmpdir/run-live" "$control/ac-stale-$ac"
+expect_exec_action run-outage-publish 3 status=failed failure=unavailable
+require_no_file "$entry"
+cmp "$control/ac-stale-$ac" "$tmpdir/run-live"
+rm "$control/ac-stale-$ac" "$control/ac-get-status-revalidate-$ac"
+
+# A marked refusal prevents reuse. A refused CAS PUT must preserve the run entry.
+cp "$tmpdir/run-live" "$entry"
+touch "$control/refresh-checks"
+echo 404 > "$control/cas-head-status-${repaired_first##*/}"
+echo 404 > "$control/cas-get-status-${repaired_first##*/}"
+echo 410 > "$control/cas-put-status-${repaired_first##*/}"
+: > "$tmpdir/server/requests.log"
+run_exec_action_in_worker_dir run-repair "$spec"
+expect_exec_action run-repair 3 status=failed failure=publish
+cmp "$entry" "$tmpdir/run-live"
+require_grep "^HEAD /cas/${repaired_first##*/}\$" "$tmpdir/server/requests.log"
+if grep -q "^GET /cas/${repaired_first##*/}\$" "$tmpdir/server/requests.log"; then
+  echo 'a marked refusal fell back to GET' >&2
+  exit 1
+fi
+rm "$control/refresh-checks" "$control/"cas-{head,get,put}-status-"${repaired_first##*/}"
+
+# Rank two replicas for this entry. The first node holds the dangling
 # manifest and the other holds a complete manifest with different outputs.
-main_url=$remote_url main_pid=$server_pid
 start_remote_cache_server "$tmpdir/remote-two" "$tmpdir/server-two" "$tmpdir/control-two"
 second_url=$remote_url second_pid=$server_pid
 remote_url=$main_url server_pid=$main_pid
@@ -343,19 +428,6 @@ cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
 cmp "$live_root/ac/$ac" "$tmpdir/run-live"
 rm -f "$remote_root/cas/${first##*/}" "$tmpdir/remote-two/cas/${first##*/}"
 
-start_repair_worker() {
-  local name=$1 repair_dir=$tmpdir/worker-$1
-  repair_release=$2
-  mkdir -p "$repair_dir"
-  link_hol_toolchain_cache "$repair_dir/cache"
-  (
-    cd "$repair_dir"
-    export HOLBUILD_CACHE="$repair_dir/cache"
-    exec "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" exec-action "$spec" \
-      --cache-limit-gb 1000 --result "$tmpdir/$name.result"
-  ) > "$tmpdir/$name.log" 2>&1 &
-  repair_pid=$!
-}
 cancel_repair_worker() {
   kill -TERM "$repair_pid"
   sleep 0.2
@@ -447,15 +519,13 @@ remote_url=$main_url
 # still see the old manifest. The rerun reproduces the same output bytes.
 rm "$entry" "$repaired_first"
 cp "$tmpdir/run-live" "$control/ac-stale-$ac"
-touch "$control/ac-stale-keep-$ac"
 
-# Pause the conditional PUT's GET. The cache hit check, the initial PUT
-# check, and both revalidations have made four reads by then.
+# Pause the conditional PUT's GET after the cold lookup and initial PUT check.
 printf '%s\n' "$ac" > "$control/action-get-key"
-printf '4\n' > "$control/action-get-skip"
+printf '3\n' > "$control/action-get-skip"
 touch "$control/action-get-enable"
 start_repair_worker run-cancel-republish "$control/action-get-release"
-wait_for_log_count '^5$' "$control/action-get-count" 1 30 "$repair_pid"
+wait_for_log_count '^4$' "$control/action-get-count" 1 30 "$repair_pid"
 cancel_repair_worker
 expect_exec_action run-cancel-republish 3 status=failed failure=unavailable
 [[ ! -e "$entry" ]] || { echo "cancelled worker published the expired entry" >&2; exit 1; }
@@ -464,7 +534,6 @@ rm "$control/"{action-get-key,action-get-skip,action-get-enable,action-get-count
 run_exec_action_in_worker_dir run-repair "$spec"
 expect_exec_action run-repair 0 status=built "input-key=$run_key"
 cmp "$entry" "$tmpdir/run-live"
-rm "$control/ac-stale-$ac" "$control/ac-stale-keep-$ac"
 
 # Restore an identical result when the backup cannot serve the action entry.
 cp "$tmpdir/run-live" "$lost_root/ac/$ac"
