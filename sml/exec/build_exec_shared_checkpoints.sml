@@ -514,7 +514,7 @@ sig
                       string -> WorkerInputs.action_spec -> bool
   (* False if a later run has written the slot. *)
   val write : slot -> {generation : string, carry_previous : bool, attempt : string, inputs : inputs option,
-                       action : Base.theory_action, base_state : string, source : string, source_hash : string,
+                       action : Base.theory_action, publish_chain : string list -> string list, source : string, source_hash : string,
                        context_paths : {start : int, boundary : int, path : string} list,
                        resumed : TheoryActions.edit_resume option, resume_before : int, prefix_complete : bool, declaration_ends : int list,
                        theorem_checkpoints : HolbuildTheoryCheckpoints.checkpoint list, evidence : evidence, points : state list,
@@ -1229,7 +1229,7 @@ struct
     end
 
   fun write (slot as {store, path} : slot)
-            {generation, carry_previous, attempt, inputs, action : Base.theory_action, base_state, source, source_hash, context_paths, resumed,
+            {generation, carry_previous, attempt, inputs, action : Base.theory_action, publish_chain, source, source_hash, context_paths, resumed,
              resume_before, prefix_complete, declaration_ends, theorem_checkpoints, evidence : evidence, points,
              timed_out, deps_output_key, heap_key, timeouts, preload_family} =
     let
@@ -1248,7 +1248,6 @@ struct
       fun publish previous =
         let
           val _ = Base.ensure_dir directory
-          val publish_chain = TheoryActions.checkpoint_publisher store family base_state
           val completed = List.filter (fn {start, ...} => isSome (Binarymap.peek (context_parents, start))) context_paths
           val ancestry = TheoryActions.resume_ancestry resumed
           val fresh = map context (TheoryActions.store_checked_contexts store family publish_chain source ancestry completed)

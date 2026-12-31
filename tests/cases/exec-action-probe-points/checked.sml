@@ -33,6 +33,9 @@ val failed_source = read "failed.sml";
 val holdir = env "CHECKED_HOLDIR";
 val tc = {holdir = holdir, maxheap = NONE, kernel_variant = HolbuildToolchain.StandardKernel};
 val base_state = HolbuildToolchain.base_state tc;
+fun source_publisher (action : Base.theory_action) text =
+  Actions.checkpoint_publisher store
+    (Actions.probe_family (#deps_key action) (HolbuildHash.string_sha256 text)) base_state;
 val _ = HolbuildDependencies.configure_analyser_for_holdir holdir;
 fun declaration_ends text =
   let val path = Path.concat (dir, "checked-declarations.sml")
@@ -339,13 +342,13 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
     val ends = declaration_ends source
     val {theorem_checkpoints, ...} = LocalBuild.action_checkpoints tc policy checkpoint_root passing_action source
     fun observe {publishable, context_paths, resumed, declaration_path, handles, continuations,
-                 resume_before, prefix_complete, source_hash, saves_before_contexts = _, timed_out} =
+                 resume_before, prefix_complete, source_hash, saves_before_contexts = _, timed_out, publish_chain} =
       let val _ = assert "the completed continuation can update the index" publishable
           val points = Checked.read_points store (Actions.probe_family deps_key source_hash)
              {action = passing_action, deps_output_key = deps_output_key, handles = handles, continuations = continuations}
       in ignore (Checked.write slot
         {generation = Actions.run_stamp (Time.now ()), carry_previous = true, attempt = "resumed", inputs = SOME inputs, action = passing_action,
-         base_state = base_state,
+         publish_chain = publish_chain,
          source = source, source_hash = source_hash, context_paths = context_paths, resumed = resumed, evidence = Checked.read_evidence declaration_path,
          points = points, timed_out = timed_out, deps_output_key = deps_output_key, heap_key = heap_key, resume_before = resume_before,
          prefix_complete = prefix_complete,
@@ -518,7 +521,7 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
              before restore ()) handle e => (restore (); raise e)
           fun write generation heap new_timeouts text ends = ignore (Checked.write slot
             {generation = StringCvt.padLeft #"0" 24 generation, carry_previous = true, attempt = attempt, inputs = SOME inputs, action = action,
-             base_state = base_state,
+             publish_chain = source_publisher action text,
              source = text, source_hash = HolbuildHash.string_sha256 text, context_paths = [], resumed = NONE, resume_before = edit,
              prefix_complete = true, evidence = empty_evidence, declaration_ends = ends, theorem_checkpoints = [],
              points = [], timed_out = false, deps_output_key = cone_key, heap_key = heap, timeouts = new_timeouts, preload_family = NONE})
@@ -617,7 +620,7 @@ val _ =
         in
           Checked.write slot
             {generation = "899999999999999999999999", carry_previous = true, attempt = "old", inputs = SOME inputs, action = action,
-             base_state = base_state,
+             publish_chain = source_publisher action source,
              source = source, source_hash = HolbuildHash.string_sha256 source, context_paths = [], resumed = NONE, resume_before = 0,
              prefix_complete = true, evidence = empty_evidence, declaration_ends = [], theorem_checkpoints = [],
              points = [], timed_out = false, deps_output_key = "unused", heap_key = "unused", timeouts = timeouts, preload_family = NONE}

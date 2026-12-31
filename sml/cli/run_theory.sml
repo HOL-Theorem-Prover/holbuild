@@ -378,10 +378,10 @@ local
   fun from_failed_point (SOME (Actions.CheckedFailedPoint _)) = true
     | from_failed_point _ = false
 
-  fun record_checked send failed_prefix_only {checkpoint_cache, checkout, identity, action, tc, start, carry_previous, source,
+  fun record_checked send failed_prefix_only {checkpoint_cache, checkout, identity, action, start, carry_previous, source,
                       declaration_ends, theorem_checkpoints, heap_key, policy, parents_match, deps_output_key}
       {publishable, context_paths, resumed, declaration_path, handles, continuations, resume_before,
-       prefix_complete, source_hash, saves_before_contexts = _, timed_out} =
+       prefix_complete, source_hash, saves_before_contexts = _, timed_out, publish_chain} =
     if not publishable orelse
        (failed_prefix_only andalso null continuations andalso not (timed_out andalso from_failed_point resumed)) then ()
     else
@@ -397,7 +397,7 @@ local
           Checked.with_slot checkpoint_cache checkout identity (fn slot =>
             Checked.write slot
               {generation = Actions.run_stamp start, carry_previous = carry_previous,
-               attempt = "", inputs = NONE, action = action, base_state = Toolchain.base_state tc,
+               attempt = "", inputs = NONE, action = action, publish_chain = publish_chain,
                source = source, source_hash = source_hash, context_paths = context_paths,
                resumed = resumed, resume_before = resume_before, prefix_complete = prefix_complete,
                declaration_ends = declaration_ends,
@@ -639,7 +639,7 @@ local
           val theorem_checkpoints = #theorem_checkpoints checkpoints
           fun record evidence = record_checked send (#failed_prefix_only request)
             {checkpoint_cache = checkpoint_cache, checkout = checkout, identity = identity,
-             action = run_action descriptor {input_key = input_key (), deps_output_key = deps_output_key}, tc = tc,
+             action = run_action descriptor {input_key = input_key (), deps_output_key = deps_output_key},
              start = start, carry_previous = true, source = source,
              declaration_ends = declaration_ends, theorem_checkpoints = theorem_checkpoints,
              heap_key = checked_key, policy = policy, parents_match = parents_match, deps_output_key = deps_output_key}
@@ -1346,7 +1346,7 @@ local
           Option.app (fn deps_key =>
             record_checked send failed_prefix_only
               {checkpoint_cache = checkpoint_cache, checkout = checkout, identity = identity,
-               action = action, tc = tc, start = start, carry_previous = not replay, source = source,
+               action = action, start = start, carry_previous = not replay, source = source,
                declaration_ends = declaration_ends, theorem_checkpoints = #theorem_checkpoints checkpoints,
                heap_key = valOf checked_key, policy = policy,
                parents_match = fn parents => parents_match (if Planned.restored dependencies then NONE else cached) parents,
