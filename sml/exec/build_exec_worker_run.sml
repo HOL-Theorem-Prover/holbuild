@@ -1000,14 +1000,13 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
                 {key = key, text = manifest}
           in check_cancelled (); result end
         fun read_back () = HolbuildRemoteCache.required
-          (fn () => HolbuildRemoteCache.get_run_entry remote key (SOME (#outputs spec)))
+          (fn () => HolbuildRemoteCache.get_revalidated_run_entry remote key (SOME (#outputs spec)))
         fun no_entry () = raise WorkerInputs.ActionFailed
           (WorkerInputs.PublishFailure, "the remote cache holds no entry for the run after publishing")
         fun conflict () = raise WorkerInputs.ActionFailed
           (WorkerInputs.PublishFailure, "the remote cache holds different outputs for the run")
-        fun lost_blob files =
-          List.exists (not o HolbuildRemoteCache.blob_served_required remote o #2)
-            (Base.unique_by #2 files)
+        fun lost_blob (files : (string * string) list) =
+          not (HolbuildRemoteCache.run_blobs_served remote (Base.unique_strings (map #2 files)))
         fun confirm_repair () =
           case read_back () of
               NONE => raise HolbuildRemoteCache.Unavailable ("could not read the repaired run cache entry " ^ key)

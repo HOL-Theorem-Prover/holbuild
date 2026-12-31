@@ -213,13 +213,15 @@ fun cli_put timeout options headers {url, src} =
 
 fun request_check active = Option.map (fn _ => fn () => check_request_active active) active
 
-fun get_status_using active headers {url, dst, timeout} =
+fun get_status_with cli_options active headers {url, dst, timeout} =
   if HolbuildRemoteCacheConfig.uses_libcurl () then
     observe_request url (fn () =>
       HolbuildHttp.get_with_headers (request_check active) {url = url, dst = dst, headers = headers, timeout = timeout})
   else
-    cli_status timeout (["--compressed", "-o", dst] @ curl_headers headers @
-                        (if Option.isSome active then ["--retry", "0"] else [])) url
+    cli_status timeout (["--compressed", "-o", dst] @ curl_headers headers @ cli_options) url
+
+fun get_status_using active headers =
+  get_status_with (if Option.isSome active then ["--retry", "0"] else []) active headers
 
 val get_status = get_status_using NONE []
 
@@ -428,7 +430,7 @@ fun head_status url = head_status_with (reads_revalidate ()) url
 (* A host cache marks a 404 with X-Bazel-Remote-Refresh only if the origin confirms the miss. *)
 val refresh_header = "X-Bazel-Remote-Refresh: 1"
 
-fun head_refresh url =
+fun head_refresh_with options url =
   if HolbuildRemoteCacheConfig.uses_libcurl () then
     observe_request url (fn () => HolbuildHttp.head_refresh_mark {url = url, headers = [refresh_header], timeout = stall_timeout_seconds})
   else
@@ -436,7 +438,7 @@ fun head_refresh url =
       val headers_file = temp_path "head-headers"
       val result =
         cli_status stall_timeout_seconds
-          ["-I", "--ignore-content-length", "-o", "/dev/null", "-D", headers_file, "-H", refresh_header] url
+          (["-I", "--ignore-content-length", "-o", "/dev/null", "-D", headers_file, "-H", refresh_header] @ options) url
         handle e => (File.remove_file headers_file; raise e)
       val lines = String.fields (fn c => c = #"\n") (File.read_text headers_file) handle _ => []
       fun last_response acc [] = acc
@@ -446,6 +448,8 @@ fun head_refresh url =
       File.remove_file headers_file;
       (result, List.exists HolbuildHttp.refresh_mark_line (last_response [] lines))
     end
+
+val head_refresh = head_refresh_with []
 
 (* The caller joins in and helper threads are bounded across all probes. *)
 val probe_helpers = 16
@@ -510,11 +514,11 @@ fun put_status_within timeout active observe {headers, cli_options} {url, src} =
 
 val put_status = put_status_within stall_timeout_seconds
 
-fun probe_all probe urls =
+fun map_probes probe on_error urls =
   let
     val nodes = Vector.fromList urls
     val count = Vector.length nodes
-    val results = Array.array (count, HolbuildHttp.Failed "not probed")
+    val results = Array.array (count, NONE)
     val mutex = Mutex.mutex ()
     val finished = ConditionVar.conditionVar ()
     val next = ref 0
@@ -525,8 +529,7 @@ fun probe_all probe urls =
       case take () of
           NONE => ()
         | SOME i =>
-            (Array.update (results, i, probe (Vector.sub (nodes, i))
-                                         handle e => HolbuildHttp.Failed (General.exnMessage e));
+            (Array.update (results, i, SOME (probe (Vector.sub (nodes, i)) handle e => on_error e));
              work ())
     fun release slots = with_mutex helpers_mutex (fn () => free_helpers := !free_helpers + slots)
     fun stopped () = with_mutex mutex (fn () => (running := !running - 1; ConditionVar.broadcast finished))
@@ -540,7 +543,7 @@ fun probe_all probe urls =
            start (slots - 1))
           handle _ => (release slots; stopped ())
     val slots = with_mutex helpers_mutex (fn () =>
-      let val slots = Int.min (count - 1, !free_helpers)
+      let val slots = Int.min (Int.max (0, count - 1), !free_helpers)
       in free_helpers := !free_helpers - slots; slots end)
     fun wait () = if !running > 0 then (ConditionVar.wait (finished, mutex); wait ()) else ()
   in
@@ -549,8 +552,10 @@ fun probe_all probe urls =
     with_mutex mutex wait;
     (* A cancelled probe is recorded above as a failure. *)
     Option.app HolbuildProcessGroup.require_uncancelled (HolbuildProcessGroup.current_cancellation_token ());
-    Array.foldr (op ::) [] results
+    Array.foldr (fn (result, done) => valOf result :: done) [] results
   end
+
+fun probe_all probe = map_probes probe (HolbuildHttp.Failed o General.exnMessage)
 
 (* The breaker observes the whole request: a dead primary must not disable a healthy backup.
    A blob write passes over read-only nodes. Other PUTs can depend on the
@@ -588,11 +593,14 @@ fun routed_status_using active usable method probe urls path request =
     fun probed node result () =
       if method = "GET" andalso result = HolbuildHttp.Response 200 then ask_replica node () else result
     fun probe_rest rest =
-      let val nodes = map #1 rest
-      in
-        ListPair.mapEq (fn (node, result) => (node, probed node result))
-          (nodes, Stats.replica (fn () => probe_all (fn node => traced "HEAD" node "" (fn () => probe node)) nodes))
-      end
+      case probe of
+          NONE => rest
+        | SOME head =>
+            let val nodes = map #1 rest
+            in
+              ListPair.mapEq (fn (node, result) => (node, probed node result))
+                (nodes, Stats.replica (fn () => probe_all (fn node => traced "HEAD" node "" (fn () => head node)) nodes))
+            end
     val required = read andalso reads_required ()
     fun write_refusal (node, HolbuildHttp.Response code) =
           not read andalso cas_request node andalso put_refused node code
@@ -646,7 +654,7 @@ fun routed_status_using active usable method probe urls path request =
       | [] => raise Empty
   end
 
-fun routed_status method urls path request = routed_status_using NONE (fn _ => true) method request urls path request
+fun routed_status method urls path request = routed_status_using NONE (fn _ => true) method (SOME request) urls path request
 
 fun send_result transport method url request =
   case begin_request () of
@@ -752,13 +760,12 @@ fun retrying_one_node active method urls attempt =
           end
     | _ => attempt ()
 
+fun send_urls_probing probe active transport usable method urls path request =
+  send_result transport method (hd urls) (fn () =>
+    retrying_one_node active method urls (fn () => routed_status_using active usable method probe urls path request))
+
 fun send_urls_using active transport usable method urls path request =
-  let
-    val probe = head_status_with (reads_revalidate ())
-  in
-    send_result transport method (hd urls) (fn () =>
-      retrying_one_node active method urls (fn () => routed_status_using active usable method probe urls path request))
-  end
+  send_urls_probing (SOME (head_status_with (reads_revalidate ()))) active transport usable method urls path request
 
 fun send_urls method urls path request =
   send_urls_using NONE (fn result => result) (fn _ => true) method urls path request
@@ -1054,11 +1061,26 @@ fun decode_run_entry key names {manifest = text, blobs} : run_entry =
   end handle HolbuildTheoryCacheManifest.Error msg =>
     raise Unavailable ("invalid remote run entry " ^ key ^ ": " ^ msg)
 
+val revalidate_run_action = get_status_with ["--retry", "0"] NONE (revalidation_headers true)
+
+(* The proxy can retain a complete disk entry when it cannot revalidate it. *)
+fun read_current_run_action {fallback_on_error} request =
+  let val strict = revalidate_run_action request
+  in
+    if strict = HolbuildHttp.Response 404 orelse (fallback_on_error andalso transient strict) then
+      let val status = get_status request
+      in {status = status, disk_only = status = HolbuildHttp.Response 200} end
+    else {status = strict, disk_only = false}
+  end
+
+fun validated_run_action_status {status, disk_only} =
+  if disk_only then HolbuildHttp.Failed "could not revalidate the resident entry" else status
+
 (* The outer metadata can have a damaged replica. A valid wrapper around
    an invalid run manifest is instead an unavailable run entry. The
    consumer inspects outputs after the metadata request has finished, so
    its CAS requests can use the cache's transport breaker independently. *)
-fun find_run_entry cache key names use_entry =
+fun find_run_entry_using get_for_read send_get cache key names use_entry =
   let
     fun read [] = NONE
       | read urls =
@@ -1070,9 +1092,9 @@ fun find_run_entry cache key names use_entry =
               let val action = metadata_manifest (File.read_text path)
               in parsed := SOME action; true end
               handle Error _ => (corrupt := true; false)
-            val get = action_get ()
+            val get = get_for_read ()
             fun request () =
-              send_urls_using NONE (fn result => result) usable "GET" urls tmp
+              send_get NONE (fn result => result) usable "GET" urls tmp
                 (fn url => get {url = url, dst = tmp, timeout = stall_timeout_seconds})
             fun retry_corrupt () = !corrupt andalso not (reads_revalidate ())
             fun unreadable msg =
@@ -1105,7 +1127,18 @@ fun find_run_entry cache key names use_entry =
     read (action_urls cache key)
   end
 
+fun find_run_entry cache key names use_entry =
+  find_run_entry_using action_get send_urls_using cache key names use_entry
+
 fun get_run_entry cache key names = find_run_entry cache key names SOME
+
+fun get_current_run_entry cache key names =
+  find_run_entry_using (fn () => #status o read_current_run_action {fallback_on_error = true})
+    (send_urls_probing NONE) cache key names SOME
+
+fun get_revalidated_run_entry cache key names =
+  find_run_entry_using (fn () => validated_run_action_status o read_current_run_action {fallback_on_error = false})
+    (send_urls_probing NONE) cache key names SOME
 
 fun action_metadata cache key text =
   let
@@ -1173,12 +1206,13 @@ fun repair_run_action_replicas cache
     fun matches (resident : run_entry) = #outputs resident = outputs
     val download = temp_path "action-repair-get"
     val upload = temp_path "action-repair-put"
-    val get = action_get ()
     fun cleanup () = (File.remove_file download; File.remove_file upload)
     fun unavailable url detail =
       raise Unavailable ("could not repair cache replica " ^ redact_userinfo url ^ ": " ^ detail)
     fun read on_transient url =
-      case traced "GET" url download (fn () => get {url = url, dst = download, timeout = stall_timeout_seconds}) of
+      case traced "GET" url download (fn () =>
+        validated_run_action_status (read_current_run_action {fallback_on_error = false}
+          {url = url, dst = download, timeout = stall_timeout_seconds})) of
           HolbuildHttp.Response 404 => NONE
         | HolbuildHttp.Response 200 =>
             (SOME (decode (metadata_manifest (File.read_text download)))
@@ -1335,12 +1369,12 @@ fun put_run_action check cache names {key, text} =
   if disabled () then HolbuildCacheBackend.Skipped
   else
     let
-      val get = get_status_using NONE (revalidation_headers true)
       fun before_put observe url put =
         let
           val _ = check ()
           val result = traced "GET" url "/dev/null" (fn () =>
-            get {url = url, dst = "/dev/null", timeout = stall_timeout_seconds})
+            #status (read_current_run_action {fallback_on_error = false}
+              {url = url, dst = "/dev/null", timeout = stall_timeout_seconds}))
           val _ = observe result
         in
           case result of
@@ -1409,19 +1443,17 @@ fun blob_probe cache sha256 =
   handle Thread.Interrupt => raise Thread.Interrupt
        | _ => BlobUnknown
 
-(* A node can answer HEAD for a blob its store lost. *)
+fun get_blob_to_null headers timeout url =
+  if HolbuildRemoteCacheConfig.uses_libcurl () then
+    #1 (observe_request url (fn () =>
+      HolbuildHttp.get_zstd {url = url, dst = "/dev/null", headers = headers, timeout = timeout}))
+  else
+    cli_status timeout (curl_headers ("Accept-Encoding: zstd" :: headers) @ ["-o", "/dev/null"]) url
+
+(* A node can answer an ordinary HEAD for a blob its store lost. *)
 fun blob_get_status cache sha256 =
-  let
-    val timeout = blob_stall_timeout cache sha256
-    val headers = revalidation_headers (reads_revalidate ())
-  in
-    send_urls "GET" (cas_urls cache sha256) "" (fn url =>
-      if HolbuildRemoteCacheConfig.uses_libcurl () then
-        #1 (observe_request url (fn () =>
-          HolbuildHttp.get_zstd {url = url, dst = "/dev/null", headers = headers, timeout = timeout}))
-      else
-        cli_status timeout (curl_headers ("Accept-Encoding: zstd" :: headers) @ ["-o", "/dev/null"]) url)
-  end
+  send_urls "GET" (cas_urls cache sha256) ""
+    (get_blob_to_null (revalidation_headers (reads_revalidate ())) (blob_stall_timeout cache sha256))
 
 fun blob_served cache sha256 =
   (case blob_get_status cache sha256 of
@@ -1430,8 +1462,19 @@ fun blob_served cache sha256 =
   handle e as Unavailable _ => raise e
        | _ => true
 
-fun blob_served_required cache sha256 =
-  case required (fn () => blob_get_status cache sha256) of
+fun run_blob_served cache headers sha256 =
+  let
+    val get = get_blob_to_null headers (blob_stall_timeout cache sha256)
+    (* Only a marked miss is decisive. Otherwise a GET decides the read's
+       outcome, including when a refresh request gets an origin error. *)
+    fun request url =
+      case head_refresh_with ["--retry", "0"] url of
+          (HolbuildHttp.Response 404, true) => HolbuildHttp.Response 404
+        | _ => get url
+    val status = required (fn () =>
+      send_urls_probing NONE NONE (fn result => result) (fn _ => true) "GET" (cas_urls cache sha256) "" request)
+  in
+    case status of
       SOME (_, HolbuildHttp.Response 200) => true
     | SOME (_, HolbuildHttp.Response 404) => false
     | SOME (url, HolbuildHttp.Response code) =>
@@ -1439,6 +1482,19 @@ fun blob_served_required cache sha256 =
     | SOME (url, HolbuildHttp.Failed detail) =>
         raise Unavailable ("remote cache GET " ^ redact_userinfo url ^ " failed: " ^ detail)
     | NONE => raise Unavailable ("could not read remote blob " ^ sha256)
+  end
+
+fun run_blobs_served cache hashes =
+  let
+    val check = run_blob_served cache (revalidation_headers (reads_revalidate ()))
+  in
+    case hashes of
+        [] => true
+      | [hash] => check hash
+      | hashes =>
+          let fun probe hash = let val served = check hash in fn () => served end
+          in List.all (fn result => result ()) (map_probes probe (fn e => fn () => raise e) hashes) end
+  end
 
 (* GET rather than HEAD: a node can answer HEAD for a blob its store lost. *)
 fun action_lost_blob cache manifest =

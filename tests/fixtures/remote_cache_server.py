@@ -271,7 +271,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if no_cache:
                 with open(control / "no-cache-gets", "a") as log:
                     log.write(key + "\n")
-            for name in (f"ac-get-status-{key}", "ac-get-status"):
+            # A strict request can fail while the plain lookup still has a disk copy.
+            strict_status = (f"ac-get-status-revalidate-{key}",) if no_cache else ()
+            for name in (*strict_status, f"ac-get-status-{key}", "ac-get-status"):
                 if (control / name).exists():
                     self.send_response(int((control / name).read_text()))
                     self.end_headers()
