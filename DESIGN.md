@@ -1378,6 +1378,13 @@ the full timeout. The intent is that a step that stalled once (on a loaded host,
 passes, while one that needs about the timeout of real work still fails. A step that Poly/ML interrupts before
 the timeout is not run again.
 
+Before the clock of a timed step starts, holbuild may run a full garbage collection. In a
+run that saves no state, Poly/ML can keep the heap the same size while the theory grows,
+so its allocation area shrinks and a step that allocates a lot loses its time to minor
+collections. holbuild collects when the area is under 192 MB and under half of its largest
+size at an earlier step, then not again until the area has grown back. A run that restores
+a saved state does not do this, because a collection could add a second to an edit check.
+
 A timeout is not a tactic failure: inside `TRY`, an `ORELSE`/`FIRST` alternative or a
 structural repeat body it fails the build at that step instead of taking the combinator's
 failure branch. It records no try, choice or repeat event for that body. The failed-prefix
