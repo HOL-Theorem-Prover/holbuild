@@ -271,7 +271,7 @@ fun restore_modules remote stop loaded modules =
   let
     val index = module_index modules
     val inspectors = ref (Redblackmap.mkDict String.compare)
-    fun match_file store path id digest =
+    fun match_file store source =
       let
         val inspect =
           case Redblackmap.peek (!inspectors, store) of
@@ -279,37 +279,8 @@ fun restore_modules remote stop loaded modules =
             | NONE =>
                 let val fresh = module_inspector stop store
                 in inspectors := Redblackmap.insert (!inspectors, store, fresh); fresh end
-      in isSome (verified_size stop inspect {id = id, path = path, digest = digest}) end
-    fun install_file store path id digest =
-      let
-        val tmp = Actions.store_temp path
-        fun replace () =
-          (stop ();
-           if match_file store path id digest then ()
-           else case LocalCache.try_with_module_store_mutation store
-                       (fn () => OS.FileSys.rename {old = tmp, new = path}) of
-                    SOME () => ()
-                  | NONE => (OS.Process.sleep (Time.fromMilliseconds 50); replace ()))
-      in
-        ((fetch remote digest tmp;
-          stop ();
-          if Actions.module_file_id tmp <> SOME id then raise Missing
-          else if Modules.install_module store {src = tmp, name = OS.Path.file path} then ()
-          else replace ())
-         before Base.remove_file tmp)
-        handle e => (Base.remove_file tmp; raise e)
-      end
-    fun restore_file store path id digest =
-      (stop ();
-       if LocalCache.with_module_store_writer store
-            {busy = fn () => false,
-             held = fn lock =>
-               if HolbuildFileLock.at_path lock then
-                 (if match_file store path id digest then () else install_file store path id digest; true)
-               else false}
-       then ()
-       else (OS.Process.sleep (Time.fromMilliseconds 50); restore_file store path id digest))
-    fun install (id, path) =
+      in isSome (verified_size stop inspect source) end
+    fun located (id, path) =
       case module_digest index id path of
           NONE => raise Missing
         | SOME digest =>
@@ -320,8 +291,68 @@ fun restore_modules remote stop loaded modules =
                          Actions.heap_module_name (Path.file path)
                       then () else raise Missing
             in
-              if match_file store path id digest then () else restore_file store path id digest
+              (store, {id = id, path = path, digest = digest})
             end
-  in (List.app install loaded; true) handle Missing => false end
+    (* The caller holds STORE's writer lock. *)
+    fun install_modules store sources =
+      let
+        val staging = Actions.store_temp (OS.Path.concat (store, ".restore"))
+        val deadline = HolbuildHttp.deadline ()
+        (* Guards the inspectors and, against this process, the store's pin lock. *)
+        val mutex = Mutex.mutex ()
+        fun exclusively f =
+          (Mutex.lock mutex; f () before Mutex.unlock mutex)
+          handle e => (Mutex.unlock mutex; raise e)
+        fun install (source as {id, path, digest} : module_source) =
+          HolbuildHttp.with_deadline deadline (fn () =>
+            let
+              val name = OS.Path.file path
+              val tmp = OS.Path.concat (staging, name)
+              fun replace () =
+                (stop ();
+                 if match_file store source then ()
+                 else case LocalCache.try_with_module_store_mutation store
+                             (fn () => OS.FileSys.rename {old = tmp, new = path}) of
+                          SOME () => ()
+                        | NONE => (OS.Process.sleep (Time.fromMilliseconds 50); replace ()))
+            in
+              stop ();
+              if exclusively (fn () => match_file store source) then ()
+              else
+                (fetch remote digest tmp;
+                 stop ();
+                 if Actions.module_file_id tmp <> SOME id then raise Missing
+                 else if Modules.install_module store {src = tmp, name = name} then ()
+                 else exclusively replace;
+                 Base.remove_file tmp)
+            end)
+        fun remove_staging () = HolbuildRemoveTree.remove_untrusted staging
+      in
+        Base.ensure_dir staging;
+        (ProofSetup.parallel_all Scheduling.remote_probe_width install sources
+         before remove_staging ())
+        handle e => (remove_staging (); raise e)
+      end
+    (* Eviction may replace STORE until its writer lock is held, so the
+       locked pass checks all of SOURCES again. *)
+    fun restore_store store sources =
+      (stop ();
+       if LocalCache.with_module_store_writer store
+            {busy = fn () => false,
+             held = fn lock =>
+               HolbuildFileLock.at_path lock andalso (install_modules store sources; true)}
+       then ()
+       else (OS.Process.sleep (Time.fromMilliseconds 50); restore_store store sources))
+    fun restore_stores [] = ()
+      | restore_stores (wanted as (store, _) :: _) =
+          let
+            val (here, rest) = List.partition (fn (other, _) => other = store) wanted
+            val sources = map #2 here
+          in
+            if null (List.filter (not o match_file store) sources) then ()
+            else restore_store store sources;
+            restore_stores rest
+          end
+  in (restore_stores (map located loaded); true) handle Missing => (stop (); false) end
 
 end
