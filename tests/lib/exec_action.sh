@@ -147,3 +147,7 @@ expect_equal_exec_action_phases() {
     fi
   done
 }
+
+# The log NAME's result names, and the handle block it ends with.
+log_of() { cat "$tmpdir/remote/cas/$(result_log_hash "$tmpdir/$1.result")"; }
+block_of() { log_of "$1" | awk '/^holbuild probe-points:$/ {b = 1; buf = ""; next} /^holbuild probe-points-end$/ {if (b) last = buf; b = 0; next} b {buf = buf $0 "\n"} END {printf "%s", last}'; }

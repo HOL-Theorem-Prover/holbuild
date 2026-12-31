@@ -176,7 +176,7 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
         val {source_name_key, continuation_ok, states, ...} = Actions.probe_generation store family reference
         val deps_heap = Option.map (Actions.store_path store family) (Actions.probe_deps_heap generation states)
       in {start = start, chain = chain, deps_heap = deps_heap, timeouts = saved_timeouts,
-          source_name_key = source_name_key, continuation_ok = valOf continuation_ok} end
+          source_name_key = source_name_key, continuation_ok = valOf continuation_ok, reported = []} end
     val point = resume family state (#start state) saved_chain
     val _ =
       let
@@ -203,7 +203,7 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
         val {theorem_checkpoints, ...} = LocalBuild.action_checkpoints tc policy checkpoint_root passing_action source
         fun restore () = (Base.write_text original original_text; Base.write_text role_path role)
         fun select () =
-          Checked.with_edit_resume slot (HolbuildHash.string_sha256 failed_source)
+          Checked.with_resume slot (Checked.EditOf (HolbuildHash.string_sha256 failed_source))
             {action = passing_action, source = source, first_changed = #start state,
              deps_output_key = #deps_output_key state, heap_key = heap_key,
              declaration_ends = declaration_ends source, requested_timeouts = saved_timeouts,
@@ -351,7 +351,7 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
          publish_chain = publish_chain,
          source = source, source_hash = source_hash, context_paths = context_paths, resumed = resumed, evidence = Checked.read_evidence declaration_path,
          points = points, timed_out = timed_out, deps_output_key = deps_output_key, heap_key = heap_key, resume_before = resume_before,
-         prefix_complete = prefix_complete,
+         prefix_complete = prefix_complete, handles = NONE,
          declaration_ends = ends, theorem_checkpoints = theorem_checkpoints, timeouts = timeouts,
          preload_family = NONE})
       end
@@ -523,7 +523,7 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
             {generation = StringCvt.padLeft #"0" 24 generation, carry_previous = true, attempt = attempt, inputs = SOME inputs, action = action,
              publish_chain = source_publisher action text,
              source = text, source_hash = HolbuildHash.string_sha256 text, context_paths = [], resumed = NONE, resume_before = edit,
-             prefix_complete = true, evidence = empty_evidence, declaration_ends = ends, theorem_checkpoints = [],
+             prefix_complete = true, handles = NONE, evidence = empty_evidence, declaration_ends = ends, theorem_checkpoints = [],
              points = [], timed_out = false, deps_output_key = cone_key, heap_key = heap, timeouts = new_timeouts, preload_family = NONE})
           fun current () = valOf (Checked.with_record slot #source_hash)
           val _ = write "1" heap_key timeouts failed_source failure_ends
@@ -622,7 +622,7 @@ val _ =
             {generation = "899999999999999999999999", carry_previous = true, attempt = "old", inputs = SOME inputs, action = action,
              publish_chain = source_publisher action source,
              source = source, source_hash = HolbuildHash.string_sha256 source, context_paths = [], resumed = NONE, resume_before = 0,
-             prefix_complete = true, evidence = empty_evidence, declaration_ends = [], theorem_checkpoints = [],
+             prefix_complete = true, handles = NONE, evidence = empty_evidence, declaration_ends = [], theorem_checkpoints = [],
              points = [], timed_out = false, deps_output_key = "unused", heap_key = "unused", timeouts = timeouts, preload_family = NONE}
         end)
       val _ = stale_writer ()

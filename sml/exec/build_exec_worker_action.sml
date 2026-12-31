@@ -1532,6 +1532,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                            source = source, source_hash = #sha256 (#source spec), context_paths = [],
                            resumed = NONE, resume_before = size source, prefix_complete = true,
                            declaration_ends = map #2 (#spans (#declarations checkpoints)),
+                           (* A cached theory reports nothing to start from. *)
+                           handles = NONE,
                            theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = Shared.Checked.cached_evidence parents,
                            points = [], timed_out = false, deps_output_key = deps_output_key, heap_key = heap_key, timeouts = ProofSetup.proof_timeouts policy,
                            preload_family = preload_family})
@@ -1890,9 +1892,14 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                then Actions.CaptureHeapAndModules else Actions.NoCapture)
             val _ = if retains_checked then Actions.captured_deps_heap := NONE else ()
             val reusable = ProofSetup.checkpoint_enabled policy andalso Actions.checkpoint_source_reusable policy action
+            (* An edit check, or a build that may start from what an earlier
+               marked build saved. *)
             val defer_restore =
-              isSome edit_request andalso retains_checked andalso reusable andalso isSome shared andalso
+              (isSome edit_request orelse share_preload) andalso retains_checked andalso reusable andalso isSome shared andalso
               ProofSetup.checkpoint_saves_enabled policy
+            (* The preload family of the record a resumed build started from:
+               it restored no heap of its own to retain. *)
+            val resumed_preload = ref (NONE : string option option)
             (* A checked resume has its own dependency anchor. Only replay
                needs to place the shared heap in this action's root. *)
             val restoration = ref NONE
@@ -2187,7 +2194,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                                (List.filter (fn parent => not (List.exists (fn verified => verified = parent) (!verified_edit_parents)))
                                  (Shared.Checked.recorded_parents evidence points))
                           then
-                            case retain_preload () of
+                            case (case !resumed_preload of
+                                      NONE => retain_preload ()
+                                    | SOME preload =>
+                                        SOME (Option.mapPartial (Option.filter (fn heap => Checkpoints.path_exists
+                                          (Actions.store_path store heap "deps_loaded.save"))) preload)) of
                                 SOME preload_family =>
                                   (if Shared.Checked.write slot
                                   {generation = checked_generation, carry_previous = true, attempt = attempt_id,
@@ -2199,6 +2210,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                                    source = original_source, source_hash = source_hash, context_paths = context_paths,
                                    resumed = resumed, resume_before = resume_before, prefix_complete = prefix_complete,
                                    declaration_ends = map #2 (#spans (#declarations checkpoints)),
+                                   handles = if marked andalso not (isSome edit) then SOME handles else NONE,
                                    theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = evidence,
                                    points = points, timed_out = timed_out, deps_output_key = deps_output_key, heap_key = checked_heap_key (),
                                    timeouts = ProofSetup.proof_timeouts policy, preload_family = preload_family}
@@ -2264,7 +2276,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                   | _ => ()
               end)
             fun reset_checked () =
-              (finish_checked false; active_child := NONE; preload_timing := NONE;
+              (finish_checked false; active_child := NONE; preload_timing := NONE; resumed_preload := NONE;
                if retains_checked then (Actions.captured_deps_heap := NONE; Actions.preloaded_deps_heap := false) else ())
             fun cone_at_verdict () =
               let
@@ -2306,7 +2318,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                     NONE => Checkpoints.installed_parent_matches (#holdir tc) parent
                   | SOME deps => check (hash, deps)
               end
-            val check_parent = if isSome edit then parent_checks () else fn _ => true
+            val check_parent = parent_checks ()
             fun check_all parents =
               let val results = map (fn parent => (parent, ref false)) parents
                   val _ = ProofSetup.parallel_all Scheduling.remote_probe_width
@@ -2405,11 +2417,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                        if OS.Process.getEnv "HOLBUILD_EDIT_POINT_READY" = SOME "1"
                        then SOME (report_point emit) else NONE}}
                 {resume = resume, policy = policy, early_failure = early_failure}
-            fun edit_run (request : Edit.request) =
+            (* Runs from the state of an earlier run that RESUME_FOR picks,
+               else REPLAY. STARTED is told the state the run takes. *)
+            fun resumed_run {resume_for, first_changed, deps_output_key, parents_match, started, replay} =
               let
-                exception RetryCheckedEdit of string option
+                exception RetryCheckedState of string option
                 exception CheckedModulesUnavailable
-                fun replay () = (restore_once (); execute reset_checked (SOME Actions.ReplayEdit))
                 fun choose () =
                   let
                     val at = Time.now ()
@@ -2419,20 +2432,20 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                       in
                         case picked of
                             NONE => NONE
-                          | SOME ({resume, modules, parents, id} : Shared.Checked.edit_state) =>
+                          | SOME (state as {resume, modules, id, ...} : Shared.Checked.edit_state) =>
                               let
-                                val started = Time.now ()
+                                val began = Time.now ()
                                 fun record_modules () = phases :=
-                                  ("editmodules", Time.toMilliseconds (Time.- (Time.now (), started))) :: !phases
+                                  ("editmodules", Time.toMilliseconds (Time.- (Time.now (), began))) :: !phases
                                 fun run () =
                                   let
                                     val replay_heap = !deps_heap_start
                                     fun retrying () =
-                                      if defer_restore then raise RetryCheckedEdit replay_heap else reset_checked ()
+                                      if defer_restore then raise RetryCheckedState replay_heap else reset_checked ()
                                   in
                                     record_modules (); used_edit_state := SOME id;
                                     if defer_restore then deps_heap_start := SOME "local" else ();
-                                    start_parent_checks parents; execute retrying (SOME resume)
+                                    started state; execute retrying (SOME resume)
                                   end
                               in
                                 SOME (HolbuildSavedPoint.with_modules check_cancelled NONE (Actions.resume_chain resume) modules run)
@@ -2444,29 +2457,55 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                   in
                     if not reusable then select NONE
                     else Shared.Checked.with_slot cache checkout {package = #package action, relative_path = #relative_path action}
-                      (fn slot => Shared.Checked.with_edit_resume slot (#previous_source request)
-                        {action = action, source = original_source, first_changed = !first_changed,
-                         deps_output_key = #key (valOf (!edit_cone)), heap_key = checked_heap_key (),
+                      (fn slot => Shared.Checked.with_resume slot resume_for
+                        {action = action, source = original_source, first_changed = first_changed,
+                         deps_output_key = deps_output_key, heap_key = checked_heap_key (),
                          declaration_ends = map #2 (#spans (#declarations checkpoints)),
                          requested_timeouts = ProofSetup.proof_timeouts policy,
-                         theorem_checkpoints = #theorem_checkpoints checkpoints, parents_match = fn _ => true} select)
+                         theorem_checkpoints = #theorem_checkpoints checkpoints, parents_match = parents_match} select)
                   end
                 fun attempt repair =
                   choose () handle CheckedModulesUnavailable =>
                     if repair then (restore_once (); attempt false) else NONE
+                val checked = attempt defer_restore
+                  handle RetryCheckedState replay_heap =>
+                    (stop_parent_checks (); reset_checked ();
+                     HolbuildActionSandbox.child_completed := false;
+                     used_edit_state := NONE; Actions.resume_steps := [];
+                     deps_heap_start := replay_heap; launched_deps_heap := NONE; NONE)
+              in case checked of SOME metadata => metadata | NONE => replay () end
+            fun edit_run (request : Edit.request) =
+              let
                 fun run () =
-                  let
-                    val checked = attempt defer_restore
-                      handle RetryCheckedEdit replay_heap =>
-                        (stop_parent_checks (); reset_checked ();
-                         HolbuildActionSandbox.child_completed := false;
-                         used_edit_state := NONE; Actions.resume_steps := [];
-                         deps_heap_start := replay_heap; launched_deps_heap := NONE; NONE)
-                  in case checked of SOME metadata => metadata | NONE => replay () end
+                  resumed_run
+                    {resume_for = Shared.Checked.EditOf (#previous_source request), first_changed = !first_changed,
+                     deps_output_key = #key (valOf (!edit_cone)), parents_match = fn _ => true,
+                     started = start_parent_checks o #parents,
+                     replay = fn () => (restore_once (); execute reset_checked (SOME Actions.ReplayEdit))}
               in (run () before stop_parent_checks ()) handle e => (stop_parent_checks (); raise e) end
+            fun build_run () =
+              let
+                val source_hash = HolbuildHash.string_sha256 original_source
+                val family = Actions.probe_family (#deps_key action) source_hash
+              in
+                resumed_run
+                  {resume_for = Shared.Checked.MarkedBuild
+                     {family = family,
+                      publish_chain = Actions.checkpoint_publisher (Checkpoints.share_store cache) family
+                        (HolbuildToolchain.base_state tc),
+                      handle_fields = [("file", source_hash), ("action", #input_key action),
+                                       ("attempt", Base.probe_attempt_id ()),
+                                       ("lease", getOpt (OS.Process.getEnv Actions.probe_lease_env, ""))]},
+                   first_changed = size original_source, deps_output_key = #deps_output_key (valOf cutoff),
+                   parents_match = check_all,
+                   started = fn {preload_family, ...} => resumed_preload := SOME preload_family,
+                   replay = fn () => (restore_once (); execute reset_checked NONE)}
+              end
             fun run_hol () =
               (finish_checked false;
-               case edit_request of SOME request => edit_run request | NONE => execute reset_checked NONE)
+               case edit_request of
+                   SOME request => edit_run request
+                 | NONE => if defer_restore then build_run () else execute reset_checked NONE)
             val metadata =
               phase "hol" (fn () =>
                 if pipelined then LocalBuild.with_outline_watch stage (fn () => publish_outline action policy stage) run_hol

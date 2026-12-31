@@ -60,8 +60,6 @@ discard_workers() {
     cleanup_temp_dir "$tmpdir/cwd-$name" 0
   done
 }
-log_of() { cat "$tmpdir/remote/cas/$(result_log_hash "$tmpdir/$1.result")"; }
-block_of() { log_of "$1" | awk '/^holbuild probe-points:$/ {b = 1; buf = ""; next} /^holbuild probe-points-end$/ {if (b) last = buf; b = 0; next} b {buf = buf $0 "\n"} END {printf "%s", last}'; }
 point_generation() {
   block_of "$1" | awk -F '\t' -v kind="$2" '$0 ~ ("\tkind=" kind "\t") && /\tstate=saved\t/ {
     for (i = 1; i <= NF; i++) {
@@ -580,14 +578,44 @@ HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 HOLBUILD_PROBE_LEASE=$lease_config \
 expect_exec_action config 0 "status=built"
 require_grep '^config staged: true$' <(log_of config)
 
+# The second build resumes and carries the hole's handle.
+resumed_cache=$tmpdir/worker-resumed
+link_hol_toolchain_cache "$resumed_cache"
+mkdir -p "$tmpdir/cwd-resumed"
+for proof in 'CONJ_TAC >> ACCEPT_TAC TRUTH' 'CONJ_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH'; do
+  cat > "$project/src/ResumedScript.sml" <<SML
+Theory Resumed
+Ancestors bool
+
+Theorem holed:
+  p ==> p
+Proof
+  ALL_TAC >> cheat
+QED
+
+Theorem edited:
+  T /\\ T
+Proof
+  $proof
+QED
+SML
+  exec_action_client action-spec --upload --probes-may-follow ResumedTheory > "$tmpdir/resumed.batch"
+  spec_resumed=$(action_field "$tmpdir/resumed.batch" marked:ResumedTheory 4)
+  HOLBUILD_PROBE_LEASE=91fae0b5-7beb-4730-a417-65d837036cac \
+    run_exec_action_worker resumed "$resumed_cache" "$spec_resumed" "$tmpdir/cwd-resumed" --checkout kept --share-heaps
+  expect_exec_action resumed 0 "status=built"
+done
+[[ $(exec_action_phase_ms resumed resctxn) == 1 ]]
+resumed_hole=$(block_of resumed | grep $'\tkind=hole\t')
+
 use_call_cache=$tmpdir/call-worker
 link_hol_toolchain_cache "$use_call_cache"
 time PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
   timeout 300 python3 "$SCRIPT_DIR/check_calls.py" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$remote_url" "$tmpdir" \
     "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" "$spec_retained" "$spec_passing" \
-    "$spec_install_first" "$spec_overlap" "$spec_prepare" "$lease_prepare" "$spec_output" "$lease_output" "$spec_config" "$lease_config"
+    "$spec_install_first" "$spec_overlap" "$spec_prepare" "$lease_prepare" "$spec_output" "$lease_output" "$spec_config" "$lease_config" "$spec_resumed" "$resumed_hole"
 discard_workers replay passing retained changed replaced-parent overlap before-scratch before-tool-cache \
-  before-extra-input before-extra-output prepare with-output config
+  before-extra-input before-extra-output prepare with-output config resumed
 cleanup_temp_dir "$use_call_cache" 0
 cleanup_temp_dir "$tmpdir/local-replay" 0
 

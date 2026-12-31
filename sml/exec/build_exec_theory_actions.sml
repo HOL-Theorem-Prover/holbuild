@@ -939,12 +939,12 @@ fun ensure_theorem_checkpoint_parents (checkpoints : HolbuildTheoryCheckpoints.c
        Base.ensure_parent failed_prefix_path))
     checkpoints
 
-type failed_point_resume = {start : int, chain : string list, deps_heap : string option,
+type failed_point_resume = {start : int, chain : string list, deps_heap : string option, reported : string list,
                             timeouts : ProofSetup.proof_timeouts,
                             source_name_key : string, continuation_ok : string}
 
 datatype edit_resume =
-  CheckedContext of {boundary : int, chain : string list, deps_heap : string option}
+  CheckedContext of {boundary : int, chain : string list, deps_heap : string option, reported : string list}
 | CheckedFailedPoint of failed_point_resume
 | ReplayEdit
 | ResumeAtOrBefore of int
@@ -952,6 +952,11 @@ datatype edit_resume =
 fun resume_chain (CheckedContext {chain, ...}) = chain
   | resume_chain (CheckedFailedPoint {chain, ...}) = chain
   | resume_chain _ = []
+
+(* Handle lines an earlier run printed for the part a resumed one skips. *)
+fun resume_reported (CheckedContext {reported, ...}) = reported
+  | resume_reported (CheckedFailedPoint {reported, ...}) = reported
+  | resume_reported _ = []
 
 fun resume_deps_heap (CheckedContext {deps_heap, ...}) = deps_heap
   | resume_deps_heap (CheckedFailedPoint {deps_heap, ...}) = deps_heap
@@ -2005,7 +2010,11 @@ fun prepare direct_resume
       if recording then
         (Base.remove_tree probe_points_dir;
          Base.ensure_parent (Path.concat(probe_points_dir, "point"));
-         Base.ensure_parent probe_config)
+         Base.ensure_parent probe_config;
+         case getOpt (Option.map resume_reported resume, []) of
+             [] => ()
+           | lines => Base.write_text (Path.concat (probe_points_dir, Base.probe_handles_file))
+                        (String.concat (map (fn line => line ^ "\n") lines)))
       else ()
     fun configure input_key =
       if recording then

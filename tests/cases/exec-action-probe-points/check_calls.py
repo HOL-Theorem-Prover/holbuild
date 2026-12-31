@@ -957,10 +957,24 @@ def check_excluded_inputs(call: CallFixture, cache: Path) -> None:
 
 
 
+def check_resumed_build_calls(call: CallFixture, hole: Point, cache: Path, timing: Path) -> None:
+    # The hole's handle is one a resumed build carried over from the build before it.
+    with patch.dict(os.environ, HOLBUILD_CACHE=str(cache)), closing(CallPins(cache, call.worker)) as pins:
+        call(pins, hole, "find", entry="FleetTest.inspect", checkout="kept")
+        assert call.worker.outcome == "done" and not call.worker.replayed, call.worker.frames
+        assert call.worker.candidate() == "p ⇒ p*".encode(), call.worker.frames
+        timing.unlink()
+        call(pins, hole, "find", selector=location(hole, "end"), entry="FleetTest.describe", checkout="kept")
+        assert call.worker.outcome == "done" and call.worker.replayed, call.worker.frames
+        phases = timing.read_text()
+        assert "name=call-replay-context\tstatus=ok" in phases, phases
+
+
 def main(
     binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str,
     retained_spec: str, passing_spec: str, install_first_spec: str, overlap_spec: str,
     prepare_spec: str, prepare_lease: str, output_spec: str, output_lease: str, config_spec: str, config_lease: str,
+    resumed: Point,
 ) -> None:
     cache = Path(os.environ["HOLBUILD_CACHE"])
     remote = root / "remote"
@@ -1361,6 +1375,7 @@ def main(
 
     check_handles_during_edit(call, overlap_spec, url, timing)
     check_excluded_inputs(call, cache)
+    check_resumed_build_calls(call, resumed, root / "worker-resumed", timing)
 
     worker.close()
     assert not (kept / "action").exists()
@@ -1372,7 +1387,8 @@ def main(
 if __name__ == "__main__":
     (binary, url, root, spec, handle, other_spec, other_handle, replay_spec, changed_spec,
      retained_spec, passing_spec, install_first_spec, overlap_spec, prepare_spec, prepare_lease, output_spec, output_lease,
-     config_spec, config_lease) = sys.argv[1:]
+     config_spec, config_lease, resumed_spec, resumed_handle) = sys.argv[1:]
     main(binary, url, Path(root), Point(spec, handle), Point(other_spec, other_handle),
          replay_spec, changed_spec, retained_spec, passing_spec, install_first_spec, overlap_spec,
-         prepare_spec, prepare_lease, output_spec, output_lease, config_spec, config_lease)
+         prepare_spec, prepare_lease, output_spec, output_lease, config_spec, config_lease,
+         Point(resumed_spec, resumed_handle))
