@@ -280,7 +280,7 @@ fun restore_modules remote stop loaded modules =
                 let val fresh = module_inspector stop store
                 in inspectors := Redblackmap.insert (!inspectors, store, fresh); fresh end
       in isSome (verified_size stop inspect source) end
-    fun unstored (id, path) =
+    fun located (id, path) =
       case module_digest index id path of
           NONE => raise Missing
         | SOME digest =>
@@ -290,9 +290,8 @@ fun restore_modules remote stop loaded modules =
               val _ = if Path.dir store = OS.FileSys.fullPath (Base.module_stores ()) andalso
                          Actions.heap_module_name (Path.file path)
                       then () else raise Missing
-              val source = {id = id, path = path, digest = digest}
             in
-              if match_file store source then NONE else SOME (store, source)
+              (store, {id = id, path = path, digest = digest})
             end
     (* The caller holds STORE's writer lock. *)
     fun install_modules store sources =
@@ -334,6 +333,8 @@ fun restore_modules remote stop loaded modules =
          before remove_staging ())
         handle e => (remove_staging (); raise e)
       end
+    (* Eviction may replace STORE until its writer lock is held, so the
+       locked pass checks all of SOURCES again. *)
     fun restore_store store sources =
       (stop ();
        if LocalCache.with_module_store_writer store
@@ -343,9 +344,15 @@ fun restore_modules remote stop loaded modules =
        then ()
        else (OS.Process.sleep (Time.fromMilliseconds 50); restore_store store sources))
     fun restore_stores [] = ()
-      | restore_stores (missing as (store, _) :: _) =
-          let val (here, rest) = List.partition (fn (other, _) => other = store) missing
-          in restore_store store (map #2 here); restore_stores rest end
-  in (restore_stores (List.mapPartial unstored loaded); true) handle Missing => (stop (); false) end
+      | restore_stores (wanted as (store, _) :: _) =
+          let
+            val (here, rest) = List.partition (fn (other, _) => other = store) wanted
+            val sources = map #2 here
+          in
+            if null (List.filter (not o match_file store) sources) then ()
+            else restore_store store sources;
+            restore_stores rest
+          end
+  in (restore_stores (map located loaded); true) handle Missing => (stop (); false) end
 
 end

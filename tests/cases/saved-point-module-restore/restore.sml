@@ -18,10 +18,11 @@ fun store_dir store = OS.Path.concat (Base.module_stores (), store);
 
 fun theory_module store name : theory_module =
   let
-    val id = String.substring (HolbuildHash.string_sha256 name, 0, 8)
+    val label = store ^ "/" ^ name
+    val id = String.substring (HolbuildHash.string_sha256 label, 0, 8)
     (* A Poly/ML module header up to the module's ID. *)
     val bytes =
-      "POLYMODU\004\000\000\000\104\000\000\000" ^ CharVector.tabulate (20, fn _ => #"\000") ^ id ^ name
+      "POLYMODU\004\000\000\000\104\000\000\000" ^ CharVector.tabulate (20, fn _ => #"\000") ^ id ^ label
     val digest = HolbuildHash.string_sha256 bytes
     val file = name ^ "-" ^ String.substring (digest, 0, 40) ^ ".pmo"
   in {id = id, path = OS.Path.concat (store_dir store, file), digest = digest, bytes = bytes} end;
@@ -118,6 +119,36 @@ val stale = theory_module "stale" "stale";
 val _ = (publish stale; Base.ensure_dir (store_dir "stale"); write (#path stale) "another module");
 val _ = check "a mismatched module was not replaced" (unstopped [stale] andalso installed stale);
 val _ = no_staging "stale";
+
+(* Runs DURING while holding STORE's writer lock, once the restore of WANTED
+   has made its first check and is retrying the lock, asking stop each time. *)
+fun while_locked store wanted during =
+  let
+    val asked = ref 0
+    val _ = Base.ensure_dir (store_dir store)
+    val result =
+      HolbuildCache.with_module_store_writer (store_dir store)
+        {busy = fn () => raise Fail (store ^ " is locked"),
+         held = fn _ =>
+           let val result = background (fn () => restore (fn () => asked := !asked + 1) wanted)
+           in await "restore waiting for the lock" (fn () => !asked > 20); during (); result end}
+  in returned "restore after the lock" result end;
+
+val raced = theory_module "raced" "raced";
+val _ = publish raced;
+val _ = check "a module stored by another writer was downloaded"
+  (while_locked "raced" [raced] (fn () => (write (#path raced) (#bytes raced); OS.FileSys.remove (blob raced))));
+val _ = no_staging "raced";
+
+(* Eviction after the first check takes the module that was there too. *)
+val lost = theory_module "retired" "lost";
+val kept = theory_module "retired" "kept";
+val _ = (List.app publish [lost, kept]; Base.ensure_dir (store_dir "retired"); write (#path kept) (#bytes kept));
+val _ = check "a restore into an evicted store failed"
+  (while_locked "retired" [lost, kept] (fn () =>
+     OS.FileSys.rename {old = store_dir "retired", new = store_dir "retired.evicted"}));
+val _ = check "an evicted store lost a module" (List.all installed [lost, kept]);
+val _ = no_staging "retired";
 
 (* A stop during the downloads wins over a missing blob. *)
 exception Stopped;
