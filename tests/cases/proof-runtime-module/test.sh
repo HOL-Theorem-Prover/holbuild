@@ -160,12 +160,11 @@ fun save_and_count n =
   (HolbuildProbePoints.record_save (fn () =>
      PolyML.SaveState.saveChild ("$tmpdir/records.save", length (PolyML.SaveState.showHierarchy ())));
    HolbuildProbePoints.execution_count := n);
-val _ = HolbuildProbePoints.declaration := SOME {start = 0, boundary = 1, began = Time.now ()};
-val _ = HolbuildProbePoints.saving_time := Time.zeroTime;
+val _ = HolbuildProbePoints.begin_declaration 0 1;
 val _ = save_and_count 7;
 val _ = if !HolbuildProbePoints.execution_count = 7 andalso Time.> (!HolbuildProbePoints.saving_time, Time.zeroTime)
         then () else raise Fail "the runtime lost what it recorded after its first save";
-val _ = HolbuildProbePoints.declaration := NONE;
+val _ = HolbuildProbePoints.end_declaration ();
 
 Theorem records_true:
   T
