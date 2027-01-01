@@ -35,7 +35,8 @@ def invoke(script, *args, enabled=True, driver=binary, pause=None, trace=None, r
     env.pop(flag, None)
     if enabled:
         env[flag] = "1"
-    if args and args[0] == "build":
+    is_build = args[:1] == ("build",)
+    if is_build:
         command = [driver, "--json", "build", "--force=theory", *args[1:], "ATheory"]
     else:
         plan = load_plan(subprocess.check_output([driver, "plan", "--json", "ATheory"], env=env))
@@ -68,10 +69,7 @@ def invoke(script, *args, enabled=True, driver=binary, pause=None, trace=None, r
     result = subprocess.run(command, env=env, text=True, capture_output=True, timeout=90)
     assert result.returncode == 1, (command, result.stderr, result.stdout[-2000:])
     if raw is not None:
-        if args and args[0] == "build":
-            raw.append(build_bytes(result.stdout))
-        else:
-            raw.extend(diagnostics(result.stdout))
+        raw.extend([build_bytes(result.stdout)] if is_build else diagnostics(result.stdout))
     return [json.loads(line) for line in result.stdout.splitlines()]
 
 
