@@ -504,7 +504,7 @@ struct
     in List.app verify (#input_digests descriptor) end
 
   fun validate_inputs (descriptor : t) tc =
-    if Base.exact_toolchain_key tc <> #exact_toolchain descriptor orelse
+    if HolbuildToolchain.action_toolchain_key tc Base.exact_toolchain_key <> #toolchain_key descriptor orelse
        Proof.heap_runtime_identity () <> #heap_runtime descriptor then raise Invalid "theory descriptor toolchain changed"
     else verify_inputs #from descriptor
 
