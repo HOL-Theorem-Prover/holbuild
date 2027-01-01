@@ -622,7 +622,7 @@ SML
 build_resumed publisher 0 built 'CONJ_TAC >> ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH' 'ACCEPT_TAC TRUTH'
 rm -rf "$tmpdir/worker-resumed/checkpoints" "$tmpdir/worker-resumed/checkpoint-store"
 build_resumed resumed 0 built 'CONJ_TAC >> ACCEPT_TAC TRUTH' 'ACCEPT_TAC TRUTH'
-require_grep '^holbuild shared-heap lookup .* result=hit$' <(log_of resumed)
+require_grep '^holbuild shared-heap lookup .* result=hit$' "$tmpdir/resumed.log"
 build_resumed resumed 1 failed 'CONJ_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH' 'FAIL_TAC "last"'
 [[ $(exec_action_phase_ms resumed resctxn) == 1 ]]
 
