@@ -3,12 +3,16 @@
 structure HolbuildReportedPoints :
 sig
   (* The run executed the script up to byte COVERED. HOLES are its hole
-     handle lines and FAILED names the states it saved at failed steps. *)
-  type t = {covered : int, holes : string list, failed : string list}
+     handle lines and FAILED names the states it saved at failed steps.
+     CONTEXTS are the ids of the contexts marked builds saved: only they are
+     resumed, since other writers of the index (edit checks, calls) may have
+     saved theirs after a state made with inputs the keys omit. *)
+  type t = {covered : int, holes : string list, failed : string list, contexts : string list}
 
-  val of_run : {handles : string list, resumed_at : int,
+  val of_run : {handles : string list, resumed_at : int, contexts : string list,
                 declarations : HolbuildStatus.declaration_timing list} -> t
-  val allows_context : t -> int -> bool
+  val saved_context : t -> string -> bool
+  val allows_context : t -> {boundary : int, id : string} -> bool
   val allows_failed_step : t -> {start : int, reference : string} -> bool
   (* The holes of the declarations before byte OFFSET, with FIELDS replaced
      (an empty one is dropped), and the states they name. *)
@@ -19,7 +23,7 @@ struct
 structure Actions = HolbuildBuildExecTheoryActions
 structure KV = HolbuildKVCodec
 
-type t = {covered : int, holes : string list, failed : string list}
+type t = {covered : int, holes : string list, failed : string list, contexts : string list}
 
 val fields = String.fields (fn c => c = #"\t")
 fun field name line = KV.find name (fields line)
@@ -28,7 +32,7 @@ fun hole line = field "kind" line = SOME "hole"
 fun saved line = field "state" line = SOME "saved"
 val reference = Actions.probe_generation_reference o fields
 
-fun of_run {handles, resumed_at, declarations : HolbuildStatus.declaration_timing list} =
+fun of_run {handles, resumed_at, contexts, declarations : HolbuildStatus.declaration_timing list} =
   let
     (* A scan goes on past the declaration that failed. *)
     val stops =
@@ -40,10 +44,14 @@ fun of_run {handles, resumed_at, declarations : HolbuildStatus.declaration_timin
         | first :: rest => List.foldl Int.min first rest
   in
     {covered = covered, holes = List.filter hole handles,
-     failed = map reference (List.filter (fn line => saved line andalso not (hole line)) handles)}
+     failed = map reference (List.filter (fn line => saved line andalso not (hole line)) handles),
+     contexts = contexts}
   end
 
-fun allows_context ({covered, ...} : t) boundary = boundary <= covered
+fun saved_context ({contexts, ...} : t) id = List.exists (fn saved => saved = id) contexts
+
+fun allows_context (report as {covered, ...} : t) {boundary, id} =
+  boundary <= covered andalso saved_context report id
 
 (* A resumed proof does not run the steps before its failed one. *)
 fun allows_failed_step ({holes, failed, ...} : t) {start, reference} =

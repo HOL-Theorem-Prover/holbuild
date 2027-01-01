@@ -228,6 +228,19 @@ fun publish_before tc ({store, action, source_hash, ...} : Replay.staged)
     Option.app (fn send => send check lines) share
   end
 
+(* A record without its inputs can't show that it had none of the excluded ones. *)
+fun plain_record source (record : Checked.record) =
+  let
+    fun plain inputs =
+      let
+        val {spec, ...} = Checked.assemble inputs
+          {source_hash = #source_hash record, source_size = Position.fromInt (size source)}
+        val header = #1 (Substring.position "\naction-text\n" (Substring.full spec))
+        fun excluded line = List.exists (fn prefix => String.isPrefix prefix line)
+          ["option scratch-input=", "option tool-cache=", "file input ", "output extra "]
+      in not (List.exists excluded (HolbuildKVCodec.lines (Substring.string header))) end
+  in Option.getOpt (Option.map plain (#inputs record), false) end
+
 fun with_source check remote tc {spec = text, attempt, checkout, file, deps, parents, locations, placeholders, statement, save_points, before_saves} dir launch =
   let
     val root = Path.concat (dir, "action")
@@ -301,7 +314,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
           {directory = directory, locations = locations, placeholders = placeholders,
            statement = fn () => statement_file remote directory statement,
            save_points = save_points, save_before = save_before,
-           may_save = fn NONE => true | SOME record => Checked.plain_inputs (#inputs record),
+           may_save = fn NONE => true | SOME record => plain_record source record,
            from_start = from_start, kept = kept} run
       end
     fun remove path = TC.time_phase "call-remove" (fn () => HolbuildRemoveTree.remove_untrusted path)

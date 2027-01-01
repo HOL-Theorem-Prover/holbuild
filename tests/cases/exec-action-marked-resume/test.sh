@@ -62,14 +62,27 @@ QED
 SML
 }
 
+# request NAME [ACTION_SPEC_OPTION...]: the marked request for the script as it is.
+request() {
+  local name=$1
+  shift
+  exec_action_client action-spec --upload --probes-may-follow "$@" ResumeTheory > "$tmpdir/$name.batch"
+}
+
+# run_request NAME WORKER CHECKOUT REQUEST
+run_request() {
+  local name=$1 worker=$2 checkout=$3 batch=$4
+  HOLBUILD_PROBE_LEASE=31fae0b5-7beb-4730-a417-65d837036cac \
+    run_exec_action_worker "$name" "$tmpdir/worker-$worker" \
+      "$(action_field "$tmpdir/$batch.batch" resume:ResumeTheory 4)" "$tmpdir/cwd-$worker" --checkout "$checkout" --share-heaps --scan-frames
+}
+
 # build NAME WORKER CHECKOUT [ACTION_SPEC_OPTION...]
 build() {
   local name=$1 worker=$2 checkout=$3
   shift 3
-  exec_action_client action-spec --upload --probes-may-follow "$@" ResumeTheory > "$tmpdir/$name.batch"
-  HOLBUILD_PROBE_LEASE=31fae0b5-7beb-4730-a417-65d837036cac \
-    run_exec_action_worker "$name" "$tmpdir/worker-$worker" \
-      "$(action_field "$tmpdir/$name.batch" resume:ResumeTheory 4)" "$tmpdir/cwd-$worker" --checkout "$checkout" --share-heaps --scan-frames
+  request "$name" "$@"
+  run_request "$name" "$worker" "$checkout" "$name"
 }
 
 # The points NAME reported, without what differs between two runs of one script.
@@ -206,3 +219,17 @@ echo input > "$tmpdir/scratch-input"
 check scratched built '' --scratch-input "$tmpdir/scratch-input" --force=theory
 check unscratched built '' --force=theory
 require_points unscratched hole/first_hole hole/last_hole
+
+# A cached result of a request with a scratch input keeps the states the
+# building run saved.
+write_script "$middle" "ALL_TAC >> ALL_TAC >> ALL_TAC >> $fixed"
+request scratch-hit --scratch-input "$tmpdir/scratch-input"
+request plain-hit
+run_request before-cached kept kept plain-hit
+expect_exec_action before-cached 0 "status=built"
+for hit in scratch-hit plain-hit; do
+  run_request "cached-$hit" kept kept "$hit"
+  expect_exec_action "cached-$hit" 0 "status=cached"
+done
+write_script "$middle" "ALL_TAC >> ALL_TAC >> ALL_TAC >> ALL_TAC >> $fixed"
+check after-cached built 'resfpn|resctxn' --force=theory

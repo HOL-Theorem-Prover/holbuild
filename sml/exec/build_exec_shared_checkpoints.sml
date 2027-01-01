@@ -484,9 +484,6 @@ sig
   val context_modules_available : string -> string -> state -> bool
   val assemble : inputs -> {source_hash : string, source_size : Position.int} ->
                  {input_key : string, action_text : string, spec : string}
-  (* True where the recorded inputs show a run without file or scratch inputs,
-     a tool cache or extra outputs. The saved-state keys cover none of those. *)
-  val plain_inputs : inputs option -> bool
   val with_record : slot -> (record -> 'a) -> 'a option
   val offer_preparation : slot -> {attempt : string, spec : string, generation : string} -> (string -> unit) -> unit
   val with_retained_paths : slot -> (string list -> 'a) -> 'a option
@@ -611,15 +608,6 @@ struct
                                                           source_hash = source_hash, source_size = source_size,
                                                           scratch_hashes = scratch_hashes}
     in {input_key = input_key, action_text = action_text, spec = spec} end
-
-  fun plain_inputs NONE = false
-    | plain_inputs (SOME inputs) =
-        let
-          val {spec, ...} = assemble inputs {source_hash = "", source_size = 0}
-          val header = #1 (Substring.position "\naction-text\n" (Substring.full spec))
-          fun excluded line = List.exists (fn prefix => String.isPrefix prefix line)
-            ["option scratch-input=", "option tool-cache=", "file input ", "output extra "]
-        in not (List.exists excluded (KV.lines (Substring.string header))) end
 
   fun row key fields = Protocol.join (key :: fields)
   fun rows key fields = map (fn field => row key [field]) fields
@@ -792,7 +780,8 @@ struct
                        kind "hole" (state SavedModules Hole),
               timed_out = values "timed-out",
               reported = Option.map (fn covered => {covered = number covered, holes = values "reported-hole",
-                                                    failed = values "reported-failed"})
+                                                    failed = values "reported-failed",
+                                                    contexts = values "reported-context"})
                            (field lines "reported-through")} : record)
       end) slot
 
@@ -976,8 +965,9 @@ struct
           state_lines @ map declaration_row declarations @ rev (!module_rows) @
           (case reported of
                NONE => []
-             | SOME {covered, holes, failed} =>
-                 ("reported-through=" ^ Int.toString covered) :: rows "reported-hole" holes @ rows "reported-failed" failed))
+             | SOME {covered, holes, failed, contexts} =>
+                 ("reported-through=" ^ Int.toString covered) :: rows "reported-hole" holes @ rows "reported-failed" failed @
+                 rows "reported-context" contexts))
     in write path index end
 
   val write_index = write_index_with HolbuildFileUtil.write_text_atomic
@@ -1108,7 +1098,8 @@ struct
             let
               fun usable (state : state) =
                 (case (resume_for, #reported prior) of
-                     (MarkedBuild _, SOME reported) => HolbuildReportedPoints.allows_context reported (#boundary state)
+                     (MarkedBuild _, SOME reported) =>
+                       HolbuildReportedPoints.allows_context reported {boundary = #boundary state, id = #id state}
                    | _ => true) andalso
                 parents_match (#parents state)
             in
@@ -1284,8 +1275,7 @@ struct
       fun replace () =
         Option.join (with_record slot (fn prior =>
           if #input_key prior <> #input_key spec orelse #deps_output_key prior <> deps_output_key orelse
-             not (matches_request prior heap_key (#runtime spec)) orelse
-             WorkerInputs.can_share_checked_preload spec andalso not (plain_inputs (#inputs prior)) then NONE
+             not (matches_request prior heap_key (#runtime spec)) then NONE
           else Option.mapPartial (fn previous => with_record_paths store prior (fn paths =>
             if List.all CheckpointStorage.file_exists paths then
               (write_index path generation
@@ -1368,11 +1358,13 @@ struct
                 if previous = family then keep_current ()
                 else (List.mapPartial (transfer copy_context) valid, List.mapPartial (transfer copy_point) prior_points)
               end)
-          (* A run without the inputs the keys omit takes no state made with them. *)
-          val usable = Option.mapPartial
-            (Option.filter (fn prior => plain_inputs (#inputs prior) orelse not (plain_inputs inputs))) previous
-          val (carried_contexts, carried_points) = Option.getOpt (Option.map carried usable, ([], []))
+          val (carried_contexts, carried_points) = Option.getOpt (Option.map carried previous, ([], []))
           val contexts = fresh @ carried_contexts
+          val prior_report = Option.mapPartial #reported previous
+          fun marked_saved ({id, ...} : state) =
+            case prior_report of
+                SOME report => HolbuildReportedPoints.saved_context report id
+              | NONE => false
           val points = points @ carried_points
           (* Proofs that timed out while a failed step's state is kept:
              with_resume does not start them there again. *)
@@ -1422,7 +1414,8 @@ struct
              preload_family = preload_family, contexts = contexts, points = points, timed_out = timed_out,
              prefix_complete = complete, declarations = prefix_rows @ declaration_rows,
              reported = Option.map (fn handles => HolbuildReportedPoints.of_run
-               {handles = handles, resumed_at = resume_before, declarations = declarations}) handles}
+               {handles = handles, resumed_at = resume_before, declarations = declarations,
+                contexts = map #id (fresh @ List.filter marked_saved carried_contexts)}) handles}
         in
           write_index path generation inputs record;
           TheoryActions.touch_dir directory;
