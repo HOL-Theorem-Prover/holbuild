@@ -516,19 +516,21 @@ struct
     else validate_inputs descriptor tc
 
   (* The input key of the descriptor at PATH, which must be this one with only
-     another script. *)
+     another script. Another build of the HOL may have planned it. *)
   fun confirmed_key ({text = old, action = {deps_key, ...}, ...} : t) {path, sha256, source_sha256} =
     let
-      val text = read_descriptor path
-      val input_key =
+      fun parse text =
         case Record.lines_fields text of
-            _ :: _ :: ("K" :: input_key :: _) :: _ => digest input_key
+            version :: ["T", toolchain_key, _, heap_runtime] :: (keys as "K" :: input_key :: _) :: rest =>
+              (digest input_key, version :: [toolchain_key, heap_runtime] :: keys :: rest)
           | _ => bad "keys"
-      val expected = rekey {input_key = input_key, deps_key = deps_key, source_sha256 = source_sha256,
-                            dependency_timeouts = NONE} old
+      val text = read_descriptor path
+      val (input_key, plan) = parse text
+      val (_, expected) = parse (rekey {input_key = input_key, deps_key = deps_key, source_sha256 = source_sha256,
+                                        dependency_timeouts = NONE} old)
     in
       if Hash.string_sha256 text <> sha256 then raise Invalid "theory descriptor digest mismatch"
-      else if text <> expected then raise Invalid "the new plan changes more than the script that this run read"
+      else if plan <> expected then raise Invalid "the new plan changes more than the script that this run read"
       else input_key
     end
 
