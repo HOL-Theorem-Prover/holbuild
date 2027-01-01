@@ -578,12 +578,11 @@ HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 HOLBUILD_PROBE_LEASE=$lease_config \
 expect_exec_action config 0 "status=built"
 require_grep '^config staged: true$' <(log_of config)
 
-# One host publishes the shared heap. Another restores it, then resumes, carries
-# one hole's handle and stops at a failing step.
-for name in publisher resumed; do
-  link_hol_toolchain_cache "$tmpdir/worker-$name"
-  mkdir -p "$tmpdir/cwd-$name"
-done
+# A worker publishes the shared heap and forgets its checkpoints: its next build
+# restores the heap. Then it resumes, carries one hole's handle and stops at a
+# failing step.
+link_hol_toolchain_cache "$tmpdir/worker-resumed"
+mkdir -p "$tmpdir/cwd-resumed"
 # build_resumed NAME CODE STATUS EDITED_PROOF LAST_STEP
 build_resumed() {
   cat > "$project/src/ResumedScript.sml" <<SML
@@ -617,12 +616,13 @@ SML
   exec_action_client action-spec --upload --probes-may-follow ResumedTheory > "$tmpdir/resumed.batch"
   spec_resumed=$(action_field "$tmpdir/resumed.batch" marked:ResumedTheory 4)
   HOLBUILD_PROBE_LEASE=91fae0b5-7beb-4730-a417-65d837036cac \
-    run_exec_action_worker "$1" "$tmpdir/worker-$1" "$spec_resumed" "$tmpdir/cwd-$1" --checkout kept --share-heaps
+    run_exec_action_worker "$1" "$tmpdir/worker-resumed" "$spec_resumed" "$tmpdir/cwd-resumed" --checkout kept --share-heaps
   expect_exec_action "$1" "$2" "status=$3"
 }
 build_resumed publisher 0 built 'CONJ_TAC >> ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH' 'ACCEPT_TAC TRUTH'
+rm -rf "$tmpdir/worker-resumed/checkpoints" "$tmpdir/worker-resumed/checkpoint-store"
 build_resumed resumed 0 built 'CONJ_TAC >> ACCEPT_TAC TRUTH' 'ACCEPT_TAC TRUTH'
-[[ $(exec_action_phase_ms resumed rsthitn) == 1 ]]
+require_grep '^holbuild shared-heap lookup .* result=hit$' <(log_of resumed)
 build_resumed resumed 1 failed 'CONJ_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH' 'FAIL_TAC "last"'
 [[ $(exec_action_phase_ms resumed resctxn) == 1 ]]
 
@@ -633,7 +633,7 @@ time PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
     "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" "$spec_retained" "$spec_passing" \
     "$spec_install_first" "$spec_overlap" "$spec_prepare" "$lease_prepare" "$spec_output" "$lease_output" "$spec_config" "$lease_config" "$spec_resumed" "$(block_of resumed)"
 discard_workers replay passing retained changed replaced-parent overlap before-scratch before-tool-cache \
-  before-extra-input before-extra-output prepare with-output config publisher resumed
+  before-extra-input before-extra-output prepare with-output config resumed
 cleanup_temp_dir "$use_call_cache" 0
 cleanup_temp_dir "$tmpdir/local-replay" 0
 
