@@ -255,7 +255,14 @@ Older coordinators may omit the timing fields during a rolling upgrade.
 An edit check streams an `edit-result` frame with its verdict. A
 `failed` verdict supplies `handles`, the ordinary marked probe-point lines,
 and `goal_log`, the ordinary goal report including its header and all rendered
-goals. An edit request with `goal_differences=true` shows later goals as
+goals. The enclosing follow frame can include `verdict_sent_unix_us`, a
+Unix microsecond timestamp taken when encoding that delivery. A delivery
+of the same verdict after reconnecting can have a different timestamp.
+When resident validation classifies manifest reads, the verdict's
+`statistics.manifest_rehashes` counts actual rehashes for a `missing` stamp,
+an `invalid` stamp or a `recent` manifest inside the validation race window.
+
+An edit request with `goal_differences=true` shows later goals as
 differences from the first, as with `build --goal-differences`. The field
 defaults to `false`. Goal differences require a seed from holbuild 0.15.90
 or later. An older seed returns `unavailable` for a goal-differences edit

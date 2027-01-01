@@ -43,6 +43,7 @@ from remote_exec.coordinator import (
     Cursor,
     CursorAck,
     EditCallReceipt,
+    FollowFrame,
     HostReport,
     PhaseReport,
     PinQuery,
@@ -175,6 +176,15 @@ def summary_line(counts: ResponseCounts, seconds: float, cpu_seconds: float) -> 
     per_request = f", {1000 * cpu_seconds / total:.1f} ms each" if total else ""
     responses = ", ".join(f"{method} {route} {status} {n}" for (method, route, status), n in counts.most_common())
     return f"{total} responses in {seconds:.0f} s, {cpu_seconds:.1f} CPU-s{per_request}: {responses}"
+
+
+def _encode_follow_line(line: FollowFrame | CallTail | None) -> str:
+    if line is None:
+        return "\n"
+    if isinstance(line, FollowFrame) and line.frame.kind == "edit-result":
+        timed = line.model_copy(update={"verdict_sent_unix_us": time.time_ns() // 1000})
+        return timed.model_dump_json() + "\n"
+    return line.model_dump_json(exclude={"verdict_sent_unix_us"}) + "\n"
 
 
 def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
@@ -610,9 +620,9 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
 
         async def lines() -> AsyncIterator[str]:
             async with contextlib.aclosing(stream):
-                yield "\n" if first is None else first.model_dump_json() + "\n"
+                yield _encode_follow_line(first)
                 async for line in stream:
-                    yield "\n" if line is None else line.model_dump_json() + "\n"
+                    yield _encode_follow_line(line)
 
         return StreamingResponse(lines(), media_type="application/x-ndjson")
 

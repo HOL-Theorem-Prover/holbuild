@@ -1513,6 +1513,7 @@ fun write_probe_config policy time_steps (action : Base.theory_action)
                        "family=" ^ family,
                        "scan_family=" ^ scan_family, "scan_started=" ^ scan_started,
                        "capture_probes=" ^ Bool.toString (ProofSetup.probe_points_enabled policy),
+                       "declaration_cpu=" ^ Bool.toString (ProofSetup.probe_points_enabled policy),
                        "file=" ^ source_hash, "deps=" ^ deps_key, "source_name_key=" ^ point_source_name_key action,
                        "runtime=" ^ ProofSetup.runtime_identity (), "inputs=" ^ probe_inputs,
                        "plumbing=" ^ String.concatWith "," plumbing,
@@ -1555,7 +1556,7 @@ exception RetryMissingLoad
 
 type verdict_event =
   {log : string, handles : string list, run_id : string, executions : string, parents : (string * string) list,
-   declaration_rows : string option,
+   declaration_rows : string option, declaration_cpu_rows : string option,
    failure : string option, scan : HolbuildStatus.scan_summary option,
    replay_timing_path : string, resumed_declaration : int option}
 (* With CONFIRM, HOL loads its saved state and waits before the script until
@@ -1708,10 +1709,11 @@ fun validate_attempt ({state, observer, log, declaration_path, ...} : verdict) p
     (Option.mapPartial #validate observer)
 
 fun report_verdict ({record, log, run_id, replay_timing_path, resumed_declaration, ...} : verdict)
-                   report ({handles, executions, declaration_rows} : RunLog.receipt) {parents, failure, scan} =
+                   report ({handles, executions, declaration_rows, declaration_cpu_rows} : RunLog.receipt)
+                   {parents, failure, scan} =
   report record
     {log = log, handles = handles, run_id = run_id, executions = executions,
-     declaration_rows = declaration_rows,
+     declaration_rows = declaration_rows, declaration_cpu_rows = declaration_cpu_rows,
      replay_timing_path = replay_timing_path, resumed_declaration = resumed_declaration,
      parents = parents, failure = failure, scan = scan}
 
@@ -2172,7 +2174,7 @@ fun prepare direct_resume
           val prefix_complete = #prefix_complete run_spec
           val timings =
             if resumed = 0 orelse not prefix_complete then timings
-            else ({start = resumed, boundary = resumed, elapsed_us = 0, finished = true}, true) :: timings
+            else ({start = resumed, boundary = resumed, elapsed_us = 0, finished = true, cpu = NONE}, true) :: timings
         in
           HolbuildStatus.preparation_declarations
             {generation = run_stamp (Time.now ()), prefix_complete = prefix_complete} (fn row => row) timings

@@ -74,7 +74,7 @@ struct
 
 type config = {points_dir : string, generations_dir : string, family : string, scan_family : string, scan_started : string,
                file_hash : string, source_name_key : string,
-               capture_probes : bool,
+               capture_probes : bool, declaration_cpu : bool,
                deps_key : string, runtime : string, generation : string, action : string, attempt : string, lease : string,
                proof_timeout : string, heavy_tactic_timeout : string, declaration_limit : int, replay_until : int option,
                standalone_failed_prefix_depth : int option, tactic_spans : (int, int * int) Binarymap.dict}
@@ -163,7 +163,7 @@ local
     (f () before abort_parents := NONE)
     handle e => (abort_parents := NONE; raise e)
 in
-val declaration = ref (NONE : {start : int, boundary : int, began : Time.time} option)
+val declaration = ref (NONE : {start : int, boundary : int, began : Time.time, cpu : Timer.cpu_timer option} option)
 val declaration_evidence_closed = ref false
 val declaration_evidence_bytes = ref 0
 val edit_replay = ref (NONE : int option, 0 : LargeInt.int)
@@ -212,6 +212,7 @@ fun load stage_dir =
       in
         SOME {points_dir = field "points_dir", generations_dir = field "generations_dir", family = field "family",
               capture_probes = valOf (Bool.fromString (field "capture_probes")),
+              declaration_cpu = List.exists (fn line => line = "declaration_cpu=true") lines,
               scan_family = field "scan_family", scan_started = field "scan_started",
               file_hash = field "file", deps_key = field "deps", runtime = field "runtime", source_name_key = field "source_name_key",
               generation = generation (field "inputs") (String.fields (fn c => c = #",") (field "plumbing")),
@@ -453,15 +454,35 @@ fun write_edit_replay () =
     | _ => ()
 
 fun begin_declaration start boundary =
-  (abort_parents := NONE;
-   declaration := SOME {start = start, boundary = boundary, began = Time.now ()};
-   saving_time := Time.zeroTime;
-   replay_at (Before start) NONE)
+  let
+    val cpu =
+      case !config_ref of
+          SOME {declaration_cpu = true, ...} => SOME (Timer.startCPUTimer ())
+        | _ => NONE
+  in
+    abort_parents := NONE;
+    declaration := SOME {start = start, boundary = boundary, began = Time.now (), cpu = cpu};
+    saving_time := Time.zeroTime;
+    replay_at (Before start) NONE
+  end
+
+fun declaration_cpu_fields NONE = []
+  | declaration_cpu_fields (SOME timer) =
+      let
+        val {nongc, gc} = Timer.checkCPUTimes timer
+        val gc_us = Time.toMicroseconds (Time.+ (#usr gc, #sys gc))
+        val cpu_us = Time.toMicroseconds (Time.+ (#usr nongc, #sys nongc)) + gc_us
+      in
+        if 0 <= gc_us andalso gc_us <= cpu_us then
+          [LargeInt.toString cpu_us, LargeInt.toString gc_us]
+        else []
+      end
+      handle Time.Time => []
 
 fun finish_declaration finished =
   case !declaration of
       NONE => ()
-    | SOME {start, boundary, began} =>
+    | SOME {start, boundary, began, cpu} =>
         let
           val elapsed = LargeInt.max (0, Time.toMicroseconds (Time.now ()) -
             Time.toMicroseconds began - Time.toMicroseconds (!saving_time))
@@ -474,7 +495,7 @@ fun finish_declaration finished =
                  else ()
              | NONE => ());
           declaration_row (fn () => ["declaration", Int.toString start, Int.toString boundary,
-                                     LargeInt.toString elapsed, Bool.toString finished]);
+                                     LargeInt.toString elapsed, Bool.toString finished] @ declaration_cpu_fields cpu);
           abort_parents := NONE;
           if finished then
             (declaration_row (fn () => "parents" :: Int.toString start :: parents ());

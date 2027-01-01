@@ -1206,7 +1206,7 @@ struct
   fun trace_declarations generation ({prefix_complete, declarations, ...} : record) =
     HolbuildStatus.preparation_declarations {generation = generation, prefix_complete = prefix_complete}
       (fn ({start, boundary, elapsed_us, finished, kept, ...} : declaration) =>
-        ({start = start, boundary = boundary, elapsed_us = elapsed_us, finished = finished}, kept)) declarations
+        ({start = start, boundary = boundary, elapsed_us = elapsed_us, finished = finished, cpu = NONE}, kept)) declarations
 
   fun accept_cached (slot as {store, path} : slot) {generation, deps_output_key, heap_key} spec_text
                     (spec : WorkerInputs.action_spec) =
@@ -1337,7 +1337,7 @@ struct
             then SOME (declaration (#start d) (#boundary d) (#elapsed_us d) (#finished d) (#prefix d) (#timing_complete d))
             else NONE)
             (ListPair.zipEq (prefix_rows, prefix_hashes))
-          val declaration_rows = ListPair.mapEq (fn ({start, boundary, elapsed_us, finished}, hash) =>
+          val declaration_rows = ListPair.mapEq (fn ({start, boundary, elapsed_us, finished, ...}, hash) =>
             declaration start boundary elapsed_us finished (prefix_key action hash)
               (prefix_complete orelse start <> resume_before))
             (declarations, declaration_hashes)

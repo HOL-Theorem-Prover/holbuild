@@ -60,8 +60,10 @@ def check_edit_timings(lines: list[str], attempt: str, *, refused: bool, retried
     assert [row.event for row in transport[:len(startup)]] == startup, timings
     assert all(row.event == "pull" for row in transport[len(startup):-1]), timings
     assert all(left.end_us <= right.start_us for left, right in zip(transport, transport[1:])), timings
+    ack, = (row for row in timings if row.event == "edit_build_ack")
+    assert transport[-2].end_us <= ack.start_us, timings
     if refused:
-        assert timings == transport, timings
+        assert [row for row in timings if row is not ack] == transport, timings
         return
     if release_verdict is not None:
         probe_copy = {"probe_state_remote", "probe_state_manifest"}
@@ -79,6 +81,9 @@ def check_edit_timings(lines: list[str], attempt: str, *, refused: bool, retried
         _, = (row for row in timings if row.event == "edit_spec_remote")
         return
     hydrate, = (row for row in timings if row.event == "hydrate")
+    gap, = (row for row in timings if row.event == "pull_to_first_hydrate")
+    assert transport[len(startup)].end_us <= gap.start_us, timings
+    assert gap.contains(ack) and gap.end_us <= hydrate.start_us, timings
     staged, = (row for row in timings if row.event == "hydblobs" and hydrate.contains(row))
     source, = (row for row in timings if row.event == "hydsource" and staged.contains(row))
     manifests, = (row for row in timings if row.event == "hydlibmanifests" and hydrate.contains(row))
@@ -125,14 +130,14 @@ def build(seed, cache="worker", expected=0, options=()):
             "--cache-limit-gb", "100", *options, expected=expected)
 
 
-def compare_declarations(result_path: Path, edit_block: str) -> DeclarationRun:
+def compare_declarations(result_path: Path, edit_block: str, cpu_block: str) -> DeclarationRun:
     fields = dict(line.split("=", 1) for line in result_path.read_text().splitlines() if "=" in line)
     log = (CAS / fields["log"].split()[0]).read_text()
     ordinary = DeclarationRun.from_log(log, run_id=fields["proof-attempt"])
-    edited = DeclarationRun.from_block(edit_block)
+    edited = DeclarationRun.from_block(edit_block, cpu_block=cpu_block)
     assert ordinary is not None and edited is not None, (ordinary, edited)
-    assert [replace(row, elapsed_us=0) for row in ordinary.timings] == [
-        replace(row, elapsed_us=0) for row in edited.timings
+    assert [replace(row, elapsed_us=0, cpu_us=None, gc_us=None) for row in ordinary.timings] == [
+        replace(row, elapsed_us=0, cpu_us=None, gc_us=None) for row in edited.timings
     ], (ordinary, edited)
     return edited
 
@@ -716,7 +721,9 @@ assert "truncated after 4095 bytes" in full_failure["goal_log"]
 assert len(full_failure["goal_log"].encode()) > 500
 assert full_failure["goal_log"].encode() == ordinary_multi[start_at:end_at]
 assert full_failure["handles"]
-failed_declarations = compare_declarations(multi_result, full_failure["declaration_rows"])
+failed_declarations = compare_declarations(
+    multi_result, full_failure["declaration_rows"], full_failure["declaration_cpu_rows"],
+)
 assert all(not row.restored for row in failed_declarations.timings)
 assert any(not row.finished and row.kind == "theorem" for row in failed_declarations.timings)
 assert deducted_script_time_us(failed_declarations.timings, 0) is None
@@ -833,10 +840,16 @@ def seed_conflicting_manifest(cache, action):
 # An old local entry under this key must not stand in for this edit's output.
 local_entry = seed_conflicting_manifest("worker", passing_spec.action)
 previous_manifest = local_entry.read_bytes()
+actions = ROOT / "worker" / "actions"
+a_stamp = actions / a.action / "manifest.stat-v1"
+c_stamp = actions / c.action / "manifest.stat-v1"
+a_stamp.unlink(missing_ok=True)
+c_stamp.write_text("damaged stamp\n")
 passed = edit(PASSED, Seed(failure["action"], b.spec), previous=below, check_failed_point_timing=True,
               without_shared_restore=True)
 assert passed["verdict"] == "passed", passed
 assert passed["statistics"]["executions"] == 1, passed
+assert passed["statistics"]["manifest_rehashes"] == {"missing": 1, "invalid": 1, "recent": 0}, passed
 assert [len(part) for part in passed["used_state"].split(".")] == [64, 64], passed
 assert passed["registered"] == {"input_key": passing_spec.action, "spec_sha256": passing_spec.spec}
 assert passed["publication"]["status"] == "ready", passed
@@ -850,11 +863,13 @@ ordinary = dict(line.split("=", 1) for line in ordinary_result.read_text().split
 assert json.loads(ordinary["outputs"]) == passed["publication"]["outputs"]
 assert ordinary["toolchain-exact"] == passed["publication"]["toolchain_exact"]
 assert passing_entry.is_file()
-passing_declarations = compare_declarations(ordinary_result, passed["declaration_rows"])
+passing_declarations = compare_declarations(ordinary_result, passed["declaration_rows"], passed["declaration_cpu_rows"])
 restored_theorem, = (row for row in passing_declarations.timings if row.name == "first")
 assert restored_theorem.restored and restored_theorem.finished
+assert restored_theorem.cpu_us is None and restored_theorem.gc_us is None
 checked_theorem, = (row for row in passing_declarations.timings if row.name == "edited")
 assert checked_theorem.finished and not checked_theorem.restored
+assert checked_theorem.cpu_us is not None and checked_theorem.gc_us is not None
 
 # Lose an unused dependency's signature after the proof passes. Publication
 # needs to install C, while the checked context must survive the refusal.

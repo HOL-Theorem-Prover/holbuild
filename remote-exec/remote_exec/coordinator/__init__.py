@@ -47,6 +47,7 @@ from .call_protocol import (
     Cursor,
     CursorAck,
     EditCallReceipt,
+    FollowFrame,
     PinQuery,
     PinRelease,
 )
@@ -130,6 +131,7 @@ __all__ = [
     "CallMetrics",
     "CallTail",
     "EditCallReceipt",
+    "FollowFrame",
     "read_call_receipt",
     "Collected",
     "Cursor",
