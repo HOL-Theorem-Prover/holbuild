@@ -1,0 +1,13 @@
+name: Start PostgreSQL
+description: Start a private PostgreSQL 17 database for CI.
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/pull-official-image
+      id: postgres-image
+      with:
+        image: postgres:17
+    - shell: bash
+      env:
+        POSTGRES_IMAGE: ${{ steps.postgres-image.outputs.image }}
+      run: bash "$GITHUB_ACTION_PATH/setup.sh" "$POSTGRES_IMAGE"

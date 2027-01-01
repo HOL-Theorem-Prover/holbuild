@@ -70,17 +70,11 @@ jobs:
   coordinator-liveness:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    services:
-      postgres:
-        image: public.ecr.aws/docker/library/postgres:17
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports: ['5432:5432']
-        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.release.tag_name || github.ref }}
+      - uses: ./.github/actions/setup-postgres
       - uses: astral-sh/setup-uv@v7
       - name: Bound coordinator HTTP liveness under 400 concurrent claimers
         working-directory: remote-exec

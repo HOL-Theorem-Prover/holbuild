@@ -20,15 +20,9 @@ jobs:
   test-checks:
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    services:
-      postgres:
-        image: public.ecr.aws/docker/library/postgres:17
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports: ['5432:5432']
-        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
     steps:
       - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-postgres
 
       - uses: astral-sh/setup-uv@v7
       - name: Check shell syntax and lint

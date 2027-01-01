@@ -2,11 +2,27 @@ name: remote-exec
 
 on:
   pull_request:
-    paths: ['remote-exec/**', '.githooks/pre-commit', '.pre-commit-config.yaml', '.github/workflows/remote-exec.yml', '.github/workflows/release.yml', 'Makefile']
+    paths:
+      - remote-exec/**
+      - .githooks/pre-commit
+      - .pre-commit-config.yaml
+      - .github/workflows/remote-exec.yml
+      - .github/workflows/release.yml
+      - .github/actions/pull-official-image/**
+      - .github/actions/setup-postgres/**
+      - Makefile
   merge_group:
   push:
     branches: [master]
-    paths: ['remote-exec/**', '.githooks/pre-commit', '.pre-commit-config.yaml', '.github/workflows/remote-exec.yml', '.github/workflows/release.yml', 'Makefile']
+    paths:
+      - remote-exec/**
+      - .githooks/pre-commit
+      - .pre-commit-config.yaml
+      - .github/workflows/remote-exec.yml
+      - .github/workflows/release.yml
+      - .github/actions/pull-official-image/**
+      - .github/actions/setup-postgres/**
+      - Makefile
   workflow_dispatch:
 
 concurrency:
@@ -24,18 +40,12 @@ jobs:
       fail-fast: false
       matrix:
         suite: [worker-queries, remaining]
-    services:
-      postgres:
-        image: public.ecr.aws/docker/library/postgres:17
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports: ['5432:5432']
-        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
     defaults:
       run:
         working-directory: remote-exec
     steps:
       - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-postgres
       - uses: astral-sh/setup-uv@v7
       - name: Worker and query tests
         if: matrix.suite == 'worker-queries'
@@ -73,20 +83,17 @@ jobs:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
-    services:
-      postgres:
-        image: public.ecr.aws/docker/library/postgres:17
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports: ['5432:5432']
-        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
     steps:
       - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-postgres
+      - uses: ./.github/actions/pull-official-image
+        id: python-image
+        with:
+          image: python:3.14-slim-trixie
       - name: Build the image
-        run: >-
-          docker build
-          --build-arg PYTHON_IMAGE=public.ecr.aws/docker/library/python:3.14-slim-trixie
-          -t holbuild-remote-exec remote-exec
+        env:
+          PYTHON_IMAGE: ${{ steps.python-image.outputs.image }}
+        run: docker build --build-arg PYTHON_IMAGE="$PYTHON_IMAGE" -t holbuild-remote-exec remote-exec
       - name: Start the coordinator from the image
         run: |
           docker run --rm --network host -e REMOTE_EXEC_DATABASE_URL="$DATABASE_URL" holbuild-remote-exec migrate
@@ -127,10 +134,12 @@ jobs:
           bash remote-exec/tests/check-worker-layout.sh holbuild-remote-exec \
             "/opt/holbuild-releases/v$version/bin/holbuild" http://127.0.0.1:8090
       - name: Bake the latest release into the image and find it the way a worker does
+        env:
+          PYTHON_IMAGE: ${{ steps.python-image.outputs.image }}
         run: |
           version=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/v||' | sort -V | tail -n 1)
           docker build \
-            --build-arg PYTHON_IMAGE=public.ecr.aws/docker/library/python:3.14-slim-trixie \
+            --build-arg PYTHON_IMAGE="$PYTHON_IMAGE" \
             --build-arg HOLBUILD_VERSION="$version" -t holbuild-remote-exec-baked remote-exec
           docker run --rm holbuild-remote-exec-baked python3 -c '
           import sys
