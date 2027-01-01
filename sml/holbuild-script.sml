@@ -181,6 +181,7 @@ use "sml/exec/build_exec_worker_inputs.sml";
 use "sml/cache/cache_maintenance.sml";
 use "sml/exec/build_exec_worker_cache.sml";
 use "sml/exec/build_exec_worker_diagnostics.sml";
+use "sml/exec/reported_points.sml";
 use "sml/exec/build_exec_shared_checkpoints.sml";
 use "sml/exec/build_exec_worker_run.sml";
 use "sml/exec/local_run.sml";

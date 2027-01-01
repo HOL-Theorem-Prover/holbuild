@@ -1548,3 +1548,39 @@ def check_edit_cache_cap(seed: Seed) -> None:
 
 
 check_edit_cache_cap(b)
+
+
+def check_unmarked_states_not_resumed() -> None:
+    """A marked build carries an edit check's states but never resumes one: it may
+    follow a state made with a scratch input, which the keys omit."""
+    cache = "tainted"
+    scratch = ROOT / "tainted-input"
+    scratch.write_text("input\n")
+    first = PASSED + b"\n(* tainted *)\n"
+    # The edit check resumes before the changed proof and saves a state after it.
+    second = first.replace(b"ALL_TAC >> simp[]", b"ALL_TAC >> ALL_TAC >> simp[]")
+    assert second != first
+    third = second + b"(* third *)\n"
+
+    def spec(source, *options):
+        SCRIPT.write_bytes(source)
+        return action_specs("--probes-may-follow", *options, "BTheory")["editcheck:BTheory"]
+
+    # The edit check needs the dependency cone a plain marked build records.
+    build(spec(b"(* cone *)\n" + PASSED), cache)
+    seed = spec(first)
+    build(spec(first, "--force=theory", "--scratch-input", str(scratch)), cache)
+    checked = edit(second, seed, cache, previous=first, prepare=False)
+    assert checked["verdict"] == "passed" and checked["used_state"], checked
+    every_context = os.environ.pop("HOLBUILD_CHECKPOINT_EVERY_CONTEXT")
+    try:
+        # Saves no context of its own, so its record holds the edit check's.
+        build(spec(second, "--force=theory", "--checkpoint-seconds", "3600"), cache)
+    finally:
+        os.environ["HOLBUILD_CHECKPOINT_EVERY_CONTEXT"] = every_context
+    result = ROOT / "tainted.result"
+    build(spec(third, "--force=theory"), cache, options=("--result", str(result)))
+    assert "resctxn:" not in result.read_text(), result.read_text()
+
+
+check_unmarked_states_not_resumed()

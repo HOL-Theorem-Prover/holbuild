@@ -1259,7 +1259,8 @@ seed_log="$tmpdir/remote/cas/$(result_log_hash "$tmpdir/marked-seed.result")"
 
 extra_step='arm_goal_clock >> (fn g => (ignore (cheat g); ALL_TAC g)) >> ' write_marked_t 3 "marked early"
 export_t marked-early --probes-may-follow
-start marked-early a1 --last-host --inline-log
+# Its own checkout: a marked run that resumes has no failed prefix to publish.
+start marked-early a1 --last-host --inline-log --checkout marked-early
 pending marked-early
 failed marked-early "marked early"
 early_log="$tmpdir/remote/cas/$(result_log_hash "$tmpdir/marked-early.result")"

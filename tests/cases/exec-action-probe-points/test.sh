@@ -60,8 +60,6 @@ discard_workers() {
     cleanup_temp_dir "$tmpdir/cwd-$name" 0
   done
 }
-log_of() { cat "$tmpdir/remote/cas/$(result_log_hash "$tmpdir/$1.result")"; }
-block_of() { log_of "$1" | awk '/^holbuild probe-points:$/ {b = 1; buf = ""; next} /^holbuild probe-points-end$/ {if (b) last = buf; b = 0; next} b {buf = buf $0 "\n"} END {printf "%s", last}'; }
 point_generation() {
   block_of "$1" | awk -F '\t' -v kind="$2" '$0 ~ ("\tkind=" kind "\t") && /\tstate=saved\t/ {
     for (i = 1; i <= NF; i++) {
@@ -580,14 +578,62 @@ HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 HOLBUILD_PROBE_LEASE=$lease_config \
 expect_exec_action config 0 "status=built"
 require_grep '^config staged: true$' <(log_of config)
 
+# A worker publishes the shared heap and forgets its checkpoints: its next build
+# restores the heap. Then it resumes, carries one hole's handle and stops at a
+# failing step.
+link_hol_toolchain_cache "$tmpdir/worker-resumed"
+mkdir -p "$tmpdir/cwd-resumed"
+# build_resumed NAME CODE STATUS EDITED_PROOF LAST_STEP
+build_resumed() {
+  cat > "$project/src/ResumedScript.sml" <<SML
+Theory Resumed
+Ancestors bool
+
+Theorem holed:
+  p ==> p
+Proof
+  ALL_TAC >> cheat
+QED
+
+Theorem edited:
+  T /\\ T
+Proof
+  $4
+QED
+
+Theorem later:
+  q ==> q
+Proof
+  ALL_TAC >> cheat
+QED
+
+Theorem last:
+  r ==> r /\\ T
+Proof
+  STRIP_TAC >> CONJ_TAC >- FIRST_ASSUM ACCEPT_TAC >> $5
+QED
+SML
+  exec_action_client action-spec --upload --probes-may-follow ResumedTheory > "$tmpdir/resumed.batch"
+  spec_resumed=$(action_field "$tmpdir/resumed.batch" marked:ResumedTheory 4)
+  HOLBUILD_PROBE_LEASE=91fae0b5-7beb-4730-a417-65d837036cac \
+    run_exec_action_worker "$1" "$tmpdir/worker-resumed" "$spec_resumed" "$tmpdir/cwd-resumed" --checkout kept --share-heaps
+  expect_exec_action "$1" "$2" "status=$3"
+}
+build_resumed publisher 0 built 'CONJ_TAC >> ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH' 'ACCEPT_TAC TRUTH'
+rm -rf "$tmpdir/worker-resumed/checkpoints" "$tmpdir/worker-resumed/checkpoint-store"
+build_resumed resumed 0 built 'CONJ_TAC >> ACCEPT_TAC TRUTH' 'ACCEPT_TAC TRUTH'
+require_grep '^holbuild shared-heap lookup .* result=hit$' "$tmpdir/resumed.log"
+build_resumed resumed 1 failed 'CONJ_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH' 'FAIL_TAC "last"'
+[[ $(exec_action_phase_ms resumed resctxn) == 1 ]]
+
 use_call_cache=$tmpdir/call-worker
 link_hol_toolchain_cache "$use_call_cache"
 time PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
   timeout 300 python3 "$SCRIPT_DIR/check_calls.py" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$remote_url" "$tmpdir" \
     "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" "$spec_retained" "$spec_passing" \
-    "$spec_install_first" "$spec_overlap" "$spec_prepare" "$lease_prepare" "$spec_output" "$lease_output" "$spec_config" "$lease_config"
+    "$spec_install_first" "$spec_overlap" "$spec_prepare" "$lease_prepare" "$spec_output" "$lease_output" "$spec_config" "$lease_config" "$spec_resumed" "$(block_of resumed)"
 discard_workers replay passing retained changed replaced-parent overlap before-scratch before-tool-cache \
-  before-extra-input before-extra-output prepare with-output config
+  before-extra-input before-extra-output prepare with-output config resumed
 cleanup_temp_dir "$use_call_cache" 0
 cleanup_temp_dir "$tmpdir/local-replay" 0
 
@@ -986,6 +1032,8 @@ SML
 spec_check_only_failure=$(dependent_spec --checkpoint-seconds 0)
 publish_pause=$tmpdir/standalone-publish
 mkdir "$publish_pause"
+shared_states() { { grep -rEl '^holbuild-shared-(heap|checkpoint)-v1$' "$tmpdir/remote/ac" || true; } | LC_ALL=C sort; }
+shared_before=$(shared_states)
 (cd "$cwd" && HOLBUILD_TEST_PUBLISH_PAUSE=$publish_pause \
   exec_action_worker marked-check-only-failure "$cache" "$spec_check_only_failure" \
     --checkout parent-check --share-heaps --answer-before-upload) &
@@ -1017,7 +1065,7 @@ file_bytes=$(find "$file_family" "$preload" -type f ! -name '*.toolchain' -print
 standalone=$(grep -rl '^holbuild-shared-failed-prefix-v1$' "$tmpdir/remote/ac")
 diff -u <(printf '%s\n' leaf 'sidecar .meta' 'sidecar .ok' 'sidecar .prefix') \
   <(awk '/^blob=/ {if ($2 == "leaf") print $2; else print $2, $3}' "$standalone" | sort)
-[[ -z $(grep -rEl '^holbuild-shared-(heap|checkpoint)-v1$' "$tmpdir/remote/ac") ]]
+[[ $(shared_states) == "$shared_before" ]]
 
 # The host store only retains dependency heaps that match the preload capture.
 pause_failed_worker() {

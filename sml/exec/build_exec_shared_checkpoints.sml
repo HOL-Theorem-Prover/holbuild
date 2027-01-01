@@ -468,7 +468,8 @@ sig
                       finished : bool, kept : bool, timing_complete : bool}
   type record = {input_key : string, attempt : string, source_hash : string, family : string, inputs : inputs option, runtime : string,
                  deps_key : string, deps_output_key : string, heap_key : string option, preload_family : string option,
-                 prefix_complete : bool, declarations : declaration list, contexts : state list, points : state list, timed_out : string list}
+                 prefix_complete : bool, declarations : declaration list, contexts : state list, points : state list, timed_out : string list,
+                 reported : HolbuildReportedPoints.t option}
   type evidence
   val read_evidence : string -> evidence
   val cached_evidence : (string * string) list -> evidence
@@ -492,9 +493,15 @@ sig
   val select_context : slot -> record ->
     {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string,
      heap_key : string, declaration_ends : int list, requested_timeouts : ProofSetup.proof_timeouts} -> state option
+  datatype resume_for =
+    EditOf of string (* the source hash an edit check starts from *)
+    (* A marked build takes a state of any earlier script whose holes it can
+       report again, under FAMILY and HANDLE_FIELDS of its own. *)
+  | MarkedBuild of {family : string, publish_chain : string list -> string list, handle_fields : (string * string) list}
   type edit_state =
-    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, parents : (string * string) list, id : string}
-  val with_edit_resume : slot -> string ->
+    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, parents : (string * string) list,
+     id : string, preload_family : string option}
+  val with_resume : slot -> resume_for ->
     {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string, heap_key : string,
      declaration_ends : int list, requested_timeouts : ProofSetup.proof_timeouts,
      theorem_checkpoints : HolbuildTheoryCheckpoints.checkpoint list,
@@ -517,6 +524,7 @@ sig
                        action : Base.theory_action, publish_chain : string list -> string list, source : string, source_hash : string,
                        context_paths : {start : int, boundary : int, path : string} list,
                        resumed : TheoryActions.edit_resume option, resume_before : int, prefix_complete : bool, declaration_ends : int list,
+                       handles : string list option,
                        theorem_checkpoints : HolbuildTheoryCheckpoints.checkpoint list, evidence : evidence, points : state list,
                        timed_out : bool, deps_output_key : string, heap_key : string, timeouts : ProofSetup.proof_timeouts, preload_family : string option} -> bool
 end =
@@ -539,7 +547,8 @@ struct
                       finished : bool, kept : bool, timing_complete : bool}
   type record = {input_key : string, attempt : string, source_hash : string, family : string, inputs : inputs option, runtime : string,
                  deps_key : string, deps_output_key : string, heap_key : string option, preload_family : string option,
-                 prefix_complete : bool, declarations : declaration list, contexts : state list, points : state list, timed_out : string list}
+                 prefix_complete : bool, declarations : declaration list, contexts : state list, points : state list, timed_out : string list,
+                 reported : HolbuildReportedPoints.t option}
 
   fun with_slot cache checkout source f =
     let
@@ -769,7 +778,11 @@ struct
               points = kind "failed-step" (timed_state SavedModules FailedStep) @
                        kind "failed-point" (timed_state SavedModules FailedPoint) @
                        kind "hole" (state SavedModules Hole),
-              timed_out = values "timed-out"} : record)
+              timed_out = values "timed-out",
+              reported = Option.map (fn covered => {covered = number covered, holes = values "reported-hole",
+                                                    failed = values "reported-failed",
+                                                    contexts = values "reported-context"})
+                           (field lines "reported-through")} : record)
       end) slot
 
   fun with_record_family ({store, path} : slot) family f =
@@ -913,7 +926,7 @@ struct
 
   fun write_index_with write path generation inputs
       ({input_key, attempt, source_hash, family, runtime, deps_key, deps_output_key, heap_key, preload_family,
-        contexts, points, declarations, prefix_complete, timed_out, ...} : record) =
+        contexts, points, declarations, prefix_complete, timed_out, reported, ...} : record) =
     let
       fun declaration_row ({start, boundary, elapsed_us, finished, prefix, kept, ...} : declaration) =
         row "declaration" [Int.toString start, Int.toString boundary, prefix, LargeInt.toString elapsed_us,
@@ -949,7 +962,12 @@ struct
           (case heap_key of SOME heap => ["heap_key=" ^ heap] | NONE => []) @
           (case preload_family of SOME heap => ["preload_family=" ^ heap] | NONE => []) @
           ["runtime=" ^ runtime] @ rows "timed-out" timed_out @ getOpt (Option.map input_rows inputs, []) @
-          state_lines @ map declaration_row declarations @ rev (!module_rows))
+          state_lines @ map declaration_row declarations @ rev (!module_rows) @
+          (case reported of
+               NONE => []
+             | SOME {covered, holes, failed, contexts} =>
+                 ("reported-through=" ^ Int.toString covered) :: rows "reported-hole" holes @ rows "reported-failed" failed @
+                 rows "reported-context" contexts))
     in write path index end
 
   val write_index = write_index_with HolbuildFileUtil.write_text_atomic
@@ -1038,13 +1056,18 @@ struct
         end
     in List.mapPartial point handles @ map (fn (start, reference) => saved start reference false) continuations end
 
+  datatype resume_for =
+    EditOf of string
+  | MarkedBuild of {family : string, publish_chain : string list -> string list, handle_fields : (string * string) list}
+
   type edit_state =
-    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, parents : (string * string) list, id : string}
+    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, parents : (string * string) list,
+     id : string, preload_family : string option}
 
   fun timeout_hashes (checkpoints : HolbuildTheoryCheckpoints.checkpoint list) ({heavy, ...} : ProofSetup.proof_timeouts) start =
     map (ProofSetup.timeout_inputs_hash heavy) (List.filter (fn c => #theorem_start c = start) checkpoints)
 
-  fun with_edit_resume (slot as {store, ...} : slot) base
+  fun with_resume (slot as {store, ...} : slot) resume_for
         {action, source, first_changed, deps_output_key, heap_key, declaration_ends, requested_timeouts, theorem_checkpoints,
          parents_match} run =
     let
@@ -1052,28 +1075,51 @@ struct
         let
           val family = #family prior
           fun path sha = TheoryActions.store_path store family sha
+          (* The handle lines a run from byte OFFSET takes over, with their
+             states stored again as its own. *)
+          fun carried offset =
+            case (resume_for, #reported prior) of
+                (MarkedBuild {family = own, publish_chain, handle_fields}, SOME reported) =>
+                  let
+                    val {lines, states} =
+                      HolbuildReportedPoints.carry reported offset (("family", own) :: handle_fields)
+                    val _ = List.app (ignore o TheoryActions.carry_probe_generation store family own publish_chain) states
+                  in lines end
+              | _ => []
           fun resume_context (state as {boundary, files, parents, id, ...} : state) =
             let val {restored, deps_heap} = TheoryActions.checked_context_ancestry path files
-            in SOME ({resume = TheoryActions.CheckedContext {boundary = boundary, chain = restored, deps_heap = deps_heap},
-                      modules = state_modules state, parents = parents, id = id} : edit_state)
+            in SOME (boundary, fn reported =>
+                 {resume = TheoryActions.CheckedContext
+                    {boundary = boundary, chain = restored, deps_heap = deps_heap, reported = reported},
+                  modules = state_modules state, parents = parents, id = id,
+                  preload_family = #preload_family prior} : edit_state)
             end handle Base.Error _ => NONE
           fun context_resume () =
             let
-              val candidates = matching_contexts store prior
+              fun usable (state : state) =
+                (case (resume_for, #reported prior) of
+                     (MarkedBuild _, SOME reported) =>
+                       HolbuildReportedPoints.allows_context reported {boundary = #boundary state, id = #id state}
+                   | _ => true) andalso
+                parents_match (#parents state)
+            in
+              List.find usable (replay_contexts slot prior
                 {action = action, source = source, first_changed = first_changed, deps_output_key = deps_output_key,
-                 heap_key = heap_key, declaration_ends = declaration_ends, requested_timeouts = requested_timeouts}
-              fun deepest (state : state, best : state option) =
-                if #boundary state > getOpt (Option.map #boundary best, 0) andalso parents_match (#parents state)
-                then SOME state else best
-            in List.foldl deepest NONE candidates end
+                 heap_key = heap_key, declaration_ends = declaration_ends, requested_timeouts = requested_timeouts})
+            end
+          fun reports_all start reference =
+            case (resume_for, #reported prior) of
+                (MarkedBuild _, SOME reported) =>
+                  HolbuildReportedPoints.allows_failed_step reported {start = start, reference = reference}
+              | _ => true
           fun already_timed_out start =
             List.exists (fn hash => List.exists (fn timed_out => timed_out = hash) (#timed_out prior))
               (timeout_hashes theorem_checkpoints requested_timeouts start)
           fun failed_resume ({start, reference, kind, parents, ...} : state, best) =
             case kind of
                 FailedStep _ =>
-                  if start > first_changed orelse start < #1 best orelse not (parents_match parents) orelse
-                     already_timed_out start then best
+                  if start > first_changed orelse start < #1 best orelse not (reports_all start reference) orelse
+                     not (parents_match parents) orelse already_timed_out start then best
                   else
                     (let val {continuation_ok, timeouts, source_name_key, states, modules, parents} =
                            TheoryActions.probe_generation store family reference
@@ -1088,17 +1134,23 @@ struct
                               let
                                 val generation = TheoryActions.probe_generation_path store family reference
                                 val deps_heap = TheoryActions.restored_probe_deps_heap generation path states
-                              in (start, SOME {resume = TheoryActions.CheckedFailedPoint
-                                {start = start, chain = chain, deps_heap = deps_heap, timeouts = timeouts,
-                                 source_name_key = source_name_key, continuation_ok = ok},
-                               modules = modules, parents = parents, id = reference}) end
+                              in (start, SOME (start, fn reported =>
+                                {resume = TheoryActions.CheckedFailedPoint
+                                   {start = start, chain = chain, deps_heap = deps_heap, timeouts = timeouts,
+                                    source_name_key = source_name_key, continuation_ok = ok, reported = reported},
+                                 modules = modules, parents = parents, id = reference,
+                                 preload_family = #preload_family prior} : edit_state)) end
                             else best
                         | NONE => best
                     end handle CheckpointStorage.UnusableState _ => best
                              | IO.Io _ => best | OS.SysErr _ => best | Base.Error _ => best)
               | _ => best
+          val for_this_run =
+            case resume_for of
+                EditOf base => #source_hash prior = base
+              | MarkedBuild _ => isSome (#reported prior)
           fun select () =
-            if #source_hash prior <> base orelse #deps_key prior <> #deps_key action orelse
+            if not for_this_run orelse #deps_key prior <> #deps_key action orelse
                #deps_output_key prior <> deps_output_key orelse #heap_key prior <> SOME heap_key orelse
                #runtime prior <> ProofSetup.runtime_identity () then NONE
             else
@@ -1110,11 +1162,20 @@ struct
                     NONE => Option.mapPartial resume_context context
                   | point => point
               end
-        in run (select ()) end
+          fun taken (offset, take) =
+            SOME (take (carried offset))
+            handle CheckpointStorage.UnusableState _ => NONE
+                 | IO.Io _ => NONE | OS.SysErr _ => NONE | Base.Error _ => NONE
+        in run (Option.mapPartial taken (select ())) end
+      fun from_record () =
+        case Option.mapPartial (fn prior => with_record_family slot (#family prior) (fn () => use prior)) (read slot) of
+            SOME result => result
+          | NONE => run NONE
     in
-      case Option.mapPartial (fn prior => with_record_family slot (#family prior) (fn () => use prior)) (read slot) of
-          SOME result => result
-        | NONE => run NONE
+      case resume_for of
+          (* The states carried over are stored before the run leases them. *)
+          MarkedBuild {family, ...} => CheckpointStorage.with_store_family_lease store family from_record
+        | EditOf _ => from_record ()
     end
 
   fun generation ({path, ...} : slot) = CheckpointStorage.checked_generation false (Path.dir path)
@@ -1173,7 +1234,7 @@ struct
              preload_family = #preload_family record, prefix_complete = #prefix_complete record,
              declarations = map kept declarations,
              contexts = retained :: List.filter (not o same_boundary) contexts, points = #points record,
-             timed_out = #timed_out record}
+             timed_out = #timed_out record, reported = #reported record}
           val marker = Path.concat (staging, "retain-" ^ Int.toString boundary)
           val pending_dir = Path.concat (Path.dir index, ".retain-" ^ HolbuildTempPath.suffix ())
           val pending = Path.mkAbsolute {path = Path.concat (pending_dir, "index"), relativeTo = OS.FileSys.getDir ()}
@@ -1230,7 +1291,7 @@ struct
 
   fun write (slot as {store, path} : slot)
             {generation, carry_previous, attempt, inputs, action : Base.theory_action, publish_chain, source, source_hash, context_paths, resumed,
-             resume_before, prefix_complete, declaration_ends, theorem_checkpoints, evidence : evidence, points,
+             resume_before, prefix_complete, declaration_ends, handles, theorem_checkpoints, evidence : evidence, points,
              timed_out, deps_output_key, heap_key, timeouts, preload_family} =
     let
       val family = TheoryActions.probe_family (#deps_key action) source_hash
@@ -1299,9 +1360,14 @@ struct
               end)
           val (carried_contexts, carried_points) = Option.getOpt (Option.map carried previous, ([], []))
           val contexts = fresh @ carried_contexts
+          val prior_report = Option.mapPartial #reported previous
+          fun marked_saved ({id, ...} : state) =
+            case prior_report of
+                SOME report => HolbuildReportedPoints.saved_context report id
+              | NONE => false
           val points = points @ carried_points
           (* Proofs that timed out while a failed step's state is kept:
-             with_edit_resume does not start them there again. *)
+             with_resume does not start them there again. *)
           val new_timeouts =
             if timed_out then
               List.concat (map (timeout_hashes theorem_checkpoints timeouts o #start) (List.filter (not o #finished) declarations))
@@ -1346,7 +1412,10 @@ struct
             {input_key = #input_key action, attempt = attempt, source_hash = source_hash, family = family, inputs = inputs, runtime = runtime,
              deps_key = #deps_key action, deps_output_key = deps_output_key, heap_key = SOME heap_key,
              preload_family = preload_family, contexts = contexts, points = points, timed_out = timed_out,
-             prefix_complete = complete, declarations = prefix_rows @ declaration_rows}
+             prefix_complete = complete, declarations = prefix_rows @ declaration_rows,
+             reported = Option.map (fn handles => HolbuildReportedPoints.of_run
+               {handles = handles, resumed_at = resume_before, declarations = declarations,
+                contexts = map #id (fresh @ List.filter marked_saved carried_contexts)}) handles}
         in
           write_index path generation inputs record;
           TheoryActions.touch_dir directory;

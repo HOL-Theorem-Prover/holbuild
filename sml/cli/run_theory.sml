@@ -401,7 +401,7 @@ local
                attempt = "", inputs = NONE, action = action, publish_chain = publish_chain,
                source = source, source_hash = source_hash, context_paths = context_paths,
                resumed = resumed, resume_before = resume_before, prefix_complete = prefix_complete,
-               declaration_ends = declaration_ends,
+               declaration_ends = declaration_ends, handles = NONE,
                theorem_checkpoints = theorem_checkpoints, evidence = evidence, points = points, timed_out = timed_out,
                deps_output_key = deps_output_key, heap_key = heap_key, timeouts = Proof.proof_timeouts policy,
                preload_family = NONE})
@@ -688,7 +688,7 @@ local
           fun build () =
             if Proof.checkpoint_enabled policy andalso (warm orelse isSome edit_base) then
               Checked.with_slot checkpoint_cache checkout identity (fn slot =>
-                Checked.with_edit_resume slot base
+                Checked.with_resume slot (Checked.EditOf base)
                   {action = action, source = source, first_changed = offset,
                    deps_output_key = deps_output_key, heap_key = checked_key, declaration_ends = declaration_ends,
                    requested_timeouts = Proof.proof_timeouts policy, theorem_checkpoints = theorem_checkpoints,
@@ -1485,7 +1485,7 @@ local
                (SOME base, SOME deps_key) =>
                  if Proof.checkpoint_enabled policy andalso Actions.checkpoint_source_reusable policy action then
                    Checked.with_slot checkpoint_cache checkout identity (fn slot =>
-                     Checked.with_edit_resume slot base
+                     Checked.with_resume slot (Checked.EditOf base)
                        {action = action, source = source, first_changed = getOpt (first_changed, size source),
                         deps_output_key = deps_key, heap_key = valOf checked_key,
                         declaration_ends = declaration_ends, requested_timeouts = Proof.proof_timeouts policy,
