@@ -43,6 +43,25 @@ fun annotation s ann =
    application, fall through to HOL's own rules at the original precedence.
    Marks are smpp actions, so a printer alternative that fails leaves no
    marks in the document. *)
+(* Poly/ML transfers a break's indentation to the next nested block.
+   A standalone zero-width marker before that block consumes the indent.
+   Put such markers inside the block, before its first printed character. *)
+fun keep_break_indent tree =
+  let
+    fun block leading (HOLPP.PrettyBlock (indent, consistent, context, items)) =
+          HOLPP.PrettyBlock (indent, consistent, context, children leading items)
+      | block _ item = item
+    and children leading [] = rev leading
+      | children leading ((item as HOLPP.PrettyStringWithWidth (s, width)) :: rest) =
+          if width = 0 andalso String.isPrefix "\000" s
+          then children (item :: leading) rest
+          else List.revAppend (leading, item :: children [] rest)
+      | children leading ((item as HOLPP.PrettyBlock _) :: rest) =
+          block leading item :: children [] rest
+      | children leading (item :: rest) =
+          List.revAppend (leading, item :: children [] rest)
+  in block [] tree end
+
 fun prepare (types, terms) mark exhausted =
   let
     val {add_break, add_newline, add_string, add_xstring, ustyle, ublock, extras} =
@@ -73,9 +92,10 @@ fun prepare (types, terms) mark exhausted =
     val pp = term_pp.pp_term grammar types backend
   in
     fn tm =>
-      if Term.is_var tm orelse Term.is_const tm then
-        Parse.mlower (smpp.>> (mark (Start tm), smpp.>> (pp tm, mark Stop)))
-      else Parse.mlower (pp tm)
+      keep_break_indent (Parse.mlower
+        (if Term.is_var tm orelse Term.is_const tm then
+           smpp.>> (mark (Start tm), smpp.>> (pp tm, mark Stop))
+         else pp tm))
   end
 
 fun spend budget n =

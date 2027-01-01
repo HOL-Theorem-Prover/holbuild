@@ -1717,23 +1717,47 @@ fun report_verdict ({record, log, run_id, replay_timing_path, resumed_declaratio
      replay_timing_path = replay_timing_path, resumed_declaration = resumed_declaration,
      parents = parents, failure = failure, scan = scan}
 
-fun report_primary_failure ({verdict = {observer, ...}, scan, failure_source, ...} : run_reports) timeout_marker =
-  Option.app (fn observe =>
-    observe (case Option.mapPartial FailureScan.primary scan of
-                 SOME row => SOME row
-               | NONE =>
-                   let val path = timeout_marker ^ ".proof-failure"
-                   in
-                     if not (Storage.file_exists path) then NONE
-                     else
-                       let val (row, _) = FailureScan.read_proof_failure failure_source path
-                       in
-                         if HolbuildMismatchReport.enabled () then SOME (FailureScan.with_notes
-                           (HolbuildMismatchNotes.read (path ^ "-hints")) 0 row)
-                         else SOME row
-                       end
-                   end))
+fun primary_failure ({scan, failure_source, ...} : run_reports) timeout_marker =
+  case Option.mapPartial FailureScan.primary scan of
+      SOME row => SOME row
+    | NONE =>
+        let val path = timeout_marker ^ ".proof-failure"
+        in
+          if not (Storage.file_exists path) then NONE
+          else
+            let val (row, _) = FailureScan.read_proof_failure failure_source path
+            in
+              if HolbuildStatus.collect_failure_notes () then SOME (FailureScan.with_notes
+                (HolbuildMismatchNotes.read (path ^ "-hints")) 0 row)
+              else SOME row
+            end
+        end
+
+fun report_primary_failure (reports as {verdict = {observer, ...}, ...} : run_reports) timeout_marker =
+  Option.app (fn observe => observe (primary_failure reports timeout_marker))
     (Option.mapPartial #proof_failure observer)
+
+fun build_failure_with_notes reports timeout_marker error =
+  if not (HolbuildStatus.build_failure_notes ()) then error
+  else
+    let
+      val primary = primary_failure reports timeout_marker
+        handle IO.Io _ => NONE | OS.SysErr _ => NONE | Base.Error _ => NONE
+    in
+      case primary of
+          SOME (row as {notes = _ :: _, ...}) =>
+            let
+              fun attach ({message, artifacts = {log, scan, ...}, confirmed} : HolbuildStatus.failure) =
+                Base.BuildFailure {message = message, confirmed = confirmed,
+                                   artifacts = {log = log, scan = scan, primary_failure = SOME row}}
+            in
+              case error of
+                  Base.BuildFailure failure => attach failure
+                | Base.Error msg => attach (HolbuildStatus.inferred_failure msg HolbuildStatus.no_debug_artifacts)
+                | _ => error
+            end
+        | _ => error
+    end
 
 fun emit_scan event observer fields =
   case observer of
@@ -1888,7 +1912,7 @@ fun checkpoint_failure_error
   in
     if continued then
       Base.BuildFailure (HolbuildStatus.inferred_failure detail
-        {log = #log (TheoryCache.captured_output_debug_artifacts failure_output), scan = summary})
+        {log = #log (TheoryCache.captured_output_debug_artifacts failure_output), scan = summary, primary_failure = NONE})
     else TheoryCache.error_with_captured_output detail failure_output
   end
 
@@ -1983,7 +2007,7 @@ fun prepare direct_resume
       else ()
     val _ = Base.remove_file timeout_marker
     val _ = Base.remove_file (timeout_marker ^ ".proof-failure")
-    val _ = if HolbuildMismatchReport.enabled () then Base.remove_file (timeout_marker ^ ".proof-failure-hints") else ()
+    val _ = if HolbuildStatus.collect_failure_notes () then Base.remove_file (timeout_marker ^ ".proof-failure-hints") else ()
     val _ = if scan_enabled then FailureScan.reset stage else ()
     val _ = if recording then (Base.remove_file script_active; Base.remove_file script_finished) else ()
     val probe_store = Storage.share_store (Base.checkpoint_cache_root ())
@@ -2474,7 +2498,7 @@ fun settle_failure
         SOME rejection => raise reject_checkpoint request policy checkpoint msg rejection
       | NONE =>
           let
-            val error = failure ()
+            val error = build_failure_with_notes reports timeout_marker (failure ())
             val _ = report_primary_failure reports timeout_marker
             val _ = if ProofSetup.probe_points_enabled policy andalso
                        (script_failed () orelse Storage.file_exists timeout_marker)

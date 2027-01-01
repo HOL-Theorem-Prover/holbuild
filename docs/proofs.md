@@ -83,6 +83,11 @@ goal in the report, and `HOLBUILD_FAILED_GOALS_LIMIT` for the list in
 `instrumented-failure.log`. `0` or `unlimited` removes the limit, up to 1 MiB and
 4 MiB. holbuild stops printing goals after five seconds.
 
+Local text builds add a `note:` line when terms in a failed goal print alike
+but differ in type or constant, or when a type variable is hidden. The scan
+uses the displayed goal and spends up to half a second per HOL process.
+Notes from later failures appear below their own failure rows.
+
 ### Finding more than one failure
 
 A build normally stops at a theory's first failed proof. With

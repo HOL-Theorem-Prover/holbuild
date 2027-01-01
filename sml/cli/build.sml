@@ -658,6 +658,7 @@ fun run identity_prefix toolchain cli_jobs args =
                           priority = priority, batch_deadline = deadline, speculative_loading = speculative_loading,
                           probe = probe, resubmit_args = resubmit_args, wait_for_heaps = !wait_for_heaps}
             end
+    val _ = HolbuildStatus.enable_build_failure_notes ()
     val tc = toolchain ()
   in
     if watch then build_watch tc cli_jobs parsed

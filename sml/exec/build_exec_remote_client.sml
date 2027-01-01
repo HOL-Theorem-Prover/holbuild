@@ -101,7 +101,7 @@ fun remote_proof_error policy scan_log (action : Base.theory_action) log
                     val message = message ^ (if HolbuildStatus.json_mode () then "" else HolbuildStatus.scan_summary_text summary)
                   in
                     Base.BuildFailure (HolbuildStatus.inferred_failure message
-                      {log = #log (TheoryCache.captured_output_debug_artifacts output), scan = summary})
+                      {log = #log (TheoryCache.captured_output_debug_artifacts output), scan = summary, primary_failure = NONE})
                   end
           end
   end

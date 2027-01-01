@@ -81,6 +81,21 @@ val succ = ``SUC n``;
 val pred = ``PRE n``;
 val g : goal = ([], mk_eq (succ, pred));
 val _ = check "two constants" ["g n", "SUC", "PRE"] g;
+
+val argument = mk_var (String.implode (List.tabulate (60, fn _ => #"n")), numSyntax.num);
+val lhs = mk_comb (Term.rator succ, argument);
+val rhs = mk_comb (Term.rator pred, argument);
+val long_equality = mk_eq (lhs, rhs);
+fun indent_nested _ _ sysprint (pp : term_pp_types.ppstream_funs) gravs depth tm =
+  smpp.>> (#add_string pp (String.implode (List.tabulate (90, fn _ => #"x"))),
+    smpp.>> (#add_break pp (1, 2),
+      sysprint {gravs = gravs, binderp = false, depth = depth} (rand tm)));
+val pretty_goal : goal = ([], boolSyntax.mk_neg long_equality);
+val pattern = boolSyntax.mk_neg (mk_eq (mk_var ("x", numSyntax.num), mk_var ("y", numSyntax.num)));
+val _ = Parse.temp_add_user_printer ("test nested indentation", pattern, indent_nested);
+val _ = check "nested break indentation" ["SUC", "PRE"] pretty_goal;
+val _ = Parse.temp_remove_user_printer ("test nested indentation", pattern);
+
 val _ = check "LET fallback" ["g n", "SUC", "PRE"] ([``bool$LET (h:num -> bool) 0``], #2 g);
 val nested = scan [display ([``!x:num. I x = x``], ``!x:bool. I x = x``)];
 val _ = require "outermost only" (length nested = 1);

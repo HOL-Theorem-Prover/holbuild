@@ -83,7 +83,7 @@ fun cleanup_command_output output =
   if HolbuildStatus.json_mode () andalso not (retain_debug_artifacts ()) then File.remove_file output else ()
 
 fun command_debug_artifacts output =
-  if retain_debug_artifacts () andalso File.readable output then {log = SOME output, scan = NONE}
+  if retain_debug_artifacts () andalso File.readable output then {log = SOME output, scan = NONE, primary_failure = NONE}
   else HolbuildStatus.no_debug_artifacts
 
 fun dependency_result deps name =

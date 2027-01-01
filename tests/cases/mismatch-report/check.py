@@ -1,4 +1,4 @@
-"""Exercise the optional post-report hints through the machine interface."""
+"""Exercise post-report hints through the text and machine interfaces."""
 
 import hashlib
 import json
@@ -68,7 +68,10 @@ def invoke(script, *args, enabled=True, driver=binary, pause=None, trace=None, r
     result = subprocess.run(command, env=env, text=True, capture_output=True, timeout=90)
     assert result.returncode == 1, (command, result.stderr, result.stdout[-2000:])
     if raw is not None:
-        raw.extend(diagnostics(result.stdout))
+        if args and args[0] == "build":
+            raw.append(build_bytes(result.stdout))
+        else:
+            raw.extend(diagnostics(result.stdout))
     return [json.loads(line) for line in result.stdout.splitlines()]
 
 
@@ -179,15 +182,46 @@ def diagnostics(output):
             yield re.sub(rb'"(timestamp_us|elapsed_us)":\d+', rb'"\1":0', payload.encode())
 
 
+def build_bytes(output: str) -> bytes:
+    # The scan row includes the same two clocks as the JSON fields.
+    data = re.sub(rb'"(timestamp_us|elapsed_us|elapsed_ms)":\d+', rb'"\1":0', output.encode())
+    return re.sub(rb'(holbuild end failed tactic top input goal\\\\n\\t)\d+\\t\d+(?=\\t)',
+                  rb'\g<1>0\\t0', data)
+
+
 baseline = os.environ.get("HOLBUILD_COMPARE_MASTER", binary)
 for script, flags in ((step, []), (step, edit), (several, scan)):
-    for args in (flags, ["build", *(scan if flags == scan else [])]):
-        old, current_bytes = [], []
+    for args in (flags, ["build", "--skip-checkpoints", *(scan if flags == scan else [])]):
+        old: list[bytes] = []
+        current_bytes: list[bytes] = []
         invoke(script, *args, enabled=False, driver=baseline, raw=old)
         current = invoke(script, *args, enabled=False, raw=current_bytes)
         assert current_bytes and current_bytes == old, (args, old, current_bytes)
         assert all("notes" not in r for r in rows(current))
         assert "proof_failure" not in current[-1]
+
+
+def text_build(script: str, *args: str) -> str:
+    source.write_text(heading + script)
+    env = os.environ.copy()
+    env.pop(flag, None)
+    result = subprocess.run([binary, "build", "--force=theory", "--skip-checkpoints", *args, "ATheory"],
+                            env=env, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 1, result.stderr
+    return result.stderr
+
+
+def text_notes(output: str) -> list[str]:
+    return [line for line in output.splitlines() if line.startswith("note: ")]
+
+
+human = text_build(step)
+[note] = text_notes(human)
+assert "PRE" in note and "SUC" in note and human.index("g 0 = g 0") < human.index(note), human
+human_scan = text_build(several, *scan)
+primary, *later = human_scan.split("holbuild scanned failure:")
+assert text_notes(primary) == [note], human_scan
+assert len(later) == 2 and all(text_notes(row) == [note] for row in later), human_scan
 
 # HOL and the goal reporter both print the term before the scanner replays it.
 printer = r"""

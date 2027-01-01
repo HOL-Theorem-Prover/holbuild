@@ -275,6 +275,7 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
            then ["HOLBUILD_TIMING_SOURCE_LOADS=1", "HOLBUILD_SOURCE_LOAD_CONTEXT=" ^ load_context]
            else []) @
           (if missing_loads then [Base.report_missing_loads_env ^ "=1"] else []) @
+          (if HolbuildStatus.build_failure_notes () then ["HOLBUILD_INTERNAL_MISMATCH_HINTS=1"] else []) @
           failure_env
       in
         (if null tool_env then [] else "env" :: tool_env) @
@@ -559,7 +560,7 @@ fun captured_output_debug_artifacts output =
     HolbuildStatus.no_debug_artifacts
   else
     case output of
-        SOME (RetainedLog path) => {log = SOME path, scan = NONE}
+        SOME (RetainedLog path) => {log = SOME path, scan = NONE, primary_failure = NONE}
       | _ => HolbuildStatus.no_debug_artifacts
 
 fun error_with_captured_output message output =

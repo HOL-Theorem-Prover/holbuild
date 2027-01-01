@@ -215,7 +215,7 @@ fun finish_log (scan as {dir, first, timed_out, rows, summary, build_log, retain
              | NONE => primary_bytes
         end
       val failures =
-        if HolbuildMismatchReport.enabled () then
+        if HolbuildStatus.collect_failure_notes () then
           let
             val attach = HolbuildMismatchNotes.read (Path.concat (dir, "scan-hints"))
             fun add (row, (index, acc)) = (index - 1, with_notes attach index row :: acc)

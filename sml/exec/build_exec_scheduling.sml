@@ -269,7 +269,7 @@ fun raise_build_failures failures =
             name ^ ": " ^ #message failure) failures)
           val msg = Int.toString (length failures) ^ " build failures:\n\n" ^
                     combined details
-          val artifacts = {log = #log (#artifacts first), scan = NONE}
+          val artifacts = {log = #log (#artifacts first), scan = NONE, primary_failure = NONE}
           val confirmed =
             case List.mapPartial (Option.map #kind o #confirmed o #2) details of
                 [] => NONE

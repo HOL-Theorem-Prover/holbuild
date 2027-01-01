@@ -50,12 +50,8 @@ fun empty _ _ = []
 
 fun read path =
   let
-    fun load () =
-      let val notes = file path
-      in fn index => fn row => if index >= 64 orelse null notes then [] else verify notes index row end
-  in
-    if Report.enabled () then load () else empty
-  end
+    val notes = file path
+  in fn index => fn row => if index >= 64 orelse null notes then [] else verify notes index row end
   handle IO.Io _ => empty | OS.SysErr _ => empty
        | Subscript => empty | Option => empty
        | Overflow => empty | Damaged => empty
