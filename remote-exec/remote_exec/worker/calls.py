@@ -406,12 +406,14 @@ def _admit(
         bridge.answer()
         return None
     with CheckMemory(cooperate_dir).reserve(attempt=attempt_token, caller="call") as pending:
-        if pending.refusal is not None:
-            bridge.answer(False)
-            return None
-        pending.track(process)
-        bridge.answer()
-        return pending
+        if pending.refusal is None:
+            pending.track(process)
+    # The driver locks the directory as soon as it is answered, and waits a poll if it cannot.
+    if pending.refusal is not None:
+        bridge.answer(False)
+        return None
+    bridge.answer()
+    return pending
 
 
 def _serve_before(bridge: _Bridge, attempt: _Attempt, terminal: bytes) -> FinishOutcome | None:
