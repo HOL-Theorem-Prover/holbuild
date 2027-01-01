@@ -217,7 +217,7 @@ fun reap_adopted () =
              (* Between the scan and the signals, unreaped children still own their PIDs. *)
              (List.app (fn task => List.app (fn child => signal (P.K_PROC child) Posix.Signal.kill)
                                            (children task)) (Storage.children "/proc/self/task");
-              OS.Process.sleep poll;
+              OS.Process.sleep (Time.fromMilliseconds 1);
               wait ()))
       handle e as OS.SysErr (_, SOME error) => if error = Posix.Error.child then () else raise e
   in wait () end
@@ -264,6 +264,8 @@ fun serve stop dir channel deliver report report_error {fallback, refusal, place
       (validation : Replay.validation option) {retry_restore, loaded} oom_before admitted reap_writers (process, reap) =
   let
     val output_closed = ref false
+    val output_mutex = Mutex.mutex ()
+    val output_ended = ConditionVar.conditionVar ()
     val group = ref NONE
     val restored = ref false
     val interruptible = ref false
@@ -279,14 +281,20 @@ fun serve stop dir channel deliver report report_error {fallback, refusal, place
           group := Option.mapPartial parse (TextIO.inputLine input);
           ignore (TextIO.inputLine input)
         end handle IO.Io _ => ());
-       output_closed := true)
+       Mutex.lock output_mutex;
+       output_closed := true;
+       ConditionVar.signal output_ended;
+       Mutex.unlock output_mutex)
     fun signal_writers sigval =
       case !group of
           SOME pid => signal (P.K_GROUP pid) sigval
         | NONE => Group.kill_child sigval process
     fun settle until =
-      if !output_closed orelse Time.>= (Time.now (), until) then ()
-      else (OS.Process.sleep poll; settle until)
+      let
+        fun wait () =
+          if !output_closed orelse not (ConditionVar.waitUntil (output_ended, output_mutex, until)) then ()
+          else wait ()
+      in Mutex.lock output_mutex; wait (); Mutex.unlock output_mutex end
     fun reap_launch urgent =
       case !status of
           SOME exit => exit
