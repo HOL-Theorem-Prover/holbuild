@@ -1513,6 +1513,7 @@ fun write_probe_config policy time_steps (action : Base.theory_action)
                        "family=" ^ family,
                        "scan_family=" ^ scan_family, "scan_started=" ^ scan_started,
                        "capture_probes=" ^ Bool.toString (ProofSetup.probe_points_enabled policy),
+                       "declaration_cpu=" ^ Bool.toString (ProofSetup.probe_points_enabled policy),
                        "file=" ^ source_hash, "deps=" ^ deps_key, "source_name_key=" ^ point_source_name_key action,
                        "runtime=" ^ ProofSetup.runtime_identity (), "inputs=" ^ probe_inputs,
                        "plumbing=" ^ String.concatWith "," plumbing,
@@ -2172,7 +2173,7 @@ fun prepare direct_resume
           val prefix_complete = #prefix_complete run_spec
           val timings =
             if resumed = 0 orelse not prefix_complete then timings
-            else ({start = resumed, boundary = resumed, elapsed_us = 0, finished = true}, true) :: timings
+            else ({start = resumed, boundary = resumed, elapsed_us = 0, finished = true, cpu = NONE}, true) :: timings
         in
           HolbuildStatus.preparation_declarations
             {generation = run_stamp (Time.now ()), prefix_complete = prefix_complete} (fn row => row) timings

@@ -443,10 +443,19 @@ fun declaration_timings path allow_aborted parents =
     fun finished "true" = true
       | finished "false" = false
       | finished _ = raise invalid
+    fun cpu_times [] = NONE
+      | cpu_times [total, gc] =
+          let
+            val cpu_us = number LargeInt.fromString total
+            val gc_us = number LargeInt.fromString gc
+          in
+            if gc_us <= cpu_us then SOME (cpu_us, gc_us) else raise invalid
+          end
+      | cpu_times _ = raise invalid
     fun scan _ ["complete", ""] [] = SOME []
       | scan previous (row :: parent :: rest) acc =
           (case (fields row, fields parent) of
-               (["declaration", first, last, elapsed, state], "parents" :: owner :: names) =>
+               ("declaration" :: first :: last :: elapsed :: state :: clocks, "parents" :: owner :: names) =>
                  let
                    val start = number Int.fromString first
                    val boundary = number Int.fromString last
@@ -454,7 +463,8 @@ fun declaration_timings path allow_aborted parents =
                    val complete = finished state
                    val _ = if start < previous orelse start >= boundary orelse first <> owner then raise invalid else ()
                    val _ = parents (SOME start) names
-                   val acc = {start = start, boundary = boundary, elapsed_us = elapsed_us, finished = complete} :: acc
+                   val acc = {start = start, boundary = boundary, elapsed_us = elapsed_us,
+                              finished = complete, cpu = cpu_times clocks} :: acc
                  in
                    if allow_aborted andalso not complete andalso rest = [""] then SOME (rev acc)
                    else scan boundary rest acc

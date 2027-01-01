@@ -155,6 +155,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
     val first_changed = ref 0
     val edit_scan = ref NONE
     val edit_cone = ref NONE
+    val trace_edit = isSome edit andalso isSome (OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_TRACE")
+    val edit_source_pulled = ref (NONE : LargeInt.int option)
     fun cone_intersects (spec : Inputs.action_spec) keys =
       List.exists (fn {key, ...} => Binaryset.member (keys, key)) (#deps spec)
     fun require_edit_cone (Run.ConeRecorded hit) = hit
@@ -799,7 +801,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
           HolbuildCacheBackend.Conflict msg => Base.warn ("could not keep blob file " ^ file ^ ": " ^ msg)
         | _ => ()
     val hydrate_source = Option.map (fn ({file, source, ...} : Edit.request) => (file, source)) edit_request
-    val trace_edit = isSome edit andalso isSome (OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_TRACE")
+    fun trace_edit_phase event f = if trace_edit then Json.edit_check_timed event f else f ()
     fun trace_edit_result () = trace_edit andalso isSome (!edit_verdict)
     fun time_edit event f =
       if trace_edit_result () then Json.edit_check_timed event f else f ()
@@ -875,11 +877,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
               then raise Edit.Decline (Edit.StaleSeed, "the seed is for a different theory")
               else ()
           in spec end)
-        fun time_setup event f = if trace_edit then Json.edit_check_timed event f else f ()
-        val tc = time_setup "verified_toolchain" (fn () =>
+        val tc = trace_edit_phase "verified_toolchain" (fn () =>
           verified_toolchain (fn () => toolchain (#toolchain seed)) NONE
             (fn () => Inputs.action_text_value seed "toolchain") "edit seed")
-        val _ = time_setup "configure_analyser" (fn () =>
+        val _ = trace_edit_phase "configure_analyser" (fn () =>
           HolbuildDependencies.configure_analyser_for_holdir (#holdir tc))
         val identity = {package = #package seed, relative_path = #path (#source seed)}
         val source_file = Base.in_root root (Inputs.action_source_path (#package identity) (#relative_path identity))
@@ -891,7 +892,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
               handle HolbuildRemoteCache.Unavailable msg => raise Edit.Decline (Edit.SourceUnavailable, msg)
                    | Inputs.ActionFailed (_, msg) => raise Edit.Decline (Edit.SourceUnavailable, msg)
           in
-            (Json.edit_check_timed "pull" read before Base.remove_file file)
+            (Json.edit_check_timed "pull" read
+             before (if trace_edit andalso hash = #previous_source request then
+                       edit_source_pulled := SOME (Time.toMicroseconds (Time.now ())) else ())
+             before Base.remove_file file)
             handle e => (Base.remove_file file; raise e)
           end
         val previous = old_text (#previous_source request)
@@ -1149,8 +1153,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
             fun publish () = with_spec (fn blob =>
               require (HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.publish_hashed_blob remote blob)))
           in
-            emit "edit-build" ("{" ^ String.concatWith ","
-              [Json.json_string_field "input_key" (#input_key spec), Json.json_string_field "spec_sha256" hash] ^ "}");
+            trace_edit_phase "edit_build_ack" (fn () =>
+              emit "edit-build" ("{" ^ String.concatWith ","
+                [Json.json_string_field "input_key" (#input_key spec), Json.json_string_field "spec_sha256" hash] ^ "}"));
             store_edit_spec := store;
             publish_edit_spec := (fn () => time_edit "edit_spec_remote" publish)
           end) edit
@@ -1381,6 +1386,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                     in () end
                     handle _ => (discard_unselected states []; saved_preload := NONE))
             end
+        val _ = Option.app (fn pulled => Json.edit_check_timing "pull_to_first_hydrate" pulled)
+          (!edit_source_pulled)
         val light = trace_hydrate "hydrate" (fn () =>
           hydrate_phase (fn () => Inputs.hydrate_action_root (SOME cache_stats) remote hydrate_source root (!resident) spec
             (if light_hydrate andalso isSome known_cone then Inputs.LightKnown start_preload

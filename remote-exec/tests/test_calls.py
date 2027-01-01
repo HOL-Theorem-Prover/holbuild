@@ -597,8 +597,11 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(
     assert receipt["used_state"] == used_state
     assert receipt["answering_host"] == receipt["resumed_host"] == "saver"
     assert receipt["replay_seconds"] == 0.007
+    before_follow = time.time_ns() // 1000
     frames = await follow(http, call_id)
     assert frames[0]["frame"]["kind"] == "edit-result"
+    assert before_follow <= frames[0]["verdict_sent_unix_us"] <= time.time_ns() // 1000
+    assert "verdict_sent_unix_us" not in frames[-1]
     assert (await collect(http, call_id, frames[-1]["cursor"])).json()["collected"]
 
     wrong_theory = await http.post("/v1/calls", content=request(edited_action, attempt, theory="other"), headers=CLIENT)

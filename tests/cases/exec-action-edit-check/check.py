@@ -60,8 +60,10 @@ def check_edit_timings(lines: list[str], attempt: str, *, refused: bool, retried
     assert [row.event for row in transport[:len(startup)]] == startup, timings
     assert all(row.event == "pull" for row in transport[len(startup):-1]), timings
     assert all(left.end_us <= right.start_us for left, right in zip(transport, transport[1:])), timings
+    ack, = (row for row in timings if row.event == "edit_build_ack")
+    assert transport[-2].end_us <= ack.start_us, timings
     if refused:
-        assert timings == transport, timings
+        assert [row for row in timings if row is not ack] == transport, timings
         return
     if release_verdict is not None:
         probe_copy = {"probe_state_remote", "probe_state_manifest"}
@@ -79,6 +81,9 @@ def check_edit_timings(lines: list[str], attempt: str, *, refused: bool, retried
         _, = (row for row in timings if row.event == "edit_spec_remote")
         return
     hydrate, = (row for row in timings if row.event == "hydrate")
+    gap, = (row for row in timings if row.event == "pull_to_first_hydrate")
+    assert transport[len(startup)].end_us <= gap.start_us, timings
+    assert gap.contains(ack) and gap.end_us <= hydrate.start_us, timings
     staged, = (row for row in timings if row.event == "hydblobs" and hydrate.contains(row))
     source, = (row for row in timings if row.event == "hydsource" and staged.contains(row))
     manifests, = (row for row in timings if row.event == "hydlibmanifests" and hydrate.contains(row))
@@ -131,8 +136,8 @@ def compare_declarations(result_path: Path, edit_block: str) -> DeclarationRun:
     ordinary = DeclarationRun.from_log(log, run_id=fields["proof-attempt"])
     edited = DeclarationRun.from_block(edit_block)
     assert ordinary is not None and edited is not None, (ordinary, edited)
-    assert [replace(row, elapsed_us=0) for row in ordinary.timings] == [
-        replace(row, elapsed_us=0) for row in edited.timings
+    assert [replace(row, elapsed_us=0, cpu_us=None, gc_us=None) for row in ordinary.timings] == [
+        replace(row, elapsed_us=0, cpu_us=None, gc_us=None) for row in edited.timings
     ], (ordinary, edited)
     return edited
 
@@ -853,8 +858,10 @@ assert passing_entry.is_file()
 passing_declarations = compare_declarations(ordinary_result, passed["declaration_rows"])
 restored_theorem, = (row for row in passing_declarations.timings if row.name == "first")
 assert restored_theorem.restored and restored_theorem.finished
+assert restored_theorem.cpu_us is None and restored_theorem.gc_us is None
 checked_theorem, = (row for row in passing_declarations.timings if row.name == "edited")
 assert checked_theorem.finished and not checked_theorem.restored
+assert checked_theorem.cpu_us is not None and checked_theorem.gc_us is not None
 
 # Lose an unused dependency's signature after the proof passes. Publication
 # needs to install C, while the checked context must survive the refusal.

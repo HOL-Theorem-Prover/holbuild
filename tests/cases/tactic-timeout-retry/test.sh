@@ -139,11 +139,12 @@ declarations = DeclarationRun.from_log(log, run_id=run_id)
 assert declarations is not None
 theorem, = (row for row in declarations.timings if row.name == "rollback")
 assert theorem.kind == "theorem" and theorem.elapsed_us and theorem.finished
+assert theorem.cpu_us is not None and theorem.gc_us is not None
+assert 0 <= theorem.gc_us <= theorem.cpu_us
 assert deducted_script_time_us(declarations.timings, script.index(b"Theorem t:")) == 0
 assert DeclarationRun.from_log(log, run_id=run_id + "-other") is None
 assert DeclarationRun.from_log(log.replace("holbuild declaration-timings-end\n", ""), run_id=run_id) is None
-assert DeclarationRun.from_log(log.replace("\ttrue\nholbuild declaration-timings-end", "\tunknown\nholbuild declaration-timings-end"),
-                               run_id=run_id) is None
+assert DeclarationRun.from_log(log.replace("\ttrue\t", "\tunknown\t"), run_id=run_id) is None
 
 local = DeclarationTiming("local", "local@0", 0, 30, 100, True)
 termination = DeclarationTiming("definition-with-termination", "recursive", 30, 50, 100, True)

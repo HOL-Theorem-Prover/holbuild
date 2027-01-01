@@ -5,7 +5,8 @@ structure HolbuildStatus : sig
   type debug_artifacts = {log : string option, scan : scan_summary option}
   type failure = {message : string, artifacts : debug_artifacts,
                   confirmed : {kind : string, source_file : string option} option}
-  type declaration_timing = {start : int, boundary : int, elapsed_us : LargeInt.int, finished : bool}
+  type declaration_timing = {start : int, boundary : int, elapsed_us : LargeInt.int, finished : bool,
+                           cpu : (LargeInt.int * LargeInt.int) option}
   type node_identity = {key: string, label: string, source_path: string}
   datatype outcome = Built | Restored | RestoredRemote | UpToDate
   type t
@@ -699,7 +700,8 @@ fun edit_check_timed event f =
     (f () before record ()) handle e => (record (); raise e)
   end
 
-type declaration_timing = {start : int, boundary : int, elapsed_us : LargeInt.int, finished : bool}
+type declaration_timing = {start : int, boundary : int, elapsed_us : LargeInt.int, finished : bool,
+                           cpu : (LargeInt.int * LargeInt.int) option}
 
 fun preparation_declarations {generation, prefix_complete} timing declarations =
   if not (isSome (OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_TRACE")) then ()
@@ -707,7 +709,7 @@ fun preparation_declarations {generation, prefix_complete} timing declarations =
     let
       val now = Time.toMicroseconds (Time.now ())
       fun record event fields = preparation_record event (fn () => json_string_field "generation" generation :: fields ())
-      fun json ({start, boundary, elapsed_us, finished} : declaration_timing, kept) =
+      fun json ({start, boundary, elapsed_us, finished, ...} : declaration_timing, kept) =
         "{" ^ String.concatWith "," [json_int_field "start" start, json_int_field "end" boundary,
           "\"elapsed_us\":" ^ LargeInt.toString (LargeInt.max (0, elapsed_us)),
           json_bool_field "finished" finished, json_bool_field "kept" kept] ^ "}"

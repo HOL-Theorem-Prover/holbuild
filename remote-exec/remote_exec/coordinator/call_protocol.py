@@ -462,6 +462,7 @@ class FollowFrame(CursorAck):
     attempt_token: UUID
     seq: int
     frame: CallFrame
+    verdict_sent_unix_us: int | None = None
 
 
 type CallPhaseMilliseconds = Annotated[

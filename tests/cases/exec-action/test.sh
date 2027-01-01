@@ -698,9 +698,11 @@ ln "$stem_a.dat" "$tmpdir/a-held.dat"
 key_b=$(action_field "$tmpdir/batch.txt" worker:BTheory 2)
 manifest_a=$tmpdir/worker-c/actions/$key_a/manifest
 manifest_b=$tmpdir/worker-c/actions/$key_b/manifest
+rm -f -- "$manifest_a.stat-v1"
 sleep 1.1
 worker c "$spec_c"
 expect c 0
+require_grep '^phase-ms=.*hydrehashmissing:[1-9]' "$tmpdir/c.result"
 require_grep "$(sha256sum < "$manifest_b" | cut -d' ' -f1)$" "$manifest_b.stat-v1"
 require_grep "$(sha256sum < "$manifest_a" | cut -d' ' -f1)$" "$manifest_a.stat-v1"
 ln "$manifest_a.stat-v1" "$tmpdir/stats-held"
@@ -718,6 +720,11 @@ expect c 0
 [[ $(stat -c %i "$stem_a.dat") == "$inode_a" ]] || { echo "worker c installed A again on its recorded stat" >&2; exit 1; }
 grep -qE "^phase-ms=(.*,)?hydstatn:[1-9][0-9]*(,|\$)" "$tmpdir/c.result" || {
   echo "worker c hashed every manifest again despite its recorded stats:" >&2; cat "$tmpdir/c.result" >&2; exit 1; }
+printf 'damaged validation stamp\n' > "$manifest_a.stat-v1"
+worker c "$spec_a2"
+expect c 0
+require_grep '^phase-ms=.*hydrehashinvalid:[1-9]' "$tmpdir/c.result"
+[[ $(stat -c %i "$stem_a.dat") == "$inode_a" ]] || { echo "worker c installed A again after rehashing its manifest" >&2; exit 1; }
 printf '\n' >> "$manifest_a"
 worker c "$spec_a2"
 expect c 0

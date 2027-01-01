@@ -33,7 +33,7 @@ structure HolbuildProbePoints = HolbuildProofRuntime.HolbuildProbePoints;
 val _ = Theory.new_theory "declarationTiming";
 fun config limit : HolbuildProbePoints.config =
   {points_dir = ".", generations_dir = ".", family = "", scan_family = "", scan_started = "", file_hash = "", source_name_key = "",
-   capture_probes = true, deps_key = "", runtime = "", generation = "", action = "", attempt = "", lease = "", proof_timeout = "none",
+   capture_probes = true, declaration_cpu = false, deps_key = "", runtime = "", generation = "", action = "", attempt = "", lease = "", proof_timeout = "none",
    heavy_tactic_timeout = "none", standalone_failed_prefix_depth = NONE,
    declaration_limit = limit, replay_until = NONE, tactic_spans = Binarymap.mkDict Int.compare};
 val recording_config = config 256;

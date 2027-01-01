@@ -1037,6 +1037,9 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
     val scan_ns = Time.toNanoseconds (Time.now ())
     val new_stats = ref ([] : (string * string) list)
     val stats_lock = Mutex.mutex ()
+    datatype rehash_reason = MissingStamp | InvalidStamp | RecentManifest
+    datatype manifest_check = Unchecked | StampHit | Rehashed of rehash_reason
+    datatype stamp_read = Stamp of string | Rehash of rehash_reason
     fun read_stamp path prefix =
       let
         val hash_start = size prefix
@@ -1047,14 +1050,17 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
       in
         if size text = record_size andalso String.isPrefix prefix text andalso String.isSuffix "\n" text then
           let val hash = String.substring (text, hash_start, 64)
-          in if HolbuildHash.valid_sha256 hash then SOME hash else NONE end
-        else NONE
+          in if HolbuildHash.valid_sha256 hash then Stamp hash else Rehash InvalidStamp end
+        else Rehash InvalidStamp
       end
-      handle IO.Io _ => NONE | OS.SysErr _ => NONE
+      handle IO.Io {cause = OS.SysErr (_, SOME error), ...} =>
+               Rehash (if error = Posix.Error.noent then MissingStamp else InvalidStamp)
+           | IO.Io _ => Rehash InvalidStamp
+           | OS.SysErr _ => Rehash InvalidStamp
     fun save_stamp (path, text) =
       HolbuildFileUtil.write_text_atomic_using OS.FileSys.rename path text
       handle IO.Io _ => () | OS.SysErr _ => ()
-    fun source_sha key hit =
+    fun source_sha key checked =
       let val path = HolbuildCache.action_manifest cache key
       in
         case HolbuildStatCache.stat_ident path of
@@ -1081,15 +1087,19 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
                     hash
                   end
               in
-                case if settled then read_stamp stamp prefix else NONE of
-                    SOME hash => (hit := true; SOME hash)
-                  | NONE => Option.map hash_manifest (HolbuildCache.get_action cache key)
+                case if settled then read_stamp stamp prefix else Rehash RecentManifest of
+                    Stamp hash => (checked := StampHit; SOME hash)
+                  | Rehash reason =>
+                      Option.map (fn text =>
+                        let val hash = hash_manifest text
+                        in checked := Rehashed reason; hash end)
+                        (HolbuildCache.get_action cache key)
               end
       end
     (* A dependency installed from the local cache's current entry for its
        key, with the .uo this spec would write, stays. *)
-    fun kept hit (stem, path, key, source, parents, mldeps, uo) =
-      source_sha key hit = SOME source andalso
+    fun kept checked (stem, path, key, source, parents, mldeps, uo) =
+      source_sha key checked = SOME source andalso
       uo = manifest_hash (uo_lines stem {parents = parents, mldeps = mldeps}) andalso
       let val remapped = Base.hfs_remapped_path path
       in present (List.concat (map (fn suffix => [path ^ suffix, remapped ^ suffix]) [".sig", ".sml", ".dat", ".ui", ".uo"]))
@@ -1163,20 +1173,31 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
                     if t = target andalso k = key then SOME (stem, path, key, source, parents, mldeps, uo) else NONE
                 | _ => NONE
             end
-          val checks = map (fn dep => (dep, candidate dep, ref false, ref false)) (#deps spec)
-          fun collect ((dep, _, keep, hit), (stale, hits)) =
-            (if !keep then stale else dep :: stale, if !hit then hits + 1 else hits)
+          val checks = map (fn dep => (dep, candidate dep, ref false, ref Unchecked)) (#deps spec)
+          fun collect ((dep, _, keep, checked), (stale, hits, missing, invalid, recent)) =
+            let val stale = if !keep then stale else dep :: stale
+            in
+              case !checked of
+                  Unchecked => (stale, hits, missing, invalid, recent)
+                | StampHit => (stale, hits + 1, missing, invalid, recent)
+                | Rehashed MissingStamp => (stale, hits, missing + 1, invalid, recent)
+                | Rehashed InvalidStamp => (stale, hits, missing, invalid + 1, recent)
+                | Rehashed RecentManifest => (stale, hits, missing, invalid, recent + 1)
+            end
         in
           if List.exists (Option.isSome o #2) checks then
             let
-              fun check (dep, candidate, keep, hit) =
+              fun check (dep, candidate, keep, checked) =
                 case candidate of
-                    SOME input => keep := restorable (fn _ => kept hit input) dep
+                    SOME input => keep := restorable (fn _ => kept checked input) dep
                   | NONE => ()
               val _ = Scheduling.transfer_all check checks
-              val (stale, hits) = List.foldr collect ([], 0) checks
+              val (stale, hits, missing, invalid, recent) = List.foldr collect ([], 0, 0, 0, 0) checks
             in
               hydrate_count "hydstatn" hits;
+              hydrate_count "hydrehashmissing" missing;
+              hydrate_count "hydrehashinvalid" invalid;
+              hydrate_count "hydrehashrecent" recent;
               stale
             end
           else #deps spec

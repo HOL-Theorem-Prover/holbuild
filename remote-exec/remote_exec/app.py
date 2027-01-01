@@ -43,6 +43,7 @@ from remote_exec.coordinator import (
     Cursor,
     CursorAck,
     EditCallReceipt,
+    FollowFrame,
     HostReport,
     PhaseReport,
     PinQuery,
@@ -608,11 +609,21 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         stream = coordinator.calls.follow(call_id, cursor)
         first = await anext(stream)
 
+        def encode(line: FollowFrame | CallTail | None) -> str:
+            if line is None:
+                return "\n"
+            if isinstance(line, FollowFrame):
+                if line.frame.kind == "edit-result":
+                    timed = line.model_copy(update={"verdict_sent_unix_us": time.time_ns() // 1000})
+                    return timed.model_dump_json() + "\n"
+                return line.model_dump_json(exclude={"verdict_sent_unix_us"}) + "\n"
+            return line.model_dump_json() + "\n"
+
         async def lines() -> AsyncIterator[str]:
             async with contextlib.aclosing(stream):
-                yield "\n" if first is None else first.model_dump_json() + "\n"
+                yield encode(first)
                 async for line in stream:
-                    yield "\n" if line is None else line.model_dump_json() + "\n"
+                    yield encode(line)
 
         return StreamingResponse(lines(), media_type="application/x-ndjson")
 

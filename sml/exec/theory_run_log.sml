@@ -61,20 +61,23 @@ fun read_executions ({marked, accepted_executions, execution_path, ...} : t) =
 fun declaration_block ({declaration_path, declarations = {names, spans, ...}, resume_before, probe_attempt, ...} : t)
                       allow_aborted =
   let
-    fun row ({start, stop, kind, name} : Checkpoints.declaration) elapsed finished =
-      Base.declaration_row_prefix ^
-      String.concatWith "\t"
-        [kind, HolbuildFileUtil.bytes_to_hex name, Int.toString start, Int.toString stop,
-         elapsed, Bool.toString finished] ^ "\n"
+    fun row ({start, stop, kind, name} : Checkpoints.declaration) elapsed finished cpu =
+      let
+        val fields = [kind, HolbuildFileUtil.bytes_to_hex name, Int.toString start, Int.toString stop,
+                      elapsed, Bool.toString finished]
+        val clocks = case cpu of NONE => [] | SOME (total, gc) => map LargeInt.toString [total, gc]
+      in
+        Base.declaration_row_prefix ^ String.concatWith "\t" (fields @ clocks) ^ "\n"
+      end
     fun joined [] _ acc = SOME (Base.declaration_timing_block probe_attempt (String.concat (rev acc)))
       | joined ((timing : HolbuildStatus.declaration_timing) :: rows)
                ((decl : Checkpoints.declaration) :: names) acc =
           if #start timing = #start decl andalso #boundary timing = #stop decl then
-            joined rows names (row decl (LargeInt.toString (#elapsed_us timing)) (#finished timing) :: acc)
+            joined rows names (row decl (LargeInt.toString (#elapsed_us timing)) (#finished timing) (#cpu timing) :: acc)
           else NONE
       | joined _ [] _ = NONE
     fun restore ((decl : Checkpoints.declaration) :: names) rows acc =
-          if #stop decl <= resume_before then restore names rows (row decl "-" true :: acc)
+          if #stop decl <= resume_before then restore names rows (row decl "-" true NONE :: acc)
           else joined rows (decl :: names) acc
       | restore [] rows acc = joined rows [] acc
   in

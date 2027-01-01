@@ -164,6 +164,8 @@ class DeclarationTiming:
     end_byte: int
     elapsed_us: int | None
     finished: bool
+    cpu_us: int | None = None
+    gc_us: int | None = None
 
     @property
     def restored(self) -> bool:
@@ -171,13 +173,20 @@ class DeclarationTiming:
 
     @classmethod
     def _from_row(cls, row: str) -> DeclarationTiming:
-        prefix, kind, name_hex, start, end, elapsed, finished = row.split("\t")
+        prefix, kind, name_hex, start, end, elapsed, finished, *clocks = row.split("\t")
         if prefix != "holbuild declaration-timing" or finished not in ("true", "false"):
             raise ValueError("invalid declaration timing row")
         name = bytes.fromhex(name_hex)
         first, last = _natural(start), _natural(end)
         if not kind or not name or name.hex() != name_hex or first >= last:
             raise ValueError("invalid declaration identity")
+        cpu_us = gc_us = None
+        if clocks:
+            if len(clocks) != 2 or elapsed == "-":
+                raise ValueError("invalid declaration CPU timing")
+            cpu_us, gc_us = map(_natural, clocks)
+            if gc_us > cpu_us:
+                raise ValueError("declaration GC time exceeds CPU time")
         return cls(
             kind,
             name.decode(),
@@ -185,6 +194,8 @@ class DeclarationTiming:
             last,
             None if elapsed == "-" else _natural(elapsed),
             finished == "true",
+            cpu_us,
+            gc_us,
         )
 
 
