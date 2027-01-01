@@ -5,6 +5,8 @@ HOLBUILD_BIN=$1
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/toolchain.sh
+source "$SCRIPT_DIR/../../lib/toolchain.sh"
 export PYTHONPATH="$SCRIPT_DIR/../../lib${PYTHONPATH:+:$PYTHONPATH}"
 
 tmp=$(make_temp_dir)
@@ -143,6 +145,10 @@ SML
 
 holdir=$("$HOLBUILD_BIN" --cache-dir "$tmp/cache" buildhol)
 "$HOLBUILD_BIN" --cache-dir "$tmp/cache" build ParentTheory
+# Another build of the same HOL: its bin/hol runs the same but has other bytes.
+rebuilt=$tmp/rebuilt-cache/hol-toolchains/$(basename "${holdir%/hol}")
+copy_test_toolchain "${holdir%/hol}" "$rebuilt"
+printf '\0' >> "$rebuilt/hol/bin/hol"
 python3 - "$HOLBUILD_BIN" "$tmp" "$holdir" <<'PY'
 import fcntl
 import hashlib
@@ -1133,7 +1139,8 @@ hol_cones = work / "hol-cones"
 hol_table = work / "hol-table"
 hol_loads = work / "hol-loads"
 hol_alias = Path("src/HolAlias.sml")
-(hol_project / hol_alias).symlink_to(Path(holdir) / "src/portableML/Inttab.sml")
+hol_alias_target = "src/portableML/Inttab.sml"
+(hol_project / hol_alias).symlink_to(Path(holdir) / hol_alias_target)
 hol_manifest = hol_project / "holproject.toml"
 hol_manifest.write_text(hol_manifest.read_text().replace('members = ["src"]',
                                                         'members = ["src", "src/HolAlias.sml"]'))
@@ -1144,18 +1151,41 @@ hol_plan = load_plan(subprocess.check_output(
 assert b"$HOLDIR/" in hol_table.read_bytes()
 hol_target = next(node for node in hol_plan["nodes"] if node["target"])
 hol_full = run_full(hol_target, "--force=theory", "--write-cone-index", str(hol_cones), cwd=hol_project)
+
+
+def run_hol_cold(root, hol, cache_dir=cache, expected=0):
+    (root / "src").mkdir(parents=True)
+    shutil.copyfile(hol_project / "src/HolSourceScript.sml", root / "src/HolSourceScript.sml")
+    (root / hol_alias).symlink_to(hol / hol_alias_target)
+    flags = ["--cone-index-dir", str(root / "cones"), "--plan-deps-key", hol_plan["plan_deps_key"]]
+    return run_cold(hol_target, "--plan-deps", str(hol_table), "--load-index", str(hol_loads), "--write-cone-index",
+                    "--force=theory", cwd=root, cache_dir=cache_dir, run_holdir=str(hol.resolve()), flags=flags,
+                    expected=expected)
+
+
+def exact_toolchain(events):
+    return next(event["toolchain_exact"] for event in events if event["type"] == "verdict")
+
+
 hol_cold_root = work / "hol-cold"
-(hol_cold_root / "src").mkdir(parents=True)
-shutil.copyfile(hol_project / "src/HolSourceScript.sml", hol_cold_root / "src/HolSourceScript.sml")
-(hol_cold_root / hol_alias).symlink_to((hol_project / hol_alias).readlink())
-hol_cold_cones = work / "hol-cold-cones"
-hol_flags = ["--cone-index-dir", str(hol_cold_cones), "--plan-deps-key", hol_plan["plan_deps_key"]]
-hol_cold = run_cold(hol_target, "--plan-deps", str(hol_table), "--load-index", str(hol_loads),
-                    "--write-cone-index", "--force=theory", cwd=hol_cold_root, run_holdir=str(Path(holdir).resolve()),
-                    flags=hol_flags)
-assert emitted_cone(hol_cold)["deps_output_key"] == emitted_cone(hol_full)["deps_output_key"], (hol_cold, hol_full)
-assert hol_cold[-1]["cutoff"] == hol_full[-1]["cutoff"]
-assert hol_cold[-1]["manifest_sha256"] == hol_full[-1]["manifest_sha256"]
+hol_cold = run_hol_cold(hol_cold_root, Path(holdir))
+rebuilt_cache = work / "rebuilt-cache"
+for entry in cache.iterdir():
+    if entry.name != "hol-toolchains":
+        (rebuilt_cache / entry.name).symlink_to(entry)
+rebuilt_hol = rebuilt_cache / "hol-toolchains" / Path(holdir).parent.name / "hol"
+rebuilt_cold = run_hol_cold(work / "rebuilt-cold", rebuilt_hol, rebuilt_cache)
+assert exact_toolchain(rebuilt_cold) != exact_toolchain(hol_cold) == hol_plan["toolchain"]["exact_key"]
+for events in (hol_cold, rebuilt_cold):
+    assert emitted_cone(events)["deps_output_key"] == emitted_cone(hol_full)["deps_output_key"], (events, hol_full)
+    assert events[-1]["cutoff"] == hol_full[-1]["cutoff"]
+    assert events[-1]["manifest_sha256"] == hol_full[-1]["manifest_sha256"]
+
+# A HOL with another identity is refused.
+identity = rebuilt_hol.parent / "theory-toolchain"
+identity.write_text(identity.read_text().replace(hol_plan["toolchain"]["theory_key"], "0" * 64))
+rejected = run_hol_cold(work / "other-hol-cold", rebuilt_hol, rebuilt_cache, expected=3)
+assert rejected[-1]["reason"] == "invalid_descriptor", rejected
 for file in (hol_cold_root / ".holbuild").rglob("*"):
     if file.is_file() and file.suffix in (".dat", ".sig", ".sml", ".ui", ".uo") and "/stage/" not in str(file):
         expected = hol_project / file.relative_to(hol_cold_root)
@@ -1165,7 +1195,8 @@ alias_manifest = hol_cold_root / ".holbuild/obj/src/HolAlias.uo"
 assert str(hol_cold_root / hol_alias) in alias_manifest.read_text().splitlines()
 (hol_cold_root / hol_alias).unlink()
 (hol_cold_root / hol_alias).write_text("structure HolAlias = struct end\n")
-rejected = run_cold(hol_target, cwd=hol_cold_root, flags=hol_flags, expected=3)
+rejected = run_cold(hol_target, cwd=hol_cold_root, expected=3,
+                    flags=["--cone-index-dir", str(hol_cold_root / "cones"), "--plan-deps-key", hol_plan["plan_deps_key"]])
 assert rejected[-1]["reason"] == "invalid_descriptor", rejected
 
 git_project = work / "git-project"

@@ -102,11 +102,15 @@ def recorded(session, keys):
     return [any(key.encode() in record for record in records) for key in keys]
 
 
-def confirmed(session, text, expected=0):
+def unchanged(descriptor):
+    return descriptor
+
+
+def confirmed(session, text, expected=0, change=unchanged):
     run = EarlyRun(session, text)
     run.await_hol()
     node = session.plan()[0]
-    run.ready(node["descriptor"])
+    run.ready(change(node["descriptor"]))
     events = run.finish(expected)
     session.checked = text
     return node, events
@@ -166,16 +170,13 @@ def field(line, index):
     return change
 
 
-def unchanged(descriptor):
-    return descriptor
-
-
-toolchain = field(1, 1)
+toolchain, exact_toolchain, heap_runtime = (field(1, index) for index in (1, 2, 3))
 dependency_timeouts = field(2, 5)
 for before_plan, plan_flags, change, key in (
         (edit_script, (), unchanged, None),
         (None, ("--tactic-timeout", "7"), unchanged, None),
         (None, (), toolchain, None),
+        (None, (), heap_runtime, None),
         (None, (), dependency_timeouts, None),
         (None, (), unchanged, "0" * 64),
         (change_parent, (), unchanged, None)):
@@ -284,9 +285,9 @@ run.process.wait(timeout=30)
 assert run.process.communicate(timeout=30)[0] == "" and not ran.exists()
 run.hang_up()
 
-# The next edit is checked as if none of these runs had been there.
+# The next edit is checked as if none of these runs had been there. Another build of the HOL planned it.
 script.write_text(original)
-_, events = confirmed(session, edited)
+_, events = confirmed(session, edited, change=exact_toolchain)
 assert named(events, "verdict")["ok"], events
 
 # It needs a saved run that hears its caller, and one that ends with an answer.
