@@ -178,6 +178,15 @@ def summary_line(counts: ResponseCounts, seconds: float, cpu_seconds: float) -> 
     return f"{total} responses in {seconds:.0f} s, {cpu_seconds:.1f} CPU-s{per_request}: {responses}"
 
 
+def _encode_follow_line(line: FollowFrame | CallTail | None) -> str:
+    if line is None:
+        return "\n"
+    if isinstance(line, FollowFrame) and line.frame.kind == "edit-result":
+        timed = line.model_copy(update={"verdict_sent_unix_us": time.time_ns() // 1000})
+        return timed.model_dump_json() + "\n"
+    return line.model_dump_json(exclude={"verdict_sent_unix_us"}) + "\n"
+
+
 def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
     """The coordinator's routes over ``coordinator``; the lifespan runs the periodic sweep and closes it."""
 
@@ -609,21 +618,11 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         stream = coordinator.calls.follow(call_id, cursor)
         first = await anext(stream)
 
-        def encode(line: FollowFrame | CallTail | None) -> str:
-            if line is None:
-                return "\n"
-            if isinstance(line, FollowFrame):
-                if line.frame.kind == "edit-result":
-                    timed = line.model_copy(update={"verdict_sent_unix_us": time.time_ns() // 1000})
-                    return timed.model_dump_json() + "\n"
-                return line.model_dump_json(exclude={"verdict_sent_unix_us"}) + "\n"
-            return line.model_dump_json() + "\n"
-
         async def lines() -> AsyncIterator[str]:
             async with contextlib.aclosing(stream):
-                yield encode(first)
+                yield _encode_follow_line(first)
                 async for line in stream:
-                    yield encode(line)
+                    yield _encode_follow_line(line)
 
         return StreamingResponse(lines(), media_type="application/x-ndjson")
 
