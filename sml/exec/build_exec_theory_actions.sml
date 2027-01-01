@@ -1556,7 +1556,7 @@ exception RetryMissingLoad
 
 type verdict_event =
   {log : string, handles : string list, run_id : string, executions : string, parents : (string * string) list,
-   declaration_rows : string option,
+   declaration_rows : string option, declaration_cpu_rows : string option,
    failure : string option, scan : HolbuildStatus.scan_summary option,
    replay_timing_path : string, resumed_declaration : int option}
 (* With CONFIRM, HOL loads its saved state and waits before the script until
@@ -1709,10 +1709,11 @@ fun validate_attempt ({state, observer, log, declaration_path, ...} : verdict) p
     (Option.mapPartial #validate observer)
 
 fun report_verdict ({record, log, run_id, replay_timing_path, resumed_declaration, ...} : verdict)
-                   report ({handles, executions, declaration_rows} : RunLog.receipt) {parents, failure, scan} =
+                   report ({handles, executions, declaration_rows, declaration_cpu_rows} : RunLog.receipt)
+                   {parents, failure, scan} =
   report record
     {log = log, handles = handles, run_id = run_id, executions = executions,
-     declaration_rows = declaration_rows,
+     declaration_rows = declaration_rows, declaration_cpu_rows = declaration_cpu_rows,
      replay_timing_path = replay_timing_path, resumed_declaration = resumed_declaration,
      parents = parents, failure = failure, scan = scan}
 

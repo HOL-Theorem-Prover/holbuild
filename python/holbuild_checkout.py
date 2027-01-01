@@ -144,6 +144,8 @@ def deducted_proof_time_us(
 
 _DECLARATION_MARKER = "\nholbuild declaration-timings-v1\t"
 _DECLARATION_END = "holbuild declaration-timings-end\n"
+_DECLARATION_CPU_MARKER = "\nholbuild declaration-cpu-v1\t"
+_DECLARATION_CPU_END = "holbuild declaration-cpu-end\n"
 _SCRIPT_DECLARATION_KINDS = frozenset(
     ("definition", "datatype", "inductive", "quote", "type", "val", "fun", "expression")
 )
@@ -173,20 +175,13 @@ class DeclarationTiming:
 
     @classmethod
     def _from_row(cls, row: str) -> DeclarationTiming:
-        prefix, kind, name_hex, start, end, elapsed, finished, *clocks = row.split("\t")
+        prefix, kind, name_hex, start, end, elapsed, finished = row.split("\t")
         if prefix != "holbuild declaration-timing" or finished not in ("true", "false"):
             raise ValueError("invalid declaration timing row")
         name = bytes.fromhex(name_hex)
         first, last = _natural(start), _natural(end)
         if not kind or not name or name.hex() != name_hex or first >= last:
             raise ValueError("invalid declaration identity")
-        cpu_us = gc_us = None
-        if clocks:
-            if len(clocks) != 2 or elapsed == "-":
-                raise ValueError("invalid declaration CPU timing")
-            cpu_us, gc_us = map(_natural, clocks)
-            if gc_us > cpu_us:
-                raise ValueError("declaration GC time exceeds CPU time")
         return cls(
             kind,
             name.decode(),
@@ -194,8 +189,6 @@ class DeclarationTiming:
             last,
             None if elapsed == "-" else _natural(elapsed),
             finished == "true",
-            cpu_us,
-            gc_us,
         )
 
 
@@ -205,7 +198,7 @@ class DeclarationRun:
     timings: tuple[DeclarationTiming, ...]
 
     @classmethod
-    def from_block(cls, block: str) -> DeclarationRun | None:
+    def from_block(cls, block: str, *, cpu_block: str | None = None) -> DeclarationRun | None:
         """Decode a declaration block from an already selected verdict."""
         if not block.startswith(_DECLARATION_MARKER) or not block.endswith(_DECLARATION_END):
             return None
@@ -224,7 +217,27 @@ class DeclarationRun:
                 boundary = timing.end_byte
         except ValueError:
             return None
-        return cls(run_id, tuple(timings))
+        result = cls(run_id, tuple(timings))
+        return result if cpu_block is None else result._with_cpu_block(cpu_block)
+
+    def _with_cpu_block(self, block: str) -> DeclarationRun:
+        header = f"{_DECLARATION_CPU_MARKER}{self.run_id}\n"
+        if not block.startswith(header) or not block.endswith(_DECLARATION_CPU_END):
+            return self
+        executed = {row.start_byte: row for row in self.timings if not row.restored}
+        try:
+            for line in block.removeprefix(header).removesuffix(_DECLARATION_CPU_END).splitlines():
+                prefix, start, end, cpu_us, gc_us = line.split("\t")
+                if prefix != "holbuild declaration-cpu":
+                    return self
+                first, last, cpu, gc = map(_natural, (start, end, cpu_us, gc_us))
+                row = executed[first]
+                if row.end_byte != last or row.cpu_us is not None or gc > cpu:
+                    return self
+                executed[first] = replace(row, cpu_us=cpu, gc_us=gc)
+        except (ValueError, KeyError):
+            return self
+        return replace(self, timings=tuple(row if row.restored else executed[row.start_byte] for row in self.timings))
 
     @classmethod
     def from_log(cls, result_log: str, *, run_id: str | None) -> DeclarationRun | None:
@@ -237,7 +250,9 @@ class DeclarationRun:
         end = result_log.rfind(proof)
         if start < 0 or end < start:
             return None
-        return cls.from_block(result_log[start:end])
+        cpu_start = result_log.rfind(f"{_DECLARATION_CPU_MARKER}{run_id}\n", 0, start)
+        cpu_block = result_log[cpu_start:start] if cpu_start >= 0 else None
+        return cls.from_block(result_log[start:end], cpu_block=cpu_block)
 
 
 def deducted_script_time_us(
@@ -712,6 +727,7 @@ class EditCheckResult:
     execution_rows: str = ""
     action: str | None = None
     declaration_rows: str | None = None
+    declaration_cpu_rows: str | None = None
 
     def proof_executions(self, checkout: CheckoutRecord) -> tuple[ProofStepExecution, ...]:
         """Return timing evidence only for a verdict the live checkout can use."""
@@ -723,7 +739,7 @@ class EditCheckResult:
         """Return timing evidence for a verdict the live checkout can use."""
         if self.declaration_rows is None or not validate_edit_check_result(checkout, self):
             return None
-        return DeclarationRun.from_block(self.declaration_rows)
+        return DeclarationRun.from_block(self.declaration_rows, cpu_block=self.declaration_cpu_rows)
 
 
 def checkout_identity(checkout_root: Path) -> str:

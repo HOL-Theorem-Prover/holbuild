@@ -473,8 +473,11 @@ fun declaration_cpu_fields NONE = []
         val gc_us = Time.toMicroseconds (Time.+ (#usr gc, #sys gc))
         val cpu_us = Time.toMicroseconds (Time.+ (#usr nongc, #sys nongc)) + gc_us
       in
-        [LargeInt.toString cpu_us, LargeInt.toString gc_us]
+        if 0 <= gc_us andalso gc_us <= cpu_us then
+          [LargeInt.toString cpu_us, LargeInt.toString gc_us]
+        else []
       end
+      handle Time.Time => []
 
 fun finish_declaration finished =
   case !declaration of

@@ -720,6 +720,13 @@ pattern uses its source text as the label, with whitespace collapsed and long
 labels shortened. A restored declaration has no elapsed time. An absent,
 malformed or truncated block is unavailable.
 
+Measured declarations can also have `cpu_us` and `gc_us`. Pass the edit's
+optional `declaration_cpu_rows` to `EditCheckResult` with `declaration_rows`.
+`DeclarationRun.from_log` reads the separate CPU block from an ordinary log.
+The process CPU measurement includes garbage collection and any checkpoint
+saving inside the declaration. The elapsed measurement excludes checkpoint
+saving. When the CPU sample is unavailable, the elapsed row remains readable.
+
 `deducted_script_time_us(run.timings, first_changed_byte)` sums eligible non-proof
 declarations starting at or after the change, or returns `None` if a needed duration
 is unavailable or a declaration is unfinished. Apply the deduction to passing

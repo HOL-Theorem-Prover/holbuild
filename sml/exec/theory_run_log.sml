@@ -1,6 +1,7 @@
 structure HolbuildTheoryRunLog :> sig
   type t
-  type receipt = {handles : string list, executions : string, declaration_rows : string option}
+  type receipt = {handles : string list, executions : string, declaration_rows : string option,
+                  declaration_cpu_rows : string option}
   type probe_callbacks = {point_saves : unit -> int, publish_handle : string -> unit,
                           publish_continuations : unit -> (int * string) list,
                           observe : bool -> string list -> (int * string) list -> int -> unit,
@@ -22,7 +23,8 @@ structure Storage = HolbuildBuildExecCheckpointStorage
 structure Path = OS.Path
 structure Checkpoints = HolbuildTheoryCheckpoints
 
-type receipt = {handles : string list, executions : string, declaration_rows : string option}
+type receipt = {handles : string list, executions : string, declaration_rows : string option,
+                declaration_cpu_rows : string option}
 type probe_callbacks = {point_saves : unit -> int, publish_handle : string -> unit,
                         publish_continuations : unit -> (int * string) list,
                         observe : bool -> string list -> (int * string) list -> int -> unit,
@@ -33,7 +35,7 @@ type t = {build_log : string, refresh : unit -> unit, marked : bool,
           source_hash : string, deps_key : string, probes : probe_callbacks,
           handles_path : string, execution_path : string, probe_failure : string,
           declaration_path : string, declarations : Checkpoints.declaration_scan, resume_before : int,
-          closed_declarations : string option option ref,
+          closed_declarations : (string * string) option option ref,
           accepted_executions : string option ref, prepared_footer : (string * int * string list) option ref}
 
 fun create {build_log, points_dir, refresh, marked, recording, time_steps, preparation_timing,
@@ -58,18 +60,29 @@ fun read_executions ({marked, accepted_executions, execution_path, ...} : t) =
         let val rows = Base.read_proof_executions execution_path
         in accepted_executions := SOME rows; rows end
 
-fun declaration_block ({declaration_path, declarations = {names, spans, ...}, resume_before, probe_attempt, ...} : t)
+fun declaration_blocks ({declaration_path, declarations = {names, spans, ...}, resume_before, probe_attempt, ...} : t)
                       allow_aborted =
   let
     fun row ({start, stop, kind, name} : Checkpoints.declaration) elapsed finished cpu =
       let
-        val fields = [kind, HolbuildFileUtil.bytes_to_hex name, Int.toString start, Int.toString stop,
-                      elapsed, Bool.toString finished]
-        val clocks = case cpu of NONE => [] | SOME (total, gc) => map LargeInt.toString [total, gc]
+        val span = [Int.toString start, Int.toString stop]
+        val fields = [kind, HolbuildFileUtil.bytes_to_hex name] @ span @ [elapsed, Bool.toString finished]
+        val clocks =
+          case cpu of
+              NONE => ""
+            | SOME (total, gc) =>
+                Base.declaration_cpu_prefix ^ String.concatWith "\t" (span @ map LargeInt.toString [total, gc]) ^ "\n"
       in
-        Base.declaration_row_prefix ^ String.concatWith "\t" (fields @ clocks) ^ "\n"
+        (Base.declaration_row_prefix ^ String.concatWith "\t" fields ^ "\n", clocks)
       end
-    fun joined [] _ acc = SOME (Base.declaration_timing_block probe_attempt (String.concat (rev acc)))
+    fun joined [] _ acc =
+          let
+            val (wall_rows, cpu_rows) = ListPair.unzip (rev acc)
+            val cpu = String.concat cpu_rows
+          in
+            SOME (Base.declaration_timing_block probe_attempt (String.concat wall_rows),
+                  if cpu = "" then "" else Base.declaration_cpu_block probe_attempt cpu)
+          end
       | joined ((timing : HolbuildStatus.declaration_timing) :: rows)
                ((decl : Checkpoints.declaration) :: names) acc =
           if #start timing = #start decl andalso #boundary timing = #stop decl then
@@ -87,15 +100,20 @@ fun declaration_block ({declaration_path, declarations = {names, spans, ...}, re
   end
   handle Base.Error _ => NONE | IO.Io _ => NONE | OS.SysErr _ => NONE | Overflow => NONE
 
-fun closed_declaration_block (log as {closed_declarations, ...} : t) =
+fun closed_declaration_blocks (log as {closed_declarations, ...} : t) =
   case !closed_declarations of
       SOME block => block
     | NONE =>
-        let val block = declaration_block log false
-        in closed_declarations := SOME block; block end
+        let val blocks = declaration_blocks log false
+        in closed_declarations := SOME blocks; blocks end
 
-fun fitting_declarations block other_bytes =
-  Option.mapPartial (Option.filter (fn rows => size rows <= Base.proof_log_footer_limit - other_bytes)) block
+fun fitting_declarations NONE _ = (NONE, NONE)
+  | fitting_declarations (SOME (wall, cpu)) other_bytes =
+      let val remaining = Base.proof_log_footer_limit - other_bytes - size wall
+      in
+        if remaining < 0 then (NONE, NONE)
+        else (SOME wall, if cpu <> "" andalso size cpu <= remaining then SOME cpu else NONE)
+      end
 
 fun read_probe_handles ({handles_path, ...} : t) execution_block preview =
   let
@@ -114,20 +132,22 @@ fun failure_footer (log as {marked, probe_attempt, ...} : t) {validated, preview
     val execution_block = Base.proof_execution_block probe_attempt executions
     val handles =
       if marked andalso offers_places log validated then read_probe_handles log execution_block preview else []
-    val declaration_rows =
-      if not marked then NONE
+    val (declaration_rows, declaration_cpu_rows) =
+      if not marked then (NONE, NONE)
       else fitting_declarations
-        (if isSome preview then declaration_block log true else closed_declaration_block log)
+        (if isSome preview then declaration_blocks log true else closed_declaration_blocks log)
         (size execution_block + size (Base.probe_block handles))
   in
-    {handles = handles, executions = executions, declaration_rows = declaration_rows}
+    {handles = handles, executions = executions, declaration_rows = declaration_rows,
+     declaration_cpu_rows = declaration_cpu_rows}
   end
 fun prepare (log as {marked, recording, prepared_footer, handles_path, execution_path,
                      probe_failure, probe_attempt, probes = {point_saves, publish_handle, observe, ...}, ...} : t)
             {validated} =
-  if not marked then {handles = [], executions = if recording then read_executions log else "", declaration_rows = NONE}
+  if not marked then {handles = [], executions = if recording then read_executions log else "",
+                      declaration_rows = NONE, declaration_cpu_rows = NONE}
   else if not (offers_places log validated) orelse isSome (!prepared_footer) then
-    {handles = [], executions = "", declaration_rows = NONE}
+    {handles = [], executions = "", declaration_rows = NONE, declaration_cpu_rows = NONE}
   else
     let
       val saves = point_saves ()
@@ -143,9 +163,13 @@ fun prepare (log as {marked, recording, prepared_footer, handles_path, execution
                 handles end
              handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
           val proof_footer = execution_block ^ Base.probe_block handles
-          val declaration_rows = fitting_declarations (closed_declaration_block log) (size proof_footer)
-        in ({handles = handles, executions = executions, declaration_rows = declaration_rows},
-            getOpt (declaration_rows, "") ^ proof_footer) end
+          val (declaration_rows, declaration_cpu_rows) =
+            fitting_declarations (closed_declaration_blocks log) (size proof_footer)
+        in
+          ({handles = handles, executions = executions, declaration_rows = declaration_rows,
+            declaration_cpu_rows = declaration_cpu_rows},
+           getOpt (declaration_cpu_rows, "") ^ getOpt (declaration_rows, "") ^ proof_footer)
+        end
       val (receipt, footer) = prepare () handle e => (observe false [] [] saves; raise e)
     in
       Base.remove_file handles_path;
@@ -199,7 +223,8 @@ fun reserved_bytes (log as {marked, prepared_footer, execution_path, handles_pat
                   resolving a reported failure also removes its longer edit row. *)
                val expansion = executions div Position.fromInt (size "holbuild proof-execution\t")
                val markers = size (Base.proof_execution_block probe_attempt "" ^ Base.probe_block [])
-               val declaration_bytes = size (getOpt (closed_declaration_block log, ""))
+               val (wall, cpu) = getOpt (closed_declaration_blocks log, ("", ""))
+               val declaration_bytes = size wall + size cpu
              in Position.min (Position.fromInt Base.proof_log_footer_limit,
                   Storage.file_size handles_path + executions + expansion + Position.fromInt (markers + declaration_bytes))
              end

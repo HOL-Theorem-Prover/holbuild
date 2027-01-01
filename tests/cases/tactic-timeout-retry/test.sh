@@ -144,7 +144,12 @@ assert 0 <= theorem.gc_us <= theorem.cpu_us
 assert deducted_script_time_us(declarations.timings, script.index(b"Theorem t:")) == 0
 assert DeclarationRun.from_log(log, run_id=run_id + "-other") is None
 assert DeclarationRun.from_log(log.replace("holbuild declaration-timings-end\n", ""), run_id=run_id) is None
-assert DeclarationRun.from_log(log.replace("\ttrue\t", "\tunknown\t"), run_id=run_id) is None
+assert DeclarationRun.from_log(log.replace("\ttrue\n", "\tunknown\n"), run_id=run_id) is None
+wall_only = DeclarationRun.from_log(log.replace("holbuild declaration-cpu-v1\t", "ignored\t"), run_id=run_id)
+assert wall_only == replace(
+    declarations, timings=tuple(replace(row, cpu_us=None, gc_us=None) for row in declarations.timings)
+)
+assert DeclarationRun.from_log(log.replace("holbuild declaration-cpu-end", "truncated"), run_id=run_id) == wall_only
 
 local = DeclarationTiming("local", "local@0", 0, 30, 100, True)
 termination = DeclarationTiming("definition-with-termination", "recursive", 30, 50, 100, True)

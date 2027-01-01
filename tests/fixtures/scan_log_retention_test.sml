@@ -79,7 +79,16 @@ val noise = CharVector.tabulate (mib - 1, fn _ => #"x") ^ "\n";
 val primary = "holbuild failed theorem: first\nfirst error\n";
 val timing_row = "holbuild proof-execution\t1\t1\t1000000000000000000\t1000000000000000001\t0\tfinished\n";
 val declaration_path = OS.Path.concat (scratch, "declarations");
-val declarations = "declaration\t0\t12\t100\ttrue\nparents\t0\nfinal-parents\ncomplete\n";
+val _ = Base.write_text declaration_path
+  "declaration\t0\t12\t100\ttrue\t23\t24\nparents\t0\tA digest\nfinal-parents\tA digest\ncomplete\n";
+val parents = ref ([] : (int option * string list) list);
+val bad_sample = Base.read_declaration_timings declaration_path
+  (fn start => fn names => parents := (start, names) :: !parents);
+val _ = assert
+  (bad_sample = SOME [{start = 0, boundary = 12, elapsed_us = 100, finished = true, cpu = NONE}] andalso
+   !parents = [(NONE, ["A digest"]), (SOME 0, ["A digest"])])
+  "an inconsistent CPU sample discarded wall or parent evidence";
+val declarations = "declaration\t0\t12\t100\ttrue\t1000\t123\nparents\t0\nfinal-parents\ncomplete\n";
 val _ = Base.write_text declaration_path declarations;
 val footer_bytes =
   size (Base.declaration_timing_block "test" "holbuild declaration-timing\tval\t76\t0\t12\t100\ttrue\n" ^
@@ -102,6 +111,8 @@ val _ = assert (Base.proof_log_footer_limit - size timing_row < size footer anda
                 size footer <= reserved andalso reserved <= Base.proof_log_footer_limit) "footer reservation at the limit";
 val _ = assert (String.isSubstring "holbuild declaration-timing\tval\t76\t0\t12\t100\ttrue\n" footer)
                "named declaration missing at the limit";
+val _ = assert (not (String.isSubstring "holbuild declaration-cpu-v1" footer))
+               "optional CPU rows displaced existing evidence";
 fun check_upload (kept : Status.scan_summary) diagnostic_mib footer =
   let
     val out = TextIO.openOut src

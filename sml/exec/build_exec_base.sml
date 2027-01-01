@@ -449,7 +449,7 @@ fun declaration_timings path allow_aborted parents =
             val cpu_us = number LargeInt.fromString total
             val gc_us = number LargeInt.fromString gc
           in
-            if gc_us <= cpu_us then SOME (cpu_us, gc_us) else raise invalid
+            if gc_us <= cpu_us then SOME (cpu_us, gc_us) else NONE
           end
       | cpu_times _ = raise invalid
     fun scan _ ["complete", ""] [] = SOME []
@@ -608,6 +608,9 @@ val proof_execution_end = "holbuild proof-executions-end"
 val declaration_timing_marker = "holbuild declaration-timings-v1\t"
 val declaration_timing_end = "holbuild declaration-timings-end"
 val declaration_row_prefix = "holbuild declaration-timing\t"
+val declaration_cpu_marker = "holbuild declaration-cpu-v1\t"
+val declaration_cpu_end = "holbuild declaration-cpu-end"
+val declaration_cpu_prefix = "holbuild declaration-cpu\t"
 
 fun probe_block handles =
   String.concat (map (fn line => "\n" ^ line) (probe_block_marker :: handles @ [probe_block_end]))
@@ -617,6 +620,9 @@ fun proof_execution_block run_id rows =
 
 fun declaration_timing_block run_id rows =
   String.concat ["\n", declaration_timing_marker, run_id, "\n", rows, declaration_timing_end, "\n"]
+
+fun declaration_cpu_block run_id rows =
+  String.concat ["\n", declaration_cpu_marker, run_id, "\n", rows, declaration_cpu_end, "\n"]
 
 fun last_log_block opens close log =
   let
@@ -640,8 +646,10 @@ fun proof_execution_run log =
     (last_log_block (String.isPrefix proof_execution_marker) proof_execution_end log)
 
 val proof_log_row_prefixes =
-  [probe_handle_prefix, "holbuild proof-execution\t", proof_execution_marker, declaration_timing_marker, declaration_row_prefix]
-val proof_log_delimiters = [probe_block_marker, probe_block_end, proof_execution_end, declaration_timing_end]
+  [probe_handle_prefix, "holbuild proof-execution\t", proof_execution_marker,
+   declaration_timing_marker, declaration_row_prefix, declaration_cpu_marker, declaration_cpu_prefix]
+val proof_log_delimiters =
+  [probe_block_marker, probe_block_end, proof_execution_end, declaration_timing_end, declaration_cpu_end]
 
 fun may_have_proof_log_metadata text =
   List.exists (fn fragment => String.isSubstring fragment text) (proof_log_row_prefixes @ proof_log_delimiters)

@@ -986,6 +986,16 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                ("admit", admit_ms + #2 (Cache.admission_since edit_admission_before)), ("start_hol", measured "holload"),
                ("replay", replay), ("run", measured "holscript"),
                ("print_goal", measured "holprint"), ("answer", answer_ms)]
+            fun number (name, value) =
+              "\"" ^ name ^ "\":" ^ LargeInt.toString (LargeInt.max (0, value))
+            val rehash_names = [("missing", "hydrehashmissing"), ("invalid", "hydrehashinvalid"),
+                                ("recent", "hydrehashrecent")]
+            val rehash_counts =
+              List.mapPartial (fn (name, key) => Option.map (fn (_, count) => number (name, count))
+                (List.find (fn (phase, _) => phase = key) display)) rehash_names
+            val statistics = [Json.json_int_field "executions" counts,
+                              Json.json_object_field "phases_ms" (map number timings)]
+              @ (if null rehash_counts then [] else [Json.json_object_field "manifest_rehashes" rehash_counts])
             val fields =
               [Json.json_string_field "verdict" verdict,
                 Json.json_string_field "file" (#file request),
@@ -993,13 +1003,13 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 Json.json_bool_field "prepare" (#prepare request),
                 Json.json_string_field "detail" (Diagnostics.result_detail detail),
                 Json.json_string_field "execution_rows" rows,
-                Json.json_object_field "statistics"
-                  [Json.json_object_field "phases_ms"
-                     (map (fn (name, ms) => "\"" ^ name ^ "\":" ^ LargeInt.toString (LargeInt.max (0, ms))) timings),
-                   Json.json_int_field "executions" counts]] @
+                Json.json_object_field "statistics" statistics] @
                 evidence
+            val declaration_evidence = if isSome decline then NONE else observed
             val rest = Json.json_optional_string_field "declaration_rows"
-                  (if isSome decline then NONE else Option.mapPartial #declaration_rows observed) @
+                  (Option.mapPartial #declaration_rows declaration_evidence) @
+                Json.json_optional_string_field "declaration_cpu_rows"
+                  (Option.mapPartial #declaration_cpu_rows declaration_evidence) @
                 Json.json_optional_string_field "used_state"
                   (if List.exists (fn (phase, _) => phase = "resctxn" orelse phase = "resfpn") (!Actions.resume_steps)
                    then !used_edit_state else NONE) @ Json.json_optional_string_field "reason" (Option.map Edit.reason decline) @
