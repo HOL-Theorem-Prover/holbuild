@@ -3976,17 +3976,47 @@ async def test_ordinary_drain_does_not_change_fleet_ranking(coordinator: Coordin
 @pytest.mark.parametrize("slow", [False, True])
 async def test_repeat_wait_log_only_after_the_saver_deadline(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, caplog: pytest.LogCaptureFixture, slow: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     await save_repeat(http, cache)
     coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
     caplog.set_level("INFO", logger="uvicorn.claims")
-    batch = await submit_as(http, "edit", "repeat")
+    away = None
     if slow:
-        away = asdict(make_host_report("away"))
-        picked = await claim(http, worker="away", host=away, wait_s=5)
-    else:
-        picked = await claim(http, worker="check", kind="check", host_workers=16, host={"id": "home"})
-    assert picked["batch_id"] == str(batch)
+        away = asyncio.create_task(claim(http, worker="away", host=asdict(make_host_report("away")), wait_s=10))
+    try:
+        if away is not None:
+            await wait_until(lambda: any(w.worker == "away" for w in coordinator.claim_waiters), 5)
+        loop = asyncio.get_running_loop()
+        monotonic = loop.time
+        tick = monotonic()
+        ready = now = coordinator.clock()
+        deadline = ready + timedelta(milliseconds=500)
+        grant_statement = records.grant_statement
+        with monkeypatch.context() as clock:
+            clock.setattr(loop, "time", lambda: tick)
+            clock.setattr(coordinator, "clock", lambda: now)
+            # The wait log compares the timestamps returned by PostgreSQL.
+            clock.setattr(sql, "MAKE_READY", sql.MAKE_READY.values(ready_at=ready))
+            clock.setattr(
+                records, "grant_statement", lambda grant, seconds: grant_statement(grant, seconds).values(leased_at=now),
+            )
+            batch = await submit_as(http, "edit", "repeat")
+            assert coordinator.check_routes[batch, input_key("edit")].until == deadline
+            if away is None:
+                picked = await claim(http, worker="check", kind="check", host_workers=16, host={"id": "home"})
+                assert picked is not None and picked["last_host"]
+            else:
+                assert any(w.worker == "away" and not w.wake.done() for w in coordinator.claim_waiters)
+                now = deadline + timedelta(milliseconds=1)
+                resumed = monotonic()
+                clock.setattr(loop, "time", lambda: tick + (now - ready).total_seconds() + (monotonic() - resumed))
+                picked = await asyncio.wait_for(away, 5)
+    finally:
+        if away is not None and not away.done():
+            away.cancel()
+            await asyncio.gather(away, return_exceptions=True)
+    assert picked is not None and picked["batch_id"] == str(batch)
     lines = [line for line in caplog.messages if line.startswith("repeat wait ")]
     if slow:
         line, = lines
