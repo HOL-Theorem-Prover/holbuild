@@ -143,7 +143,7 @@ require_points failing hole/first_hole failed/target
 
 # A fixed failing step resumes, and keeps the hole before it.
 write_script "$middle" "$fixed"
-check fixed built 'resfpn|resctxn'
+check fixed built resfpn
 require_points fixed hole/first_hole hole/last_hole
 
 # A forced build resumes too, here from a resumed build of the same script.
@@ -168,6 +168,8 @@ require_points holed hole/first_hole hole/target failed/target
 write_script "$middle" "$fixed"
 check unholed built 'resctxn' --force=theory
 require_points unholed hole/first_hole hole/last_hole
+# The nearest context is the one saved after the theorem before the old hole.
+(( $(exec_action_phase_ms unholed resboundary) > $(grep -bo '^Theorem middle:' "$project/src/ResumeScript.sml" | cut -d: -f1) ))
 write_script "$middle" 'STRIP_TAC >> CONJ_TAC >- cheat >> ALL_TAC >> ACCEPT_TAC TRUTH'
 check returned built 'resctxn'
 require_points returned hole/first_hole hole/target hole/last_hole
@@ -180,6 +182,13 @@ write_script 'CONJ_TAC >> FAIL_TAC "middle"' 'STRIP_TAC >> FAIL_TAC "later still
 check rescanned failed 'resfpn|resctxn' "${scan[@]}"
 require_points rescanned hole/first_hole failed/middle
 require_grep $'^holbuild scanned failure:.*\ttarget\t.*later still' <(log_of rescanned)
+
+# The state keys don't cover a scratch input, so no state passes between a build
+# with one and a build without.
+echo input > "$tmpdir/scratch-input"
+check scratched built '' --scratch-input "$tmpdir/scratch-input" --force=theory
+check unscratched built '' --force=theory
+require_points unscratched hole/first_hole hole/last_hole
 
 # A damaged state is replayed from the dependencies.
 write_script "$middle" "$fixed"

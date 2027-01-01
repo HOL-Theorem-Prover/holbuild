@@ -484,6 +484,9 @@ sig
   val context_modules_available : string -> string -> state -> bool
   val assemble : inputs -> {source_hash : string, source_size : Position.int} ->
                  {input_key : string, action_text : string, spec : string}
+  (* True where the recorded inputs show a run without file or scratch inputs,
+     a tool cache or extra outputs. The saved-state keys cover none of those. *)
+  val plain_inputs : inputs option -> bool
   val with_record : slot -> (record -> 'a) -> 'a option
   val offer_preparation : slot -> {attempt : string, spec : string, generation : string} -> (string -> unit) -> unit
   val with_retained_paths : slot -> (string list -> 'a) -> 'a option
@@ -608,6 +611,15 @@ struct
                                                           source_hash = source_hash, source_size = source_size,
                                                           scratch_hashes = scratch_hashes}
     in {input_key = input_key, action_text = action_text, spec = spec} end
+
+  fun plain_inputs NONE = false
+    | plain_inputs (SOME inputs) =
+        let
+          val {spec, ...} = assemble inputs {source_hash = "", source_size = 0}
+          val header = #1 (Substring.position "\naction-text\n" (Substring.full spec))
+          fun excluded line = List.exists (fn prefix => String.isPrefix prefix line)
+            ["option scratch-input=", "option tool-cache=", "file input ", "output extra "]
+        in not (List.exists excluded (KV.lines (Substring.string header))) end
 
   fun row key fields = Protocol.join (key :: fields)
   fun rows key fields = map (fn field => row key [field]) fields
@@ -1272,7 +1284,8 @@ struct
       fun replace () =
         Option.join (with_record slot (fn prior =>
           if #input_key prior <> #input_key spec orelse #deps_output_key prior <> deps_output_key orelse
-             not (matches_request prior heap_key (#runtime spec)) then NONE
+             not (matches_request prior heap_key (#runtime spec)) orelse
+             WorkerInputs.can_share_checked_preload spec andalso not (plain_inputs (#inputs prior)) then NONE
           else Option.mapPartial (fn previous => with_record_paths store prior (fn paths =>
             if List.all CheckpointStorage.file_exists paths then
               (write_index path generation
@@ -1355,7 +1368,10 @@ struct
                 if previous = family then keep_current ()
                 else (List.mapPartial (transfer copy_context) valid, List.mapPartial (transfer copy_point) prior_points)
               end)
-          val (carried_contexts, carried_points) = Option.getOpt (Option.map carried previous, ([], []))
+          (* A run without the inputs the keys omit takes no state made with them. *)
+          val usable = Option.mapPartial
+            (Option.filter (fn prior => plain_inputs (#inputs prior) orelse not (plain_inputs inputs))) previous
+          val (carried_contexts, carried_points) = Option.getOpt (Option.map carried usable, ([], []))
           val contexts = fresh @ carried_contexts
           val points = points @ carried_points
           (* Proofs that timed out while a failed step's state is kept:

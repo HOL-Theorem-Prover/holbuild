@@ -2168,7 +2168,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                         else
                           case Option.mapPartial #deps (!restoration) of
                               SOME {sha, link} =>
-                                retain_heap (if marked_check_only then local_heap else NONE) (restored_source link) placed sha
+                                retain_heap local_heap (restored_source link) placed sha
                             | NONE => if Checkpoints.path_exists deps_loaded then NONE else SOME NONE
                 fun offer_build_preparation slot =
                   if not (prepare_build andalso ProofSetup.context_checkpoints_enabled policy andalso
@@ -2210,7 +2210,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                                    source = original_source, source_hash = source_hash, context_paths = context_paths,
                                    resumed = resumed, resume_before = resume_before, prefix_complete = prefix_complete,
                                    declaration_ends = map #2 (#spans (#declarations checkpoints)),
-                                   handles = if marked andalso not (isSome edit) then SOME handles else NONE,
+                                   handles = if marked andalso share_preload andalso not (isSome edit) then SOME handles else NONE,
                                    theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = evidence,
                                    points = points, timed_out = timed_out, deps_output_key = deps_output_key, heap_key = checked_heap_key (),
                                    timeouts = ProofSetup.proof_timeouts policy, preload_family = preload_family}

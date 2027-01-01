@@ -957,24 +957,34 @@ def check_excluded_inputs(call: CallFixture, cache: Path) -> None:
 
 
 
-def check_resumed_build_calls(call: CallFixture, hole: Point, cache: Path, timing: Path) -> None:
-    # The hole's handle is one a resumed build carried over from the build before it.
+def check_resumed_build_calls(call: CallFixture, spec: str, handles: str, cache: Path, timing: Path) -> None:
+    points = {(point.field("kind"), point.field("decl")): point
+              for point in (Point(spec, line) for line in handles.splitlines())}
+    # A resumed build carried the first hole over; the other two states are its own.
+    hole = points["hole", "holed"]
+    goals = [(hole, "p ⇒ p*"), (points["hole", "later"], "q ⇒ q*"), (points["failed", "last"], "T*")]
+    source = (call.root / "project" / "src" / "ResumedScript.sml").read_bytes()
+    # Past the failing step there is nothing to replay to.
+    before_last, before_first = (source.index(b"Theorem " + name + b":") for name in (b"last", b"holed"))
     with patch.dict(os.environ, HOLBUILD_CACHE=str(cache)), closing(CallPins(cache, call.worker)) as pins:
-        call(pins, hole, "find", entry="FleetTest.inspect", checkout="kept")
-        assert call.worker.outcome == "done" and not call.worker.replayed, call.worker.frames
-        assert call.worker.candidate() == "p ⇒ p*".encode(), call.worker.frames
-        timing.unlink()
-        call(pins, hole, "find", selector=location(hole, "end"), entry="FleetTest.describe", checkout="kept")
-        assert call.worker.outcome == "done" and call.worker.replayed, call.worker.frames
-        phases = timing.read_text()
-        assert "name=call-replay-context\tstatus=ok" in phases, phases
+        for point, goal in goals:
+            call(pins, point, "find", entry="FleetTest.inspect", checkout="kept")
+            assert call.worker.outcome == "done" and not call.worker.replayed, call.worker.frames
+            assert call.worker.candidate() == goal.encode(), (call.worker.candidate(), call.worker.frames)
+        for place, phase in ((f"before {before_last}", "call-replay-context"),
+                             (f"before {before_first}", "call-replay-deps")):
+            timing.unlink()
+            call(pins, hole, "find", selector=location(hole, place), entry="FleetTest.describe", checkout="kept")
+            assert call.worker.outcome == "done" and call.worker.replayed, call.worker.frames
+            phases = timing.read_text()
+            assert f"name={phase}\tstatus=ok" in phases, phases
 
 
 def main(
     binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str,
     retained_spec: str, passing_spec: str, install_first_spec: str, overlap_spec: str,
     prepare_spec: str, prepare_lease: str, output_spec: str, output_lease: str, config_spec: str, config_lease: str,
-    resumed: Point,
+    resumed_spec: str, resumed_handles: str,
 ) -> None:
     cache = Path(os.environ["HOLBUILD_CACHE"])
     remote = root / "remote"
@@ -1375,7 +1385,7 @@ def main(
 
     check_handles_during_edit(call, overlap_spec, url, timing)
     check_excluded_inputs(call, cache)
-    check_resumed_build_calls(call, resumed, root / "worker-resumed", timing)
+    check_resumed_build_calls(call, resumed_spec, resumed_handles, root / "worker-resumed", timing)
 
     worker.close()
     assert not (kept / "action").exists()
@@ -1387,8 +1397,8 @@ def main(
 if __name__ == "__main__":
     (binary, url, root, spec, handle, other_spec, other_handle, replay_spec, changed_spec,
      retained_spec, passing_spec, install_first_spec, overlap_spec, prepare_spec, prepare_lease, output_spec, output_lease,
-     config_spec, config_lease, resumed_spec, resumed_handle) = sys.argv[1:]
+     config_spec, config_lease, resumed_spec, resumed_handles) = sys.argv[1:]
     main(binary, url, Path(root), Point(spec, handle), Point(other_spec, other_handle),
          replay_spec, changed_spec, retained_spec, passing_spec, install_first_spec, overlap_spec,
          prepare_spec, prepare_lease, output_spec, output_lease, config_spec, config_lease,
-         Point(resumed_spec, resumed_handle))
+         resumed_spec, resumed_handles)

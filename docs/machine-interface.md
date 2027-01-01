@@ -430,8 +430,8 @@ handles too, between `holbuild probe-points:` and `holbuild probe-points-end`.
 - There are none for proofs inside `local`, or for `store_thm` and `prove`.
 - A local marked build runs every proof. A theory from a cache runs none and has no handles.
 - A fleet build can start from a state that an earlier marked build of the same checkout
-  saved, unless it has extra inputs or outputs, a tool cache or scratch inputs. It still
-  prints the handles of all holes and failed steps, including holes before the place it
+  saved. Neither of the two may have extra inputs or outputs, a tool cache or scratch
+  inputs. It still prints the handles of all holes and failed steps, including holes before the place it
   started from. If it can't bring along a hole's saved state, it replays in full.
 
 Marking is refused with `--no-checkpoint-saves`, `--skip-proof-steps`, `--trknl`,
