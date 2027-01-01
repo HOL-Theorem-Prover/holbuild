@@ -183,13 +183,6 @@ check rescanned failed 'resfpn|resctxn' "${scan[@]}"
 require_points rescanned hole/first_hole failed/middle
 require_grep $'^holbuild scanned failure:.*\ttarget\t.*later still' <(log_of rescanned)
 
-# The state keys don't cover a scratch input, so no state passes between a build
-# with one and a build without.
-echo input > "$tmpdir/scratch-input"
-check scratched built '' --scratch-input "$tmpdir/scratch-input" --force=theory
-check unscratched built '' --force=theory
-require_points unscratched hole/first_hole hole/last_hole
-
 # A damaged state is replayed from the dependencies.
 write_script "$middle" "$fixed"
 check repaired built 'resfpn|resctxn' --force=theory
@@ -206,3 +199,10 @@ find "$tmpdir/worker-kept/checkpoint-store" -mindepth 1 -maxdepth 1 ! -name chec
 write_script "$middle" "ALL_TAC >> ALL_TAC >> $fixed"
 check lost built ''
 require_points lost hole/first_hole hole/last_hole
+
+# The state keys don't cover a scratch input, so no state passes between a build
+# with one and a build without.
+echo input > "$tmpdir/scratch-input"
+check scratched built '' --scratch-input "$tmpdir/scratch-input" --force=theory
+check unscratched built '' --force=theory
+require_points unscratched hole/first_hole hole/last_hole
