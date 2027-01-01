@@ -614,6 +614,15 @@ tree, then by its name and the directory relative to its root. That is Holmake's
 checked out side by side with HOL sorting first, and unlike Holmake's it
 doesn't depend on where the trees are checked out.
 
+A theory's preload leaves out the HOL modules that a session has loaded from
+the start: HOL's loader skips them, and naming one in a proof
+(`goalStack.print_tac`) would otherwise change the preload, and with it the key
+of every saved state. `buildhol` finds them by starting the HOL it built or
+restored once, and keeps the list in the cache under the toolchain's exact key.
+Without that list a plan names them all, and an edit planned against it once the
+list exists falls back to a full plan. Input keys and `.uo` manifests always name
+them.
+
 ## Invalidation and action keys
 
 Each build action has an input key derived from resolved facts, not raw paths:

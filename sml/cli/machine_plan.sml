@@ -646,6 +646,10 @@ fun incremental {holdir, flags, request, jobs, slice = path, tables, delta, expl
          Proof.heap_runtime_identity () = #runtime base_tc andalso
          HolbuildHolSharedCache.analyser_identity_for_holdir chosen = #analysis_key base_tc then ()
       else fallback "toolchain_changed" ""
+    (* The base plan was made before the list of these modules. *)
+    val preloaded = Proof.preloads_module (List.concat (map #preloads (#nodes slice)))
+    val _ = if List.exists preloaded (HolbuildBuildExecWorkerRun.known_base_loaded_modules tc)
+            then fallback "toolchain_changed" "" else ()
     val jobs = getOpt (jobs, HolbuildCliProjectContext.default_jobs ())
     val _ = Deps.set_analyser_jobs jobs
     val (edited, relinked) = Base.detail_time_phase "plan.slice.analysis" (fn () =>

@@ -87,6 +87,9 @@ structure HolbuildBuildPlan : sig
   (* Runs an install that replaces or removes files at these paths. *)
   val installing_outputs: t -> string list -> (unit -> unit) -> unit
   val key: node -> string
+  (* The HOL modules that a session starts with, so scripts needn't load them. *)
+  val base_loaded: t -> string -> bool
+  val remember_base_loaded: t -> string list -> unit
   val known_input_key: t -> node -> known_input_key option
   val list_dir: string -> string list
   val load_order: t -> node -> load_order
@@ -368,6 +371,7 @@ type t =
    extra_inputs_key_cache : string option option array,
    input_expansions : (string, input_expansion) Binarymap.dict ref,
    input_hashes : (string, string) Binarymap.dict ref,
+   base_loaded : string Binaryset.set ref,
    changed_input : string option ref,
    install_mutex : Mutex.mutex,
    input_states : input_state array,
@@ -1048,6 +1052,7 @@ fun assemble {nodes, name_index, roots, selected, analysis, dependency_graph, ho
      extra_inputs_key_cache = Array.array(length selected, NONE),
      input_expansions = ref (Binarymap.mkDict String.compare),
      input_hashes = ref (Binarymap.mkDict String.compare),
+     base_loaded = ref (Binaryset.empty String.compare),
      changed_input = ref NONE,
      install_mutex = Mutex.mutex (),
      input_states = Array.array(length selected, Planned),
@@ -1274,6 +1279,11 @@ fun input_hash (plan as {input_hashes, ...} : t) path =
              hash
           end
   end
+
+fun base_loaded ({base_loaded, ...} : t) name = Binaryset.member (!base_loaded, name)
+
+fun remember_base_loaded ({base_loaded, ...} : t) names =
+  base_loaded := Binaryset.addList (Binaryset.empty String.compare, names)
 
 fun remember_input_hash ({input_hashes, ...} : t) path hash =
   input_hashes := Binarymap.insert(!input_hashes, path, hash)

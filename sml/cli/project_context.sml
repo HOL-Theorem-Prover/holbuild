@@ -161,8 +161,15 @@ fun buildhol holdir jobs args =
             HolbuildHolSharedCache.write_archive path (acquire_toolchain remote_only jobs)
         | _ => raise Error ("use buildhol with [--remote-only] [--archive-out FILE], " ^
                             "--restore-only [--remote-only | --archive FILE] or --archive-id")
+    val holdir = project_hol_holdir acquire kernel (load_without_holdir holdir)
+    (* Plans leave out what a session has loaded from the start, but never start HOL to find it. *)
+    val _ =
+      if !archive_id orelse !remote_only then ()
+      else ignore (HolbuildBuildExecWorkerRun.base_loaded_modules
+             {check_cancelled = fn () => (), record_phase = ignore}
+             {holdir = holdir, maxheap = NONE, kernel_variant = kernel})
   in
-    print (project_hol_holdir acquire kernel (load_without_holdir holdir) ^ "\n")
+    print (holdir ^ "\n")
   end
 
 fun reject_object_target target =

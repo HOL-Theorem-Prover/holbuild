@@ -31,6 +31,14 @@ fun unkeyed_dep_line line =
       | _ => line
   else line
 
+fun base_loaded_list (tc : HolbuildToolchain.t) =
+  HolbuildHolSharedCache.base_loaded_for_holdir (#holdir tc) (Base.exact_toolchain_key tc)
+
+fun read_base_loaded list = SOME (KV.lines (Base.read_text list)) handle IO.Io _ => NONE
+
+(* base_loaded_modules, if an earlier run found them. *)
+fun known_base_loaded_modules tc = getOpt (read_base_loaded (base_loaded_list tc), [])
+
 (* The modules a theory child on TC has loaded before its preload starts:
    those its hol.state loaded.  Found by running TC once, the way a theory
    child starts, and kept in the cache under TC's toolchain key, which
@@ -38,8 +46,8 @@ fun unkeyed_dep_line line =
    when the run fails. *)
 fun base_loaded_modules_reserved reserve {check_cancelled, record_phase} (tc : HolbuildToolchain.t) =
   let
-    val cached = HolbuildHolSharedCache.base_loaded_for_holdir (#holdir tc) (Base.exact_toolchain_key tc)
-    fun read_cached () = SOME (KV.lines (Base.read_text cached)) handle IO.Io _ => NONE
+    val cached = base_loaded_list tc
+    fun read_cached () = read_base_loaded cached
     fun record name start =
       record_phase (name, LargeInt.max (0, Time.toMilliseconds (Time.- (Time.now (), start))))
     fun timed name f =
@@ -77,7 +85,7 @@ fun base_loaded_modules_reserved reserve {check_cancelled, record_phase} (tc : H
       let
         val dir = HolbuildTempPath.temporary "base-loaded"
         fun remove () = HolbuildRemoveTree.remove_untrusted dir handle _ => ()
-        val run = HolbuildProcessGroup.run_shell_inheriting lease
+        val run = HolbuildProcessGroup.run_shell_inheriting_checked NONE lease HolbuildHolSharedCache.note_hol_start
       in
         (FS.mkDir dir;
          result (dir, run (HolbuildActionSandbox.child_shell (script dir))) before remove ())
