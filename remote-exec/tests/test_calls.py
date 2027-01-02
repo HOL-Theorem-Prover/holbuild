@@ -2758,12 +2758,12 @@ async def test_check_claim_reaches_runnable_work_after_a_page_of_stale_points(
 async def test_full_ordinary_room_keeps_the_saver_check_slot(
     http, point, coordinator: Coordinator, fresh_rankings: None
 ) -> None:
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
     assert (await call_claim(http, kind="check")).status_code == 204
     await submit(http, [f"filler-{index}" for index in range(32)])
     for index in range(32):
         assert await claim(http, worker=f"filler-{index}", host=asdict(make_host_report("saver"))) is not None, index
-    now = coordinator.clock()
-    coordinator.clock = lambda: now
     call_id = await start_call(http, point.request("above-ordinary-room"))
     assert (await call_claim(http)).status_code == 204
     assert (await call_claim(http, "elsewhere")).status_code == 204
