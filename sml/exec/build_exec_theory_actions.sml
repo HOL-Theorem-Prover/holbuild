@@ -1267,7 +1267,10 @@ fun prepare_theory_stage_with_verdict verdict_ready edit_parents scan record_scr
     List.app stage_input (#inputs action);
     Base.write_child_policy_with
       {module_cache = not speculative orelse Base.reads_module_store ()} tc child_policy;
-    Base.write_theory_script_start speculative scan edit_parents time_declarations record_script_error
+    Base.write_theory_script_start
+      {pipelined = speculative, scan = scan, edit_parents = edit_parents,
+       time_declarations = time_declarations, record_script_error = record_script_error,
+       require_theory = isSome verdict_ready andalso not check_only}
       script_start (#source_file action);
     Base.write_theory_exporter
       {sig_path = Storage.staged_theory_file stage (#logical action) ".sig",
@@ -1970,7 +1973,10 @@ fun prepare direct_resume
     val _ =
       if isSome attached orelse isSome preloaded then
         (* An ahead child is still waiting for the parent to release it. *)
-        if record_script_error then Base.write_theory_script_start speculative scan_enabled edit_parents recording true script_start source_file
+        if record_script_error then Base.write_theory_script_start
+          {pipelined = speculative, scan = scan_enabled, edit_parents = edit_parents,
+           time_declarations = recording, record_script_error = true, require_theory = false}
+          script_start source_file
         else ()
       else prepare_theory_stage_with_verdict verdict_ready edit_parents scan_enabled record_script_error speculative
              (ProofSetup.checks_only policy) recording tc root action

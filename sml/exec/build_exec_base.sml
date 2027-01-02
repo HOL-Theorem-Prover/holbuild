@@ -1328,7 +1328,9 @@ fun edit_failure_parent_event path =
 
 val edit_failure_event = "(!HolbuildRuntime.on_edit_script_failure) ()"
 
-fun write_theory_script_start pipelined scan edit_parents time_declarations record_script_error path source_file =
+fun write_theory_script_start
+      {pipelined, scan, edit_parents, time_declarations, record_script_error, require_theory}
+      path source_file =
   let
     val quote = HolbuildToolchain.sml_string
     val failure_report =
@@ -1339,16 +1341,20 @@ fun write_theory_script_start pipelined scan edit_parents time_declarations reco
     val record_error = if record_script_error then
       "SOME (" ^ quote (Path.concat (stage, script_error_file)) ^ ", " ^
       quote (Path.concat (stage, script_build_log_file)) ^ ")" else "NONE"
+    (* Bind the check before evaluating the script, which can shadow Theory.
+       Reject an absent theory before the exporter reports a passing verdict. *)
+    val check_theory = if require_theory then "; ignore (Theory.current_theory ())" else ""
   in
     write_text path (String.concatWith "\n"
       [phase_mark_line pipelined script_start_mark,
        "val _ = HolbuildRuntime.set_script_failure (fn () => (" ^ failure_report ^ "));",
-       "val _ = HolbuildRuntime.run_theory_script {file = " ^ quote (Path.file source_file) ^
+       "val _ = (HolbuildRuntime.run_theory_script {file = " ^ quote (Path.file source_file) ^
        ", generated = " ^ quote generated_script_file ^ ", probe_config = " ^ quote probe_config_file ^
        ", active = " ^ quote script_active_file ^ ", finished = " ^ quote script_finished_file ^
        ", deps_marker = " ^ (if !mark_deps_loaded then "SOME " ^ quote deps_loaded_marker else "NONE") ^
        ", scan = " ^ Bool.toString scan ^ ", time_declarations = " ^ Bool.toString time_declarations ^
-       ", edit = " ^ Bool.toString (isSome edit_parents) ^ ", record_error = " ^ record_error ^ "};",
+       ", edit = " ^ Bool.toString (isSome edit_parents) ^ ", record_error = " ^ record_error ^
+       "}" ^ check_theory ^ ");",
        ""])
   end
 
