@@ -3087,8 +3087,14 @@ fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_save
                       probe_points = (reject_unmarked_target options node; false),
                       goal_differences = false}
 
+fun allow_cache_timeout_discrepancy
+      ({allow_cache_timeout_discrepancy, strict_cache_timeout_targets, ...} : ProofSetup.build_options) node =
+  case strict_cache_timeout_targets of
+      NONE => allow_cache_timeout_discrepancy
+    | SOME targets => not (Binaryset.member (targets, HolbuildBuildPlan.key node))
+
 fun node_cache_usable (options : ProofSetup.build_options) project node =
-  TheoryCache.manifest_timeout_satisfies (#allow_cache_timeout_discrepancy options)
+  TheoryCache.manifest_timeout_satisfies (allow_cache_timeout_discrepancy options node)
     (ProofSetup.tactic_timeout (checkpoint_policy_for_node options project node))
 
 fun proof_engine (ProofSetup.CheckpointPolicy {proof_steps = false, ...}) = "plain_v1"

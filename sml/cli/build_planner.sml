@@ -139,8 +139,9 @@ fun resolve_node_timeouts ({project, flags = {proof_scope, tactic_timeout, tacti
   end
 
 fun build_options_for (planner as {effective = {options, ...}, ...} : t)
-                      index entry_plan plan targets checkpoints checked =
+                      index entry_plan plan targets checkpoints checked strict_cache_timeout_targets =
   options {force_targets = targets, checkpoint_targets = checkpoints, check_only_targets = checked,
+           strict_cache_timeout_targets = strict_cache_timeout_targets,
            node_tactic_timeouts = resolve_node_timeouts planner index entry_plan plan}
 
 fun reset_outputs ({resolution, project, prepared_stale, ...} : t) =
@@ -188,7 +189,9 @@ fun check_only_targets_for project check_only index plan targets =
       List.filter (fn target => not (Binaryset.member (needed, target))) targets
     end
 
-fun with_plan_options ({purpose, project, tc, flags = {check_only, ...}, effective = {options, ...}, ...} : t)
+fun with_plan_options ({purpose, project, tc, targets = requested,
+                        flags = {check_only, allow_cache_timeout_discrepancy, strict_target_cache_timeouts, ...},
+                        effective = {options, ...}, ...} : t)
                       timeouts (planned as {index, targets, entry_plan, plan, toolchain_key, ...} : HolbuildRemoteBuild.planned) : result =
   let
     val _ =
@@ -203,9 +206,14 @@ fun with_plan_options ({purpose, project, tc, flags = {check_only, ...}, effecti
     val checked = check_only_targets_for project check_only index plan targets
     val checked =
       case purpose of MachinePlan {check_only_targets, ...} => check_only_targets checked | _ => checked
+    val strict_cache_timeout_targets =
+      if strict_target_cache_timeouts andalso allow_cache_timeout_discrepancy andalso not (null requested) then
+        SOME (Binaryset.addList (Binaryset.empty String.compare, map BP.key (BP.root_nodes plan)))
+      else NONE
     val options =
       time "build.options"
         (fn () => options {force_targets = targets, checkpoint_targets = checkpoints, check_only_targets = checked,
+                     strict_cache_timeout_targets = strict_cache_timeout_targets,
                      node_tactic_timeouts = timeouts index entry_plan plan})
     val known = ref NONE
     fun keys () =
@@ -437,7 +445,8 @@ fun after_owners (planner as {tc, project, resolution, targets, ...} : t) {defer
                                             options, ...} : result) =
   let
     fun build_owner owner_plan =
-      build_owners (build_options_for planner index entry_plan owner_plan [] (#checkpoint_targets options) [],
+      build_owners (build_options_for planner index entry_plan owner_plan [] (#checkpoint_targets options) []
+                      (#strict_cache_timeout_targets options),
                     owner_plan, toolchain_key)
     val rebuilt =
       case components of
@@ -459,7 +468,7 @@ fun plan_theory (planner as {tc, project, resolution, targets, ...} : t) build_o
     val entry_plan = entry_plan planner index (BP.plan_targets components (#holdir tc) index)
   in
     (build_options_for planner index entry_plan theory_plan targets (#checkpoint_targets build_options)
-       (#check_only_targets build_options), theory_plan)
+       (#check_only_targets build_options) (#strict_cache_timeout_targets build_options), theory_plan)
   end
 
 end

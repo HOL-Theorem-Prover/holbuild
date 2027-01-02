@@ -1700,6 +1700,13 @@ satisfy the requested one.
 Project metadata keeps the artifact's recorded timeout, so a later build
 without the flag applies the strict check.
 .TP
+.B \-\-strict\-target\-cache\-timeouts
+With
+.BR \-\-allow\-cache\-timeout\-discrepancy ,
+still check the recorded proof timeout before reusing each explicitly named
+target, even if another named target depends on it.
+With no explicit targets, this option has no effect.
+.TP
 .B \-\-skip\-checkpoints
 Do not create checkpoints.
 .TP

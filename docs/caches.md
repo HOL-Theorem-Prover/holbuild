@@ -62,7 +62,19 @@ has, but everything below that theory misses the cache. Declare the files in
 
 A cached theory also records the time limit its proof steps ran under. It is
 reused only if that limit was at least as strict as the one you ask for.
-`--allow-cache-timeout-discrepancy` drops this condition for one build.
+`--allow-cache-timeout-discrepancy` drops this condition for the whole build.
+To relax it only for dependencies, add `--strict-target-cache-timeouts` and
+name the theories to check.
+
+```sh
+holbuild build --allow-cache-timeout-discrepancy --strict-target-cache-timeouts \
+  --tactic-timeout 1 MyTheory
+```
+
+This checks the recorded limit when restoring a target from cache, when using
+its installed outputs, and when keeping those outputs after a dependency
+rebuild. The check also applies when another named target depends on it.
+With no explicit targets, the modifier has no effect.
 
 `--no-cache` makes a build ignore the local and the remote cache. It still skips
 theories that are up to date in the project; add `--force` to run those too.

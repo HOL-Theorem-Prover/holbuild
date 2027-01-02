@@ -123,3 +123,68 @@ start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
 require_grep "could not publish cutoff sidecar" "$tmpdir/sidecar-failure.log"
 key=$(sed -n 's/^input_key=//p' "$metadata")
 require_file "$tmpdir/remote/ac/$(exec_action_cache_key "$key")"
+
+project=$tmpdir/target-timeouts
+write_simple_project "$project" target-timeouts
+write_action_theorem "$project" Parent bool parent_thm 'simp[]'
+write_action_theorem "$project" Target Parent target_thm 'ACCEPT_TAC parent_thm'
+metadata_dir=$project/.holbuild/dep/target-timeouts/src
+
+build() {
+  local name=$1
+  shift
+  (cd "$project" && HOLBUILD_CACHE_TRACE=1 "$HOLBUILD_BIN" --verbose build "$@") > "$tmpdir/$name.log" 2>&1 ||
+    { cat "$tmpdir/$name.log" >&2; exit 1; }
+}
+
+relaxed=(--allow-cache-timeout-discrepancy --tactic-timeout 1)
+strict=(--strict-target-cache-timeouts "${relaxed[@]}")
+build seed TargetTheory
+rm -rf "$project/.holbuild"
+build relaxed "${relaxed[@]}" TargetTheory
+require_grep "ParentTheory restored from cache" "$tmpdir/relaxed.log"
+require_grep "TargetTheory restored from cache" "$tmpdir/relaxed.log"
+require_grep '^proof_timeout=2.5$' "$metadata_dir/TargetScript.sml.key"
+
+build strict-target "${strict[@]}" TargetTheory
+require_grep "ParentTheory is up to date" "$tmpdir/strict-target.log"
+require_grep "TargetTheory built" "$tmpdir/strict-target.log"
+require_grep '^proof_timeout=2.5$' "$metadata_dir/ParentScript.sml.key"
+require_grep '^proof_timeout=1.0$' "$metadata_dir/TargetScript.sml.key"
+
+rm -rf "$project/.holbuild"
+build both "${strict[@]}" ParentTheory TargetTheory
+require_grep "ParentTheory built" "$tmpdir/both.log"
+require_grep "TargetTheory restored from cache" "$tmpdir/both.log"
+
+# An output-preserving edit normally lets the target keep its old outputs.
+sed -i '1i(* Comment edit *)' "$project/src/ParentScript.sml"
+build relaxed-cutoff "${relaxed[@]}" --tactic-timeout 0.5 TargetTheory
+require_grep "early cutoff: TargetTheory " "$tmpdir/relaxed-cutoff.log"
+require_grep '^proof_timeout=1.0$' "$metadata_dir/TargetScript.sml.key"
+
+sed -i '1s/Comment edit/Second comment edit/' "$project/src/ParentScript.sml"
+build cutoff "${strict[@]}" --tactic-timeout 0.5 TargetTheory
+require_grep "TargetTheory built" "$tmpdir/cutoff.log"
+require_grep '^proof_timeout=0.5$' "$metadata_dir/TargetScript.sml.key"
+
+cat >> "$project/holproject.toml" <<'TOML'
+
+[build.groups.generated]
+include = ["src/OwnerScript.sml", "src/GeneratedScript.sml"]
+TOML
+cat > "$project/src/OwnerScript.sml" <<'SML'
+Theory Owner
+Ancestors bool
+fun holbuild_extra_outputs (_ : string list) = ();
+val _ = holbuild_extra_outputs ["GeneratedScript.sml"];
+val _ = let val out = TextIO.openOut "GeneratedScript.sml"
+        in TextIO.output (out, "Theory Generated\nAncestors bool\nTheorem generated_thm:\n  T\nProof\n  simp[]\nQED\n");
+           TextIO.closeOut out end;
+SML
+build group-seed @generated
+require_grep "GeneratedTheory built" "$tmpdir/group-seed.log"
+rm "$project/src/GeneratedScript.sml"
+build group-strict "${strict[@]}" @generated
+require_grep "GeneratedTheory built" "$tmpdir/group-strict.log"
+require_grep '^proof_timeout=1.0$' "$metadata_dir/GeneratedScript.sml.key"

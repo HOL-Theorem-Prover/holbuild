@@ -151,6 +151,9 @@ fun command_text "build" =
     \      Bypass cached outputs; valid checkpoints, including failed prefixes, may resume.\n\
     \  --no-cache\n\
     \  --allow-cache-timeout-discrepancy\n\
+    \  --strict-target-cache-timeouts\n\
+    \      With --allow-cache-timeout-discrepancy, still check the recorded proof\n\
+    \      timeout of each explicitly named target before reusing it.\n\
     \  --skip-checkpoints\n\
     \  --no-checkpoint-saves\n\
     \      Resume from checkpoints as usual, but save, remove and publish none, so\n\

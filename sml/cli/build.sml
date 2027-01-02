@@ -353,6 +353,7 @@ fun edit_options (flags as {proof_scope, tactic_timeout, tactic_timeout_set, che
     options
       {force_targets = root_names, checkpoint_targets = root_names,
        check_only_targets = if check_only then root_names else [],
+       strict_cache_timeout_targets = NONE,
        node_tactic_timeouts = if proof_steps then HolbuildTacticTimeoutPolicy.plan_timeouts proof_scope project plan timeout
                               else HolbuildTacticTimeoutPolicy.no_timeouts}
   end

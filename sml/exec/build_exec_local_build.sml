@@ -731,7 +731,7 @@ fun entry_satisfies (options : ProofSetup.build_options) project plan node input
   in
     not (Option.isSome (TheoryCache.transient_stage_mldep_in_manifest text)) andalso
     map #1 extra_hashes = Base.source_extra_output_declarations plan node andalso
-    TheoryCache.cache_timeout_satisfies (#allow_cache_timeout_discrepancy options) requested
+    TheoryCache.cache_timeout_satisfies (TheoryActions.allow_cache_timeout_discrepancy options node) requested
       (TheoryCache.cache_manifest_proof_timeout lines) andalso
     List.all blob_present (HolbuildCacheTransfer.unique_blobs text)
   end
@@ -782,7 +782,7 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
     val forced = TheoryActions.force_node options project node orelse ProofSetup.trace_steps policy
     val cache_allowed = #use_cache options andalso Base.cache_enabled node
     val cache_restore_allowed = cache_allowed andalso not forced
-    val allow_timeout_discrepancy = #allow_cache_timeout_discrepancy options
+    val allow_timeout_discrepancy = TheoryActions.allow_cache_timeout_discrepancy options node
     val _ = if ProofSetup.checks_only policy then () else Base.claim_extra_outputs project plan node (Base.source_extra_output_paths plan node)
     fun invalidate_node_dat_hash () =
       Checkpoints.invalidate_cached_file_hash dat_hash_cache (#data_path (Base.theory_outputs node))
@@ -1003,7 +1003,8 @@ fun node_policy options project node =
 fun node_is_up_to_date options project plan keys toolchain_key node =
   not (TheoryActions.force_node options project node) andalso not (Base.always_reexecute node) andalso
   not (ProofSetup.trace_steps (node_policy options project node)) andalso
-  TheoryActions.up_to_date (Checkpoints.new_file_hash_cache ()) (#emit_output_hashes options) (#allow_cache_timeout_discrepancy options)
+  TheoryActions.up_to_date (Checkpoints.new_file_hash_cache ()) (#emit_output_hashes options)
+             (TheoryActions.allow_cache_timeout_discrepancy options node)
              (node_policy options project node) project plan keys (HolbuildBuildPlan.input_key_for keys node)
              toolchain_key node
 

@@ -172,9 +172,8 @@ fun excluded_reason plan node =
 (* Passes over replicas whose timeout contract is too weak, as a restore does. *)
 fun remote_entry_satisfies remote (options : ProofSetup.build_options) project plan node input_key =
   let
-    val requested = ProofSetup.tactic_timeout (TheoryActions.checkpoint_policy_for_node options project node)
     val usable = TheoryCache.current_theory_manifest input_key
-      (TheoryCache.manifest_timeout_satisfies (#allow_cache_timeout_discrepancy options) requested)
+      (TheoryActions.node_cache_usable options project node)
   in
     case HolbuildRemoteCache.get_action_using usable remote input_key of
         NONE => false
@@ -1085,7 +1084,7 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
         (case Storage.current_metadata (TheoryCache.metadata_path project node) of
              SOME text =>
                TheoryActions.metadata_input_key_matches (#input_key action) text andalso
-               TheoryActions.metadata_timeout_satisfies (#allow_cache_timeout_discrepancy options)
+               TheoryActions.metadata_timeout_satisfies (TheoryActions.allow_cache_timeout_discrepancy options node)
                  (TheoryActions.checkpoint_policy_for_node options project node) node text andalso
                TheoryActions.installed_output_matches dat_hash_cache node text
            | NONE => false)
@@ -1136,7 +1135,7 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
     (* Early cutoff aliases the entry of the theory's last build, so one
        without a usable entry gains nothing from waiting. *)
     fun cutoff_candidate (node, _) =
-      case LocalBuild.early_cutoff_own_metadata dat_hash_cache (#allow_cache_timeout_discrepancy options)
+      case LocalBuild.early_cutoff_own_metadata dat_hash_cache (TheoryActions.allow_cache_timeout_discrepancy options node)
              (TheoryActions.checkpoint_policy_for_node options project node) project plan
              (HolbuildBuildPlan.input_key_for keys node) toolchain_key node of
           SOME text =>

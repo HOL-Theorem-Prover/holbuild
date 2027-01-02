@@ -45,7 +45,7 @@ fun command name : command =
       "build" =>
         {flags = ["--watch", "--dry-run", "--repl-on-failure", "--remote-only", "--wait-for-heaps", "--detach",
                   "--speculative-loading", "--probe", "--no-probe",
-                  "--deny-unreachable", "--library-warnings"] @
+                  "--deny-unreachable", "--library-warnings", "--strict-target-cache-timeouts"] @
                  build_cache_flags,
          valued = build_cache_valued @ remote_valued @ [("--priority", Nothing), ("--batch-deadline", Nothing), ("--attach", Nothing)],
          operands = Targets}
