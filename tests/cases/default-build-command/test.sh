@@ -76,6 +76,7 @@ build_help_log=$tmpdir/build-help.log
 require_grep "holbuild \[GLOBAL OPTIONS\] \[build\] \[OPTIONS\] \[TARGET ...\]" "$build_help_log"
 require_grep "force\[=theory|project|full\]" "$build_help_log"
 require_grep "allow-cache-timeout-discrepancy" "$build_help_log"
+require_grep "strict-target-cache-timeouts" "$build_help_log"
 
 context_help_log=$tmpdir/context-help.log
 (cd "$tmpdir" && "$HOLBUILD_BIN" context --help) > "$context_help_log" 2>&1

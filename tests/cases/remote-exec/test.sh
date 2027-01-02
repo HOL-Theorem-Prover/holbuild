@@ -3113,6 +3113,32 @@ require_no_grep 'remote batch\|Theory built' "$tmpdir/timeout-cached.log"
 require_grep '^proof-timeout=2.5$' "$timeout_manifest"
 require_grep '^proof_timeout=2.5$' "$timeout_metadata"
 
+# A stricter request submits just the named target when relaxed dependencies
+# are allowed. The worker replaces its earlier entry with a stronger one.
+write_simple_project "$tmpdir/target-timeouts" rxtargettimeouts
+link_hol_toolchain_cache "$tmpdir/target-timeouts-cache"
+write_action_theorem "$tmpdir/target-timeouts" TimeoutParent bool timeout_parent_thm 'simp[]'
+write_action_theorem "$tmpdir/target-timeouts" TimeoutTarget TimeoutParent timeout_target_thm 'ACCEPT_TAC timeout_parent_thm'
+timeout_build=(--remote-cache "$remote_url" build --remote-exec "$coordinator" --remote-only)
+relaxed_timeout=(--allow-cache-timeout-discrepancy --tactic-timeout 1)
+target_metadata=$tmpdir/target-timeouts/.holbuild/dep/rxtargettimeouts/src
+run_logged target-timeout-seed 0 in_copy target-timeouts "${timeout_build[@]}" TimeoutTargetTheory
+require_grep '^proof_timeout=2.5$' "$target_metadata/TimeoutTargetScript.sml.key"
+rm -rf "$tmpdir/target-timeouts/.holbuild"
+run_logged target-timeout-relaxed 0 in_copy target-timeouts "${timeout_build[@]}" \
+  "${relaxed_timeout[@]}" TimeoutTargetTheory
+require_grep 'remote execution: nothing to build remotely' "$tmpdir/target-timeout-relaxed.log"
+require_grep '^proof_timeout=2.5$' "$target_metadata/TimeoutTargetScript.sml.key"
+run_logged target-timeout-strict 0 in_copy target-timeouts "${timeout_build[@]}" \
+  "${relaxed_timeout[@]}" --strict-target-cache-timeouts TimeoutTargetTheory
+require_grep 'remote execution: remote workers finished 1 of 1 theories' "$tmpdir/target-timeout-strict.log"
+require_grep 'TimeoutTargetTheory restored from cache' "$tmpdir/target-timeout-strict.log"
+require_grep '^proof_timeout=2.5$' "$target_metadata/TimeoutParentScript.sml.key"
+require_grep '^proof_timeout=1.0$' "$target_metadata/TimeoutTargetScript.sml.key"
+run_logged target-timeout-repeat 0 in_copy target-timeouts "${timeout_build[@]}" \
+  "${relaxed_timeout[@]}" --strict-target-cache-timeouts TimeoutTargetTheory
+require_grep 'remote execution: nothing to build remotely' "$tmpdir/target-timeout-repeat.log"
+
 # Plan AfterGenTheory after the first batch restores the generated Gen2ML.sml.
 gen2=$tmpdir/generated-two-phase
 write_simple_project "$gen2" rxgen2

@@ -61,13 +61,14 @@ type flags =
    tactic_timeout : real option, tactic_timeout_set : bool, heavy_tactic_timeout : real option option,
    scan_failures : real option, trace_steps : bool, repl_on_failure : bool,
    retain_debug_artifacts : bool, reachability : reachability, library_warnings : bool,
-   emit_output_hashes : bool, allow_cache_timeout_discrepancy : bool, promote_preload : bool,
+   emit_output_hashes : bool, allow_cache_timeout_discrepancy : bool, strict_target_cache_timeouts : bool, promote_preload : bool,
    check_only : bool, goal_differences : bool, probes_may_follow : bool}
 
 fun parse_flags build args : flags * string list =
   let
     val emit_output_hashes = ref false
     val allow_cache_timeout_discrepancy = ref false
+    val strict_target_cache_timeouts = ref false
     val all_checkpoints = ref false
     val fail_fast = ref false
     val check_only = ref false
@@ -120,6 +121,8 @@ fun parse_flags build args : flags * string list =
         | ("--force-project", NONE) => set_force ProofSetup.ForceProject
         | ("--force-full", NONE) => set_force ProofSetup.ForceAll
         | ("--no-cache", NONE) => (use_cache := false; Options.Consume ())
+        | ("--strict-target-cache-timeouts", NONE) =>
+            build_option name (fn () => Options.set_flag strict_target_cache_timeouts)
         | ("--skip-checkpoints", NONE) => Options.set_flag skip_checkpoints
         | ("--skip-proof-steps", NONE) => skip_proof_steps ()
         | ("--skip-goalfrag", NONE) =>
@@ -168,6 +171,7 @@ fun parse_flags build args : flags * string list =
       repl_on_failure = !repl_on_failure, retain_debug_artifacts = !retain_debug_artifacts,
       reachability = !reachability, library_warnings = !library_warnings, emit_output_hashes = !emit_output_hashes,
       allow_cache_timeout_discrepancy = !allow_cache_timeout_discrepancy,
+      strict_target_cache_timeouts = !strict_target_cache_timeouts,
       promote_preload = false, check_only = !check_only,
       goal_differences = !goal_differences, probes_may_follow = !probes_may_follow}, targets)
   end
@@ -186,7 +190,8 @@ fun prebuild_request {for_check} targets : flags * string list =
     tactic_timeout = NONE, tactic_timeout_set = false, heavy_tactic_timeout = NONE, scan_failures = NONE,
     trace_steps = false, repl_on_failure = false, retain_debug_artifacts = false,
     reachability = IgnoreUnreachable, library_warnings = false, emit_output_hashes = false,
-    allow_cache_timeout_discrepancy = false, promote_preload = for_check, check_only = false,
+    allow_cache_timeout_discrepancy = false, strict_target_cache_timeouts = false,
+    promote_preload = for_check, check_only = false,
     goal_differences = false, probes_may_follow = false},
    targets)
 
@@ -197,7 +202,7 @@ fun execution_defaults {proof_steps, node_tactic_timeouts, trknl} =
    proof_steps = proof_steps, proof_scope = HolbuildTacticTimeoutPolicy.ProofRoot,
    node_tactic_timeouts = node_tactic_timeouts, heavy_tactic_timeout = NONE, scan_failures = NONE,
    trace_steps = false, repl_on_failure = false, emit_output_hashes = false,
-   allow_cache_timeout_discrepancy = false, trknl = trknl,
+   allow_cache_timeout_discrepancy = false, strict_cache_timeout_targets = NONE, trknl = trknl,
    restore_only = false, fail_fast = false, all_checkpoints = false, promote_preload = false,
    goal_differences = false, probes_may_follow = false}
 
@@ -277,7 +282,8 @@ fun validate {json, trknl, tool_cache}
 type plan_options =
   {skip_checkpoints : bool, proof_steps : bool,
    options : {force_targets : string list, checkpoint_targets : string list,
-              check_only_targets : string list, node_tactic_timeouts : HolbuildTacticTimeoutPolicy.timeouts}
+              check_only_targets : string list, strict_cache_timeout_targets : string Binaryset.set option,
+              node_tactic_timeouts : HolbuildTacticTimeoutPolicy.timeouts}
               -> HolbuildBuildExecProofSetup.build_options}
 
 fun plan_options {trknl, restore_only}
@@ -286,7 +292,8 @@ fun plan_options {trknl, restore_only}
                allow_cache_timeout_discrepancy, promote_preload, goal_differences, probes_may_follow, ...} : flags) : plan_options =
   let
     val (skip_checkpoints, proof_steps) = effective_proof_flags trknl flags
-    fun options {force_targets, checkpoint_targets, check_only_targets, node_tactic_timeouts} : ProofSetup.build_options =
+    fun options {force_targets, checkpoint_targets, check_only_targets, strict_cache_timeout_targets,
+                 node_tactic_timeouts} : ProofSetup.build_options =
       {use_cache = use_cache, force = force, force_targets = force_targets, checkpoint_targets = checkpoint_targets,
        check_only_targets = check_only_targets, fail_fast = fail_fast, all_checkpoints = all_checkpoints,
        goal_differences = goal_differences, probes_may_follow = probes_may_follow, skip_checkpoints = skip_checkpoints,
@@ -294,6 +301,7 @@ fun plan_options {trknl, restore_only}
        proof_scope = proof_scope, heavy_tactic_timeout = heavy_tactic_timeout, scan_failures = scan_failures,
        node_tactic_timeouts = node_tactic_timeouts, trace_steps = trace_steps, repl_on_failure = repl_on_failure,
        emit_output_hashes = emit_output_hashes, allow_cache_timeout_discrepancy = allow_cache_timeout_discrepancy,
+       strict_cache_timeout_targets = strict_cache_timeout_targets,
        trknl = trknl, restore_only = restore_only, promote_preload = promote_preload}
   in {skip_checkpoints = skip_checkpoints, proof_steps = proof_steps, options = options} end
 

@@ -373,7 +373,7 @@ fun create_schedule is_settled dat_hash_cache status (options : ProofSetup.build
       in
         not (TheoryActions.force_node options project (node id)) andalso
         Option.isSome
-          (LocalBuild.early_cutoff_metadata deps_key hashes (#allow_cache_timeout_discrepancy options)
+          (LocalBuild.early_cutoff_metadata deps_key hashes (TheoryActions.allow_cache_timeout_discrepancy options (node id))
              (TheoryActions.checkpoint_policy_for_node options project (node id)) project plan (input_key id) toolchain_key (node id))
       end
       handle _ => false
@@ -789,7 +789,7 @@ fun start_settled_check (options : ProofSetup.build_options) tc project plan key
       in
         if not (TheoryActions.force_node options project node) andalso not (Base.always_reexecute node) andalso
            not (ProofSetup.trace_steps policy) andalso
-           (case TheoryActions.up_to_date_metadata dat_hash_cache (#allow_cache_timeout_discrepancy options) policy
+           (case TheoryActions.up_to_date_metadata dat_hash_cache (TheoryActions.allow_cache_timeout_discrepancy options node) policy
                    project plan (input_key node) node of
                 SOME text => not (TheoryActions.metadata_needs_rewrite (#emit_output_hashes options) node text)
               | NONE => false)
@@ -957,7 +957,8 @@ fun build options tc project plan toolchain_key jobs =
 
 fun remote_restore_options restore_only ({use_cache, force_targets, checkpoint_targets, skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, proof_steps,
                            proof_scope, node_tactic_timeouts, heavy_tactic_timeout, repl_on_failure, scan_failures,
-                           emit_output_hashes, allow_cache_timeout_discrepancy, trknl, fail_fast, all_checkpoints, promote_preload,
+                           emit_output_hashes, allow_cache_timeout_discrepancy, strict_cache_timeout_targets,
+                           trknl, fail_fast, all_checkpoints, promote_preload,
                            check_only_targets, probes_may_follow, goal_differences, ...} : ProofSetup.build_options)
     : ProofSetup.build_options =
   {use_cache = use_cache, force = ProofSetup.ForceNone, force_targets = force_targets,
@@ -967,7 +968,8 @@ fun remote_restore_options restore_only ({use_cache, force_targets, checkpoint_t
    node_tactic_timeouts = node_tactic_timeouts, heavy_tactic_timeout = heavy_tactic_timeout,
    trace_steps = false, repl_on_failure = repl_on_failure, scan_failures = scan_failures,
    emit_output_hashes = emit_output_hashes,
-   allow_cache_timeout_discrepancy = allow_cache_timeout_discrepancy, trknl = trknl,
+   allow_cache_timeout_discrepancy = allow_cache_timeout_discrepancy,
+   strict_cache_timeout_targets = strict_cache_timeout_targets, trknl = trknl,
    restore_only = restore_only, fail_fast = if restore_only then false else fail_fast,
    all_checkpoints = all_checkpoints, promote_preload = promote_preload,
    probes_may_follow = probes_may_follow, goal_differences = goal_differences}
