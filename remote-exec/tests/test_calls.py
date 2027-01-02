@@ -1536,6 +1536,8 @@ async def test_restored_edit_worker_can_claim_the_next_edit(
     submit_before_finish: bool,
     registered: bool,
 ) -> None:
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
     checkout = spec("checkout")
     point = await save_point(http, cache, "seed", checkout=checkout)
     worker = "source-worker" if kind == "ordinary" else "check-worker"
@@ -1553,6 +1555,7 @@ async def test_restored_edit_worker_can_claim_the_next_edit(
         )
         assert response.is_success, response.text
     restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    restarted.clock = coordinator.clock
     await restarted.record_startup()
     app = create_app(restarted, restarted.settings)
     async with httpx.AsyncClient(transport=Settled(app, restarted), base_url="http://coordinator.test") as after:
