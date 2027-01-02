@@ -1253,4 +1253,16 @@ fallback(git_target, "invalid_cone", cone_receipt=git_receipt, cwd=git_again)
 code, events, log = run_saved(git_target, allow_timeout_discrepancy, cone_receipt=git_receipt, cwd=git_again)
 assert code == 0 and events[-1]["type"] == "outputs" and (git_again / git_input).is_file(), (events, log)
 
+empty_source = Path("src/EmptyScript.sml")
+empty_source.write_text('val _ = Theory.new_theory "Empty";\n')
+empty = load_plan(subprocess.check_output([*base, "plan", "--json", "EmptyTheory"]))["nodes"][-1]
+empty_cone = emitted_cone(run_full(empty, "--write-cone-index", str(work / "empty-cones")))
+empty_source.write_text("")
+empty = load_plan(subprocess.check_output([*base, "plan", "--json", "EmptyTheory"]))["nodes"][-1]
+code, events, log = run_saved(empty, cone_receipt=empty_cone, cwd=Path.cwd())
+assert code == 1, (events, log)
+assert events[-2]["type"] == "verdict" and not events[-2]["ok"] and events[-2]["failure"] == "proof", events
+assert events[-1]["type"] == "failed" and events[-1]["kind"] == "proof", events
+assert all("no current theory" in e["detail"] for e in events[-2:]), events
+
 PY

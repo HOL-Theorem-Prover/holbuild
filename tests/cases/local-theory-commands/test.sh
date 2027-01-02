@@ -692,6 +692,7 @@ edit_script.write_text("""open HolKernel Parse boolLib bossLib ParentTheory;
 fun holbuild_extra_deps (_ : string list) = ();
 val _ = holbuild_extra_deps ["../data/edit-input"];
 val _ = new_theory "Edit";
+fun ignore (_ : bool) = raise Fail "script ignore";
 val edit_input = let val input = TextIO.openIn "../data/edit-input"
                  in TextIO.inputAll input before TextIO.closeIn input end;
 Theorem initial: parent
