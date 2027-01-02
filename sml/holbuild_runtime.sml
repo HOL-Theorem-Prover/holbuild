@@ -568,7 +568,7 @@ struct
         | NONE => ref false
 
     fun run_theory_script {file, generated, probe_config, active, finished, deps_marker,
-                           scan, time_declarations, edit, record_error} =
+                           scan, time_declarations, edit, record_error, require_theory} =
       let
         val _ = Listener.remove_listener Theory.delta_hook "holbuild verdict"
         val _ = Option.app (fn path => write_text path "") deps_marker
@@ -601,7 +601,9 @@ struct
            failure ();
            PolyML.Exception.reraise e)
       in
-        (while not (eof ()) do declaration ()) handle e => failed e;
+        ((while not (eof ()) do declaration ();
+          if require_theory then ignore (Theory.current_theory ()) else ())
+         handle e => failed e);
         if marked then OS.FileSys.rename {old = active, new = finished} else ();
         HOLFileSys.closeIn input
       end

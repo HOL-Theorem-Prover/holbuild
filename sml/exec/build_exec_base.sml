@@ -1328,7 +1328,9 @@ fun edit_failure_parent_event path =
 
 val edit_failure_event = "(!HolbuildRuntime.on_edit_script_failure) ()"
 
-fun write_theory_script_start pipelined scan edit_parents time_declarations record_script_error path source_file =
+fun write_theory_script_start
+      {pipelined, scan, edit_parents, time_declarations, record_script_error, require_theory}
+      path source_file =
   let
     val quote = HolbuildToolchain.sml_string
     val failure_report =
@@ -1348,7 +1350,8 @@ fun write_theory_script_start pipelined scan edit_parents time_declarations reco
        ", active = " ^ quote script_active_file ^ ", finished = " ^ quote script_finished_file ^
        ", deps_marker = " ^ (if !mark_deps_loaded then "SOME " ^ quote deps_loaded_marker else "NONE") ^
        ", scan = " ^ Bool.toString scan ^ ", time_declarations = " ^ Bool.toString time_declarations ^
-       ", edit = " ^ Bool.toString (isSome edit_parents) ^ ", record_error = " ^ record_error ^ "};",
+       ", edit = " ^ Bool.toString (isSome edit_parents) ^ ", record_error = " ^ record_error ^
+       ", require_theory = " ^ Bool.toString require_theory ^ "};",
        ""])
   end
 

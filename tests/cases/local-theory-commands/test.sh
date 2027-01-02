@@ -676,6 +676,15 @@ def plan_theory(target, *extra):
     graph = subprocess.check_output([*base, "plan", "--json", *extra, target])
     return next(node for node in load_plan(graph)["nodes"] if node["id"] == target)
 
+empty_script = Path("src/EmptyScript.sml")
+empty_script.write_text("")
+empty = plan_theory("EmptyTheory", *flags)
+*_, verdict, failed = run("EmptyTheory", empty["input_key"], expected=1)
+assert verdict["type"] == "verdict" and not verdict["ok"] and verdict["failure"] == "proof", verdict
+assert failed["type"] == "failed" and failed["kind"] == "proof", failed
+assert "no current theory" in failed["detail"], failed
+empty_script.unlink()
+
 edit_script = Path("src/EditScript.sml")
 edit_input = Path("data/edit-input")
 edit_input.write_text("original")
@@ -683,6 +692,7 @@ edit_script.write_text("""open HolKernel Parse boolLib bossLib ParentTheory;
 fun holbuild_extra_deps (_ : string list) = ();
 val _ = holbuild_extra_deps ["../data/edit-input"];
 val _ = new_theory "Edit";
+fun ignore (_ : bool) = raise Fail "script ignore";
 val edit_input = let val input = TextIO.openIn "../data/edit-input"
                  in TextIO.inputAll input before TextIO.closeIn input end;
 Theorem initial: parent
